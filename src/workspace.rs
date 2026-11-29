@@ -34,10 +34,30 @@ use gpui_kit::assets::IconName;
 
 /// How wide the sidebar is. The status column on the other side matches it.
 pub const SIDEBAR_WIDTH: f32 = 302.0;
-/// The status column folds away when it would leave the content narrower than this, unless it
-/// was shown by hand.
-const STATUS_FOLD_WIDTH: f32 = 640.0;
+/// Minimum content width kept beside docked sidebars. When the window gets too narrow to keep
+/// this alongside both sidebars, the left projects/threads sidebar hides first; when it still
+/// wouldn't fit beside the overview/status column alone, the status column hides second.
+const CONTENT_MIN_WIDTH: f32 = 640.0;
 const HEADER_HEIGHT: f32 = 46.0;
+/// Brief grace period after leaving a hover trigger button before closing its overlay, so a
+/// diagonal move down into the overlay panel doesn't flicker closed across the header gap.
+const HOVER_TRIGGER_GRACE: Duration = Duration::from_millis(120);
+
+/// Which width-hidden sidebar is currently shown as a floating overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverOverlay {
+    Sidebar,
+    Status,
+}
+
+/// How the left sidebar and right status/overview column are placed at the current window width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChromeLayout {
+    sidebar_docked: bool,
+    sidebar_auto_hidden: bool,
+    status_docked: bool,
+    status_auto_hidden: bool,
+}
 
 // The top bar's floating things sit in its middle.
 const _: () = assert!(HEADER_HEIGHT == FLOAT_HEIGHT + 2.0 * FLOAT_INSET);
@@ -150,6 +170,16 @@ pub struct Workspace {
     found_icons: HashMap<String, Option<PathBuf>>,
     /// The settings modal, while it's open.
     settings_view: Option<WeakEntity<crate::settings_view::SettingsView>>,
+    /// Which width-hidden sidebar is currently floating over the content.
+    hover_overlay: Option<HoverOverlay>,
+    /// Which header trigger chip currently has the pointer over it.
+    hovered_trigger: Option<HoverOverlay>,
+    /// Which floating sidebar overlay currently has the pointer over it.
+    hovered_panel: Option<HoverOverlay>,
+    /// Grace timer after leaving a hover trigger chip before closing its overlay.
+    hover_close_task: Option<Task<()>>,
+    /// A context menu opened from the sidebar, keeping a hover overlay open while it's up.
+    sidebar_menu: Option<Subscription>,
     /// The window has the keyboard, so a thread on screen is being looked at.
     window_active: bool,
     _subscriptions: Vec<Subscription>,
@@ -220,6 +250,11 @@ impl Workspace {
             found_icons: HashMap::new(),
             no_summaries: launch.no_summaries,
             settings_view: None,
+            hover_overlay: None,
+            hovered_trigger: None,
+            hovered_panel: None,
+            hover_close_task: None,
+            sidebar_menu: None,
             window_active: window.is_window_active(),
             _subscriptions: vec![notes_observer],
             _idle_check: None,
@@ -283,22 +318,53 @@ impl Workspace {
         this
     }
 
-    /// Fold the sidebar away, or bring it back. Remembered across restarts.
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+    /// Fold the sidebar away, or bring it back. Remembered across restarts. When the sidebar is
+    /// already hidden due to window width, the shortcut peeks at or closes its floating overlay
+    /// without changing the saved preference.
+    fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.chrome_layout(window, cx).sidebar_auto_hidden {
+            self.hover_close_task = None;
+            self.hover_overlay =
+                if self.hover_overlay == Some(HoverOverlay::Sidebar) { None } else { Some(HoverOverlay::Sidebar) };
+            cx.notify();
+            return;
+        }
         self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
         self.save();
+        if !self.state.sidebar_collapsed && self.chrome_layout(window, cx).sidebar_auto_hidden {
+            self.hover_close_task = None;
+            self.hover_overlay = Some(HoverOverlay::Sidebar);
+        }
         cx.notify();
     }
 
-    /// Show the thread's status column, or fold it away, overriding what the window's width
-    /// would pick. Only while the status column has something to show. Remembered across
-    /// restarts.
+    /// Show the thread's status column, or fold it away. Only while the status column has
+    /// something to show. Remembered across restarts. When the status column is already hidden
+    /// due to window width, the shortcut peeks at or closes its floating overlay without changing
+    /// the saved preference.
     fn toggle_status(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.has_status(cx) {
-            self.state.status_choice = Some(!self.status_shown(window, cx));
-            self.save();
-            cx.notify();
+        if !self.has_status(cx) {
+            return;
         }
+        let layout = self.chrome_layout(window, cx);
+        if layout.status_auto_hidden {
+            self.hover_close_task = None;
+            self.hover_overlay =
+                if self.hover_overlay == Some(HoverOverlay::Status) { None } else { Some(HoverOverlay::Status) };
+            cx.notify();
+            return;
+        }
+        if layout.status_docked {
+            self.state.status_choice = Some(false);
+        } else {
+            self.state.status_choice = None;
+            if self.chrome_layout(window, cx).status_auto_hidden {
+                self.hover_close_task = None;
+                self.hover_overlay = Some(HoverOverlay::Status);
+            }
+        }
+        self.save();
+        cx.notify();
     }
 
     fn save(&mut self) {
@@ -325,12 +391,117 @@ impl Workspace {
         self.active_agent().is_some_and(|a| a.read(cx).has_status())
     }
 
-    /// Whether the status column is on screen: by hand, else while the content keeps
-    /// [`STATUS_FOLD_WIDTH`] beside it.
-    fn status_shown(&self, window: &Window, cx: &App) -> bool {
-        let sidebar = if self.state.sidebar_collapsed { 0. } else { SIDEBAR_WIDTH };
-        let room = window.viewport_size().width - px(sidebar + crate::agent_slot::STATUS_WIDTH);
-        self.has_status(cx) && self.state.status_choice.unwrap_or(room >= px(STATUS_FOLD_WIDTH))
+    /// Where each sidebar sits at the window's current width. The content keeps at least
+    /// [`CONTENT_MIN_WIDTH`]; when the window narrows past that, the left projects/threads
+    /// sidebar hides first and the right status/overview column hides second.
+    fn chrome_layout(&self, window: &Window, cx: &App) -> ChromeLayout {
+        let width = window.viewport_size().width;
+        let wants_status = self.has_status(cx) && self.state.status_choice != Some(false);
+        let status_fits = width >= px(CONTENT_MIN_WIDTH + crate::agent_slot::STATUS_WIDTH);
+        let status_docked = wants_status && status_fits;
+        let status_auto_hidden = wants_status && !status_fits;
+
+        let wants_sidebar = !self.state.sidebar_collapsed;
+        let status_space = if status_docked { crate::agent_slot::STATUS_WIDTH } else { 0.0 };
+        let sidebar_fits = !status_auto_hidden && width >= px(CONTENT_MIN_WIDTH + SIDEBAR_WIDTH + status_space);
+        let sidebar_docked = wants_sidebar && sidebar_fits;
+        let sidebar_auto_hidden = wants_sidebar && !sidebar_fits;
+
+        ChromeLayout { sidebar_docked, sidebar_auto_hidden, status_docked, status_auto_hidden }
+    }
+
+    fn overlay_pinned(&self, side: HoverOverlay) -> bool {
+        side == HoverOverlay::Sidebar && (self.renaming.is_some() || self.sidebar_menu.is_some())
+    }
+
+    fn close_hover_overlay(&mut self, cx: &mut Context<Self>) {
+        self.hover_close_task = None;
+        self.hovered_panel = None;
+        if self.hover_overlay.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn on_trigger_hover(&mut self, side: HoverOverlay, hovered: bool, window: &Window, cx: &mut Context<Self>) {
+        let layout = self.chrome_layout(window, cx);
+        let auto_hidden = match side {
+            HoverOverlay::Sidebar => layout.sidebar_auto_hidden,
+            HoverOverlay::Status => layout.status_auto_hidden,
+        };
+        if hovered {
+            self.hovered_trigger = Some(side);
+            if auto_hidden {
+                self.hover_close_task = None;
+                if self.hover_overlay != Some(side) {
+                    self.hover_overlay = Some(side);
+                    cx.notify();
+                }
+            }
+        } else {
+            if self.hovered_trigger == Some(side) {
+                self.hovered_trigger = None;
+            }
+            if self.hover_overlay == Some(side) {
+                self.schedule_trigger_leave_close(side, cx);
+            }
+        }
+    }
+
+    fn on_overlay_hover(&mut self, side: HoverOverlay, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if hovered {
+            self.hovered_panel = Some(side);
+            self.hover_close_task = None;
+        } else {
+            if self.hovered_panel == Some(side) {
+                self.hovered_panel = None;
+            }
+            if self.hover_overlay == Some(side) {
+                // Defer past the current mouse dispatch so moving straight from the panel back
+                // onto the trigger button doesn't flicker closed.
+                let workspace = cx.entity().downgrade();
+                window.defer(cx, move |_, cx| {
+                    let _ = workspace.update(cx, |this, cx| {
+                        if this.hover_overlay == Some(side)
+                            && this.hovered_panel != Some(side)
+                            && this.hovered_trigger != Some(side)
+                            && !this.overlay_pinned(side)
+                        {
+                            this.close_hover_overlay(cx);
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    fn schedule_trigger_leave_close(&mut self, side: HoverOverlay, cx: &mut Context<Self>) {
+        self.hover_close_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOVER_TRIGGER_GRACE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.hover_close_task = None;
+                if this.hover_overlay == Some(side)
+                    && this.hovered_trigger != Some(side)
+                    && this.hovered_panel != Some(side)
+                    && !this.overlay_pinned(side)
+                {
+                    this.close_hover_overlay(cx);
+                }
+            });
+        }));
+    }
+
+    fn watch_sidebar_menu(&mut self, menu: &Entity<PopupMenu>, window: &mut Window, cx: &mut Context<Self>) {
+        let sub = cx.subscribe_in(menu, window, |this, _, _: &DismissEvent, _, cx| {
+            this.sidebar_menu = None;
+            if this.hover_overlay == Some(HoverOverlay::Sidebar)
+                && this.hovered_panel != Some(HoverOverlay::Sidebar)
+                && this.hovered_trigger != Some(HoverOverlay::Sidebar)
+                && !this.overlay_pinned(HoverOverlay::Sidebar)
+            {
+                this.schedule_trigger_leave_close(HoverOverlay::Sidebar, cx);
+            }
+        });
+        self.sidebar_menu = Some(sub);
     }
 
     // ---------- threads ----------
@@ -827,6 +998,13 @@ impl Workspace {
             let title = input.read(cx).value().trim().to_string();
             self.rename_thread(&id, &title, cx);
         }
+        if self.hover_overlay == Some(HoverOverlay::Sidebar)
+            && self.hovered_panel != Some(HoverOverlay::Sidebar)
+            && self.hovered_trigger != Some(HoverOverlay::Sidebar)
+            && !self.overlay_pinned(HoverOverlay::Sidebar)
+        {
+            self.close_hover_overlay(cx);
+        }
         cx.notify();
     }
 
@@ -857,6 +1035,7 @@ impl Workspace {
     }
 
     fn confirm_delete_thread(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_hover_overlay(cx);
         let Some((_, meta)) = self.state.thread(thread_id) else { return };
         let title = meta.title.clone().unwrap_or_else(|| "New thread".into());
         let (workspace, id) = (cx.entity().downgrade(), thread_id.to_string());
@@ -892,6 +1071,7 @@ impl Workspace {
     }
 
     fn confirm_remove_project(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_hover_overlay(cx);
         let Some(project) = self.state.project(project_id) else { return };
         let (name, count) = (project.name.clone(), project.threads.len());
         let threads = match count {
@@ -1006,6 +1186,7 @@ impl Workspace {
     }
 
     fn open_history(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_hover_overlay(cx);
         let Some(name) = self.state.project(project_id).map(|p| p.name.clone()) else { return };
         let workspace = cx.entity().downgrade();
         let id = project_id.to_string();
@@ -1023,6 +1204,7 @@ impl Workspace {
     }
 
     fn add_project_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_hover_overlay(cx);
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -1079,6 +1261,7 @@ impl Workspace {
     }
 
     fn choose_project_image(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_hover_overlay(cx);
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1366,6 +1549,7 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_hover_overlay(cx);
         self.load_helper_models(cx);
         let workspace = cx.entity().downgrade();
         let view = cx.new(|cx| crate::settings_view::SettingsView::new(workspace, window, cx));
@@ -1376,6 +1560,7 @@ impl Workspace {
     }
 
     fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_hover_overlay(cx);
         let workspace = cx.entity().downgrade();
         let view = cx.new(|cx| crate::switcher::SwitcherView::new(workspace, window, cx));
         let shown = view.clone();
@@ -1940,7 +2125,7 @@ impl Workspace {
 
     // ---------- rendering ----------
 
-    fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, overlay: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = Button::new("settings-button")
             .ghost()
             .small()
@@ -1954,13 +2139,15 @@ impl Workspace {
         let (muted, accent_bg, fg) =
             (theme.sidebar_foreground.opacity(0.6), theme.sidebar_accent, theme.sidebar_foreground);
         let (waiting, done, stopped) = (theme.primary, theme.success, theme.danger);
-        let alpha = cx.try_global::<Settings>().map(Settings::sidebar_alpha).unwrap_or(1.0);
+        // Floating over the content, the sidebar paints opaque so text behind it doesn't bleed through.
+        let alpha = if overlay { 1.0 } else { cx.try_global::<Settings>().map(Settings::sidebar_alpha).unwrap_or(1.0) };
         let sidebar_bg = theme.sidebar.opacity(alpha);
         // The selected thread is tinted like selected text, with the theme's accent. A hovered row
         // is a faint card like the status column's sections; on a light theme a card reads
         // lighter than a see-through frame, so it is shaded with the ink instead.
         let selected_bg = theme.selection;
-        let card_alpha = cx.try_global::<Settings>().map(Settings::card_alpha).unwrap_or(0.5);
+        let card_alpha =
+            if overlay { 0.5 } else { cx.try_global::<Settings>().map(Settings::card_alpha).unwrap_or(0.5) };
         let hover_bg = if theme.is_dark() { accent_bg.opacity(card_alpha * 0.6) } else { fg.opacity(0.06) };
         let active = self.active.clone();
 
@@ -1995,7 +2182,9 @@ impl Workspace {
             let menu =
                 {
                     let (workspace, id, archived) = (workspace.clone(), meta.id.clone(), meta.archived);
-                    move |menu: gpui_kit::component::menu::PopupMenu, _: &mut Window, _: &mut Context<_>| {
+                    move |menu: gpui_kit::component::menu::PopupMenu, window: &mut Window, menu_cx: &mut Context<_>| {
+                        let menu_entity = menu_cx.entity();
+                        workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&menu_entity, window, cx));
                         let (w1, w2, w3) = (workspace.clone(), workspace.clone(), workspace.clone());
                         let (i1, i2, i3) = (id.clone(), id.clone(), id.clone());
                         menu.item(
@@ -2098,7 +2287,9 @@ impl Workspace {
             let image_choices = self.image_choices(&project.id, cx);
             let header_menu = {
                 let (workspace, id) = (workspace.clone(), project.id.clone());
-                move |menu: PopupMenu, _: &mut Window, _: &mut Context<_>| {
+                move |menu: PopupMenu, window: &mut Window, menu_cx: &mut Context<_>| {
+                    let menu_entity = menu_cx.entity();
+                    workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&menu_entity, window, cx));
                     let (w1, w2, w3) = (workspace.clone(), workspace.clone(), workspace.clone());
                     let (i1, i2, i3) = (id.clone(), id.clone(), id.clone());
                     let menu = menu
@@ -2224,6 +2415,8 @@ impl Workspace {
         }
 
         v_flex()
+            .id("sidebar")
+            .test_support()
             .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_none()
@@ -2255,15 +2448,75 @@ impl Workspace {
                                     .tooltip("Add project")
                                     .on_click(cx.listener(|this, _, window, cx| this.add_project_dialog(window, cx))),
                             )
-                            .child(drag_area())
+                            .child(if overlay {
+                                div().flex_1().into_any_element()
+                            } else {
+                                drag_area().into_any_element()
+                            })
                             .child(settings),
                     ),
             )
             .child(div().id("projects").flex_1().min_h_0().overflow_y_scroll().children(projects))
     }
 
+    /// The floating overlay container for a width-hidden sidebar or status column. Starts at the
+    /// bottom edge of the top bar's chips (`HEADER_HEIGHT - FLOAT_INSET`) with a transparent
+    /// bridge strip on top so moving from the hover button straight or diagonally into the panel
+    /// never crosses a gap.
+    fn hover_overlay_layer(&self, side: HoverOverlay, inner: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let is_left = side == HoverOverlay::Sidebar;
+        let id = if is_left { "sidebar-overlay" } else { "status-overlay" };
+        let theme = cx.theme();
+        let (border, bg) = (theme.border, theme.sidebar);
+        let panel = v_flex()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(bg)
+            .shadow_lg()
+            .map(|el| {
+                if is_left {
+                    el.border_r_1().border_t_1().rounded_tr(px(crate::panes::CONTENT_RADIUS))
+                } else {
+                    el.border_l_1().border_t_1().rounded_tl(px(crate::panes::CONTENT_RADIUS))
+                }
+            })
+            .border_color(border)
+            .child(inner);
+
+        let container = v_flex()
+            .id(id)
+            .test_support()
+            .absolute()
+            .top(px(HEADER_HEIGHT - FLOAT_INSET))
+            .bottom_0()
+            .map(|el| {
+                if is_left {
+                    el.left_0().w(px(SIDEBAR_WIDTH))
+                } else {
+                    el.right_0().w(px(crate::agent_slot::STATUS_WIDTH))
+                }
+            })
+            .pt(px(FLOAT_INSET))
+            .occlude()
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(move |this, hovered, window, cx| {
+                this.on_overlay_hover(side, *hovered, window, cx);
+            }))
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                if this.hover_overlay == Some(side) && this.hovered_trigger != Some(side) && !this.overlay_pinned(side)
+                {
+                    this.close_hover_overlay(cx);
+                }
+            }))
+            .child(panel);
+
+        deferred(container).with_priority(10).into_any_element()
+    }
+
     /// The top bar: `[badge] Project / Thread title`, like T3 Code, then the pane actions.
-    fn content_header(&self, status_shown: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn content_header(&self, layout: ChromeLayout, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (waiting, muted, fg) = (theme.warning, theme.muted_foreground, theme.foreground);
         let (tab, tab_fg, shown) = (theme.tab, theme.tab_foreground, theme.tab_active);
@@ -2293,7 +2546,7 @@ impl Workspace {
         let tabs = panes.as_ref().and_then(|panes| panes.read(cx).header_tabs(panes.clone(), avatar(16.), cx));
 
         // Every action is its own round chip.
-        let chip = |id: &'static str, icon: IconName, tip: SharedString| {
+        let chip_opt = |id: &'static str, icon: IconName, tip: Option<SharedString>, active: bool| {
             div()
                 .id(id)
                 .test_support()
@@ -2306,26 +2559,45 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                // Solid, like the tabs not on show.
-                .bg(tab)
-                .text_color(tab_fg)
-                .hover(|el| el.bg(shown).text_color(fg))
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                // Solid, like the tabs not on show; highlighted while a hover overlay is open.
+                .map(|el| {
+                    if active {
+                        el.bg(shown).text_color(fg)
+                    } else {
+                        el.bg(tab).text_color(tab_fg).hover(|el| el.bg(shown).text_color(fg))
+                    }
+                })
+                .when_some(tip, |el, tip| {
+                    el.tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                })
                 .child(Icon::new(icon).small())
         };
+        let chip = |id: &'static str, icon: IconName, tip: SharedString| chip_opt(id, icon, Some(tip), false);
+
         let status_toggle = self.has_status(cx).then(|| {
-            let shown = status_shown;
-            chip(
-                "header-status",
-                if shown { IconName::PanelRightClose } else { IconName::PanelRightOpen },
+            let hover_mode = layout.status_auto_hidden;
+            let active = hover_mode && self.hover_overlay == Some(HoverOverlay::Status);
+            let tip = (!hover_mode).then(|| {
                 crate::keybindings::tooltip(
-                    if shown { "Hide the thread's status" } else { "Show the thread's status" },
+                    if layout.status_docked { "Hide the thread's status" } else { "Show the thread's status" },
                     "toggle_status",
                     cx,
                 )
-                .into(),
+                .into()
+            });
+            chip_opt(
+                "header-status",
+                if layout.status_docked { IconName::PanelRightClose } else { IconName::PanelRightOpen },
+                tip,
+                active,
             )
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_status(window, cx)))
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(|this, hovered, window, cx| {
+                this.on_trigger_hover(HoverOverlay::Status, *hovered, window, cx);
+            }))
+            .when(!hover_mode, |el| el.on_click(cx.listener(|this, _, window, cx| this.toggle_status(window, cx))))
         });
         let with_panes = |f: fn(&mut Panes, &mut Window, &mut Context<Panes>)| {
             cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
@@ -2334,19 +2606,29 @@ impl Workspace {
                 }
             })
         };
-        // Like a browser's tab-search button, at the far left: it hides or shows the sidebar.
-        let collapsed = self.state.sidebar_collapsed;
-        let sidebar_toggle = chip(
-            "header-sidebar",
-            if collapsed { IconName::PanelLeftOpen } else { IconName::PanelLeftClose },
+        // Like a browser's tab-search button, at the far left: it hides or shows the sidebar, or
+        // opens it as an overlay on hover when the window is too narrow to keep it docked.
+        let sidebar_hover = layout.sidebar_auto_hidden;
+        let sidebar_active = sidebar_hover && self.hover_overlay == Some(HoverOverlay::Sidebar);
+        let sidebar_tip = (!sidebar_hover).then(|| {
             crate::keybindings::tooltip(
-                if collapsed { "Show the sidebar" } else { "Hide the sidebar" },
+                if layout.sidebar_docked { "Hide the sidebar" } else { "Show the sidebar" },
                 "toggle_sidebar",
                 cx,
             )
-            .into(),
+            .into()
+        });
+        let sidebar_toggle = chip_opt(
+            "header-sidebar",
+            if layout.sidebar_docked { IconName::PanelLeftClose } else { IconName::PanelLeftOpen },
+            sidebar_tip,
+            sidebar_active,
         )
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)));
+        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+        .on_hover(cx.listener(|this, hovered, window, cx| {
+            this.on_trigger_hover(HoverOverlay::Sidebar, *hovered, window, cx);
+        }))
+        .when(!sidebar_hover, |el| el.on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))));
         let new_terminal = has_panes.then(|| {
             chip(
                 "header-new-terminal",
@@ -2580,21 +2862,50 @@ impl Render for Workspace {
         let frame = theme.sidebar.opacity(alpha);
         let card_alpha = cx.try_global::<Settings>().map(Settings::card_alpha).unwrap_or(0.5);
         let card = theme.sidebar_accent.opacity(card_alpha);
+        let overlay_card = theme.sidebar_accent.opacity(0.5);
+
+        let layout = self.chrome_layout(window, cx);
+        // Clear any stale hover overlay once its sidebar docks back in or disappears.
+        if let Some(side) = self.hover_overlay {
+            let still_auto_hidden = match side {
+                HoverOverlay::Sidebar => layout.sidebar_auto_hidden,
+                HoverOverlay::Status => layout.status_auto_hidden,
+            };
+            if !still_auto_hidden {
+                self.hover_overlay = None;
+                self.hover_close_task = None;
+                if self.hovered_panel == Some(side) {
+                    self.hovered_panel = None;
+                }
+            }
+        }
 
         // The thread's status sits in the frame at the right, under the top bar, mirroring the
         // sidebar on the left, for whichever pane is focused.
-        let status_shown = self.status_shown(window, cx);
         let status = self
             .active_agent()
-            .filter(|_| status_shown)
+            .filter(|_| layout.status_docked)
             .and_then(|agent| agent.update(cx, |a, cx| a.status_column(card, cx)));
 
         // The window itself is transparent: only the content under the top bar paints an
         // opaque background, so the sidebar and the frame can be see-through.
-        let sidebar = (!self.state.sidebar_collapsed).then(|| self.sidebar(window, cx).into_any_element());
+        let sidebar = layout.sidebar_docked.then(|| self.sidebar(false, window, cx).into_any_element());
+        let overlay = match self.hover_overlay {
+            Some(HoverOverlay::Sidebar) if layout.sidebar_auto_hidden => Some(self.hover_overlay_layer(
+                HoverOverlay::Sidebar,
+                self.sidebar(true, window, cx).into_any_element(),
+                cx,
+            )),
+            Some(HoverOverlay::Status) if layout.status_auto_hidden => self
+                .active_agent()
+                .and_then(|agent| agent.update(cx, |a, cx| a.status_column(overlay_card, cx)))
+                .map(|el| self.hover_overlay_layer(HoverOverlay::Status, el, cx)),
+            _ => None,
+        };
         crate::caret::watch(h_flex())
+            .relative()
             .key_context(CONTEXT)
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleStatus, window, cx| this.toggle_status(window, cx)))
             .on_action(cx.listener(|this, _: &NextProject, window, cx| this.step_project(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousProject, window, cx| this.step_project(-1, window, cx)))
@@ -2618,7 +2929,7 @@ impl Render for Workspace {
             .text_color(fg)
             .children(sidebar)
             .child(
-                v_flex().flex_1().min_w_0().h_full().bg(frame).child(self.content_header(status_shown, cx)).child(
+                v_flex().flex_1().min_w_0().h_full().bg(frame).child(self.content_header(layout, cx)).child(
                     h_flex()
                         .flex_1()
                         .min_h_0()
@@ -2641,6 +2952,7 @@ impl Render for Workspace {
                         .children(status),
                 ),
             )
+            .children(overlay)
     }
 }
 
@@ -3027,45 +3339,157 @@ mod tests {
                 cx.run_until_parked();
             }
         };
-        let status_showing = |cx: &mut VisualTestContext| {
+        let found = |cx: &mut VisualTestContext, id: &'static str| {
             cx.update(|window, cx| {
                 window.render_frame(cx);
-                window.try_find(SharedString::from("status")).is_some()
+                window.try_find(SharedString::from(id)).is_some()
             })
         };
         settle(cx);
-        assert!(status_showing(cx), "a wide window shows the status column");
+        assert!(found(cx, "sidebar"), "a wide window shows the sidebar");
+        assert!(found(cx, "status"), "and shows the status column");
 
-        // A narrow window folds it away.
+        // In a wide window, the top bar button and Ctrl+Shift+D toggle the status column by hand.
+        cx.update(|window, cx| window.click(SharedString::from("header-status"), cx));
+        settle(cx);
+        assert!(!found(cx, "status"), "hidden by hand");
+        assert_eq!(State::load(&paths).unwrap().status_choice, Some(false), "and that's saved");
+        cx.update(|window, cx| window.click(SharedString::from("header-status"), cx));
+        settle(cx);
+        assert!(found(cx, "status"), "shown again by hand");
+        assert_eq!(State::load(&paths).unwrap().status_choice, None, "returns to following width");
+        cx.simulate_keystrokes("ctrl-shift-d");
+        settle(cx);
+        assert!(!found(cx, "status"), "Ctrl+Shift+D hides it");
+        cx.simulate_keystrokes("ctrl-shift-d");
+        settle(cx);
+        assert!(found(cx, "status"), "and shows it again");
+
+        // First breakpoint: the projects/threads sidebar hides first; the overview stays docked.
         cx.simulate_resize(size(px(1000.), px(900.)));
         settle(cx);
-        assert!(!status_showing(cx), "folded when narrow");
+        assert!(!found(cx, "sidebar"), "projects sidebar hides first");
+        assert!(found(cx, "status"), "overview stays shown at the first breakpoint");
 
-        // The top bar shows it again by hand.
-        cx.update(|window, cx| window.click(SharedString::from("header-status"), cx));
+        // Second breakpoint: when even the overview wouldn't leave enough room, it hides second.
+        cx.simulate_resize(size(px(900.), px(900.)));
         settle(cx);
-        assert!(status_showing(cx), "shown by hand");
-        cx.update(|window, cx| window.click(SharedString::from("header-status"), cx));
+        assert!(!found(cx, "sidebar"), "projects sidebar stays hidden");
+        assert!(!found(cx, "status"), "overview hides second");
+
+        // Widening brings the overview back first, then the projects sidebar.
+        cx.simulate_resize(size(px(1000.), px(900.)));
         settle(cx);
-        assert!(!status_showing(cx), "and hidden again");
-        cx.simulate_keystrokes("ctrl-shift-d");
-        settle(cx);
-        assert!(status_showing(cx), "Ctrl+Shift+D shows it");
-        assert_eq!(State::load(&paths).unwrap().status_choice, Some(true), "and that's saved");
-        cx.simulate_keystrokes("ctrl-shift-d");
-        settle(cx);
-        assert!(!status_showing(cx), "and hides it again");
+        assert!(!found(cx, "sidebar"));
+        assert!(found(cx, "status"), "overview returns first");
 
         // It belongs to the window, not the agent tab: in a wide window a split leaves it shown.
-        cx.update(|window, cx| window.click(SharedString::from("header-status"), cx));
         cx.simulate_resize(size(px(1400.), px(900.)));
         settle(cx);
+        assert!(found(cx, "sidebar"), "both sidebars return when wide");
         cx.update(|window, cx| {
             window.click(SharedString::from("header-split-right"), cx);
             window.render_frame(cx);
         });
         settle(cx);
-        assert!(status_showing(cx), "still shown beside a split");
+        assert!(found(cx, "status"), "still shown beside a split");
+    }
+
+    #[gpui_kit::test]
+    fn width_hidden_sidebars_open_as_hover_overlays_and_hide_on_leave(cx: &mut TestAppContext) {
+        let (window, workspace, paths, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        thread.update(cx, |t, cx| {
+            t.handle(crate::agent::AgentEvent::TextDelta("Started.".into()), cx);
+            let overview = crate::overview::Overview { goal: Some("Ship it".into()), ..Default::default() };
+            t.apply_overview(overview, 0, cx);
+        });
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..3 {
+                cx.update(|window, cx| window.render_frame(cx));
+                cx.run_until_parked();
+            }
+        };
+        let bounds_of = |cx: &mut VisualTestContext, id: &'static str| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.try_find(SharedString::from(id)).map(|el| el.bounds())
+            })
+        };
+        let move_to = |cx: &mut VisualTestContext, at: gpui_kit::Point<gpui_kit::Pixels>| {
+            cx.simulate_mouse_move(at, None, gpui_kit::Modifiers::none());
+            settle(cx);
+        };
+
+        // At 1400 px, a manually collapsed sidebar stays a click button — hovering it does not
+        // open an overlay.
+        settle(cx);
+        cx.update(|window, cx| window.click(SharedString::from("header-sidebar"), cx));
+        settle(cx);
+        let trigger = bounds_of(cx, "header-sidebar").expect("sidebar trigger");
+        move_to(cx, trigger.center());
+        assert!(bounds_of(cx, "sidebar-overlay").is_none(), "manual collapse is not a hover button");
+        cx.update(|window, cx| window.click(SharedString::from("header-sidebar"), cx));
+        settle(cx);
+        move_to(cx, point(px(500.), px(400.)));
+
+        // First breakpoint (1000 px): left sidebar hides due to width and its button becomes a
+        // hover overlay trigger.
+        cx.simulate_resize(size(px(1000.), px(900.)));
+        settle(cx);
+        assert!(bounds_of(cx, "sidebar").is_none());
+        assert!(bounds_of(cx, "status").is_some(), "overview is still docked");
+
+        let trigger = bounds_of(cx, "header-sidebar").expect("sidebar trigger");
+        move_to(cx, trigger.center());
+        let overlay = bounds_of(cx, "sidebar-overlay").expect("hovering opens the sidebar overlay");
+        assert!(bounds_of(cx, "sidebar").is_some(), "the sidebar renders inside the overlay");
+
+        // Clicking the hover button does not collapse the saved preference or hide the overlay.
+        cx.update(|window, cx| window.click(SharedString::from("header-sidebar"), cx));
+        settle(cx);
+        assert!(!State::load(&paths).unwrap().sidebar_collapsed, "hover button click does not save collapsed");
+        assert!(bounds_of(cx, "sidebar-overlay").is_some(), "overlay stays open while hovered");
+
+        // Moving from the trigger button into the overlay keeps it open; leaving hides it.
+        move_to(cx, overlay.center());
+        assert!(bounds_of(cx, "sidebar-overlay").is_some(), "stays open while pointer is inside the sidebar");
+        move_to(cx, point(px(500.), px(400.)));
+        assert!(bounds_of(cx, "sidebar-overlay").is_none(), "hides again when the pointer leaves the sidebar");
+
+        // Hovering the trigger and moving away along the header closes it after the brief grace.
+        move_to(cx, trigger.center());
+        assert!(bounds_of(cx, "sidebar-overlay").is_some());
+        move_to(cx, point(px(500.), px(20.)));
+        cx.executor().advance_clock(std::time::Duration::from_millis(150));
+        settle(cx);
+        assert!(bounds_of(cx, "sidebar-overlay").is_none(), "closes when pointer never enters the overlay");
+
+        // Second breakpoint (900 px): overview also hides due to width and becomes a hover button.
+        cx.simulate_resize(size(px(900.), px(900.)));
+        settle(cx);
+        assert!(bounds_of(cx, "status").is_none());
+        let status_trigger = bounds_of(cx, "header-status").expect("status trigger");
+        move_to(cx, status_trigger.center());
+        let status_overlay = bounds_of(cx, "status-overlay").expect("hovering opens the status overlay");
+        assert!(bounds_of(cx, "status").is_some(), "the overview renders inside the overlay");
+
+        // Moving into the status overlay keeps it open; leaving hides it.
+        move_to(cx, status_overlay.center());
+        assert!(bounds_of(cx, "status-overlay").is_some(), "stays open while pointer is inside the overview");
+        move_to(cx, point(px(300.), px(400.)));
+        assert!(bounds_of(cx, "status-overlay").is_none(), "hides again when the pointer leaves the overview");
+
+        // Widening the window while an overlay is open clears the overlay and docks the sidebars.
+        let trigger = bounds_of(cx, "header-sidebar").expect("sidebar trigger");
+        move_to(cx, trigger.center());
+        assert!(bounds_of(cx, "sidebar-overlay").is_some());
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        settle(cx);
+        assert!(bounds_of(cx, "sidebar-overlay").is_none(), "overlay clears once docked");
+        assert!(bounds_of(cx, "sidebar").is_some(), "sidebar docks back in");
+        assert!(bounds_of(cx, "status").is_some(), "overview docks back in");
     }
 
     #[gpui_kit::test]
