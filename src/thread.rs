@@ -3143,9 +3143,9 @@ impl ThreadView {
                             .border_1()
                             .border_color(if pending { accent } else { border })
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(if pending {
-                                "Claude is asking"
+                                format!("{} is asking", self.agent_kind.label())
                             } else {
-                                "Claude asked"
+                                format!("{} asked", self.agent_kind.label())
                             }))
                             .children(questions)
                             .map(|el| match outcome {
