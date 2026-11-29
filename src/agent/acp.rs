@@ -24,12 +24,12 @@ use anyhow::Context as _;
 use serde_json::{Value, json};
 
 use super::{
-    AgentEvent, AgentKind, AgentSession, Decision, ModeChoice, ModelChoice, PermissionMode, PermissionRequest,
-    PromptImage, SlashCommand, UsageWindow, claude::NotesServer,
+    AgentEvent, AgentKind, AgentSession, Decision, ELICITATION_TOOL, ElicitAction, ModeChoice, ModelChoice,
+    PermissionMode, PermissionRequest, PromptImage, SlashCommand, UsageWindow, claude::NotesServer,
 };
 
 /// The `agy` version the protocol handling was written and recorded against.
-pub const TESTED_VERSION: &str = "1.5.19";
+pub const TESTED_VERSION: &str = "1.5.20";
 
 const PROTOCOL_VERSION: u64 = 1;
 const STDERR_LINES_KEPT: usize = 40;
@@ -209,7 +209,28 @@ struct State {
 
 struct Asked {
     rpc_id: Value,
-    options: Vec<Value>,
+    kind: AskedKind,
+}
+
+enum AskedKind {
+    /// A `session/request_permission` prompt, with the options the agent offered.
+    Permission(Vec<Value>),
+    /// An `elicitation/create` carrying `ask_question`'s questions.
+    Questions(Vec<ElicitedQuestion>),
+    /// Any other `elicitation/create` (a form or link from an MCP server or the agent).
+    Elicitation,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ElicitedQuestion {
+    /// Schema key for selected option(s), e.g. `"q1"`.
+    select_key: String,
+    /// Schema key for a free-form "Other" answer, e.g. `"q1_other"`.
+    other_key: Option<String>,
+    question: String,
+    /// `(const_value, title)` pairs, in schema order.
+    options: Vec<(String, String)>,
+    multi: bool,
 }
 
 /// Something for the session, sent when it exists.
@@ -346,7 +367,11 @@ impl Inner {
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false,
+                    "elicitation": { "form": {}, "url": {} },
+                },
                 "clientInfo": { "name": "tj", "title": "TJ", "version": env!("CARGO_PKG_VERSION") },
             }),
         )?;
@@ -443,9 +468,13 @@ impl Inner {
                 Pending::Prompt(Instant::now()),
             ),
             Op::Cancel => {
-                // Questions still open are answered as cancelled, as the protocol asks.
+                // Open permissions and elicitations are answered as cancelled, as the protocol asks.
                 for (id, asked) in state.asked.drain() {
-                    self.reply(&asked.rpc_id, json!({ "outcome": { "outcome": "cancelled" } }))?;
+                    let reply = match asked.kind {
+                        AskedKind::Permission(_) => json!({ "outcome": { "outcome": "cancelled" } }),
+                        AskedKind::Questions(_) | AskedKind::Elicitation => json!({ "action": "cancel" }),
+                    };
+                    self.reply(&asked.rpc_id, reply)?;
                     self.emit(AgentEvent::PermissionWithdrawn { id });
                 }
                 self.notify("session/cancel", json!({ "sessionId": session }))
@@ -492,6 +521,7 @@ impl Inner {
         let Ok(message) = serde_json::from_str::<Value>(line) else { return };
         match (message.get("method").and_then(Value::as_str), message.get("id")) {
             (Some("session/request_permission"), Some(id)) => self.ask(id.clone(), &message["params"], parser),
+            (Some("elicitation/create"), Some(id)) => self.elicit(id.clone(), &message["params"]),
             (Some(method), Some(id)) => {
                 // Only what TJ said it offers is asked for; anything else is refused.
                 let error = json!({ "code": -32601, "message": format!("TJ does not offer {method}") });
@@ -594,7 +624,32 @@ impl Inner {
             reason: None,
             no_standing_grant: pick(&options, &["allow_always"]).is_none(),
         };
-        state.asked.insert(id, Asked { rpc_id, options });
+        state.asked.insert(id, Asked { rpc_id, kind: AskedKind::Permission(options) });
+        self.emit(AgentEvent::PermissionRequested(request));
+    }
+
+    /// The agent (or an MCP server behind it) asks the user for input (`elicitation/create`).
+    /// Never auto-approved by Full access: the agent is asking the user directly.
+    fn elicit(&self, rpc_id: Value, params: &Value) {
+        let id = format!("acp-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let tool_use_id = params["toolCallId"].as_str().map(str::to_owned);
+        let (tool_name, input, kind) = match parse_question_elicitation(params) {
+            Some((questions, input)) => ("AskUserQuestion".into(), input, AskedKind::Questions(questions)),
+            None => {
+                (ELICITATION_TOOL.into(), map_elicitation_input(params, self.agent.label()), AskedKind::Elicitation)
+            }
+        };
+        let request = PermissionRequest {
+            id: id.clone(),
+            tool_name,
+            tool_use_id,
+            description: None,
+            input,
+            suggestions: Vec::new(),
+            reason: None,
+            no_standing_grant: true,
+        };
+        self.state.lock().unwrap().asked.insert(id, Asked { rpc_id, kind });
         self.emit(AgentEvent::PermissionRequested(request));
     }
 }
@@ -607,16 +662,27 @@ impl AgentSession for AcpSession {
     fn respond(&self, request: &PermissionRequest, decision: Decision) -> anyhow::Result<()> {
         let inner = &self.inner;
         let Some(asked) = inner.state.lock().unwrap().asked.remove(&request.id) else { return Ok(()) };
-        let wanted: &[&str] = match decision {
-            Decision::Approve | Decision::Answer { .. } | Decision::StartPlan { .. } => &["allow_once", "allow_always"],
-            Decision::ApproveForSession => &["allow_always", "allow_once"],
-            Decision::Decline { .. } | Decision::Cancel | Decision::Elicit { .. } => &["reject_once", "reject_always"],
+        let reply = match asked.kind {
+            AskedKind::Permission(options) => {
+                let wanted: &[&str] = match decision {
+                    Decision::Approve | Decision::Answer { .. } | Decision::StartPlan { .. } => {
+                        &["allow_once", "allow_always"]
+                    }
+                    Decision::ApproveForSession => &["allow_always", "allow_once"],
+                    Decision::Decline { .. } | Decision::Cancel | Decision::Elicit { .. } => {
+                        &["reject_once", "reject_always"]
+                    }
+                };
+                let outcome = match pick(&options, wanted) {
+                    Some(option) => json!({ "outcome": "selected", "optionId": option }),
+                    None => json!({ "outcome": "cancelled" }),
+                };
+                json!({ "outcome": outcome })
+            }
+            AskedKind::Questions(questions) => question_elicitation_reply(&questions, &decision),
+            AskedKind::Elicitation => general_elicitation_reply(&decision),
         };
-        let outcome = match pick(&asked.options, wanted) {
-            Some(option) => json!({ "outcome": "selected", "optionId": option }),
-            None => json!({ "outcome": "cancelled" }),
-        };
-        inner.reply(&asked.rpc_id, json!({ "outcome": outcome }))?;
+        inner.reply(&asked.rpc_id, reply)?;
         if decision == Decision::Cancel {
             inner.op(Op::Cancel)?;
         }
@@ -1051,6 +1117,34 @@ pub fn map_tool(call: &Value) -> (String, Value) {
         ("read_url_content", _) | ("", "fetch") => {
             ("WebFetch".into(), json!({ "url": text(&["Url", "url", "URL"]).unwrap_or(title) }))
         }
+        ("ask_question", _) => {
+            let questions: Vec<Value> = args
+                .get("questions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|q| {
+                    let question = q.get("question")?.as_str()?;
+                    let options: Vec<Value> = q
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|o| {
+                            let label = o.as_str().or_else(|| o.get("label").and_then(Value::as_str))?;
+                            Some(json!({ "label": label, "description": "" }))
+                        })
+                        .collect();
+                    let multi = q
+                        .get("is_multi_select")
+                        .or_else(|| q.get("multiSelect"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Some(json!({ "question": question, "header": "", "options": options, "multiSelect": multi }))
+                })
+                .collect();
+            ("AskUserQuestion".into(), json!({ "questions": questions }))
+        }
         _ => {
             let name = if name.is_empty() { title } else { name.to_string() };
             let input = if args.is_object() { args.clone() } else { json!({}) };
@@ -1083,6 +1177,186 @@ fn tool_output(call: &Value) -> String {
         }
         _ => text.trim_end().to_string(),
     }
+}
+
+/// Recognize an ACP `elicitation/create` carrying Antigravity's `ask_question` tool (`q1`..`qN`
+/// with optional `q{i}_other` free-form fields) and reshape it into Claude's `AskUserQuestion`
+/// input so TJ's question modal answers it directly.
+fn parse_question_elicitation(params: &Value) -> Option<(Vec<ElicitedQuestion>, Value)> {
+    if !matches!(params.get("mode").and_then(Value::as_str), None | Some("form")) {
+        return None;
+    }
+    let props = params.get("requestedSchema")?.get("properties")?.as_object()?;
+    if props.is_empty() {
+        return None;
+    }
+    let mut questions = Vec::new();
+    let mut consumed = 0usize;
+    for i in 1.. {
+        let key = format!("q{i}");
+        let Some(spec) = props.get(&key) else { break };
+        consumed += 1;
+        let title = spec.get("title").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_string();
+        let (multi, options) = match spec.get("type").and_then(Value::as_str) {
+            Some("array") => (true, schema_options(spec.get("items")?)?),
+            Some("string") => (false, schema_options(spec).unwrap_or_default()),
+            _ => return None,
+        };
+        let other_key = format!("q{i}_other");
+        let other_key = match props.get(&other_key) {
+            Some(other) if other.get("type").and_then(Value::as_str) == Some("string") => {
+                consumed += 1;
+                Some(other_key)
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        // A plain string without choices or a companion `_other` field could be an unrelated form.
+        if options.is_empty() && other_key.is_none() {
+            return None;
+        }
+        questions.push(ElicitedQuestion { select_key: key, other_key, question: title, options, multi });
+    }
+    if questions.is_empty() || consumed != props.len() {
+        return None;
+    }
+    let input = json!({
+        "questions": questions
+            .iter()
+            .map(|q| {
+                json!({
+                    "question": q.question,
+                    "header": "",
+                    "multiSelect": q.multi,
+                    "options": q.options.iter().map(|(_, label)| json!({ "label": label, "description": "" })).collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    Some((questions, input))
+}
+
+/// `(const, title)` choices from a JSON Schema property (`oneOf` / `anyOf` / `enum`).
+fn schema_options(spec: &Value) -> Option<Vec<(String, String)>> {
+    if let Some(choices) = spec.get("oneOf").or_else(|| spec.get("anyOf")).and_then(Value::as_array) {
+        return Some(
+            choices
+                .iter()
+                .filter_map(|c| {
+                    let value = c.get("const")?.as_str()?.to_string();
+                    let label = c.get("title").and_then(Value::as_str).unwrap_or(&value).to_string();
+                    Some((value, label))
+                })
+                .collect(),
+        );
+    }
+    let values = spec.get("enum")?.as_array()?;
+    let names = spec.get("enumNames").and_then(Value::as_array);
+    Some(
+        values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                let value = v.as_str()?.to_string();
+                let label = names.and_then(|n| n.get(i)).and_then(Value::as_str).unwrap_or(&value).to_string();
+                Some((value, label))
+            })
+            .collect(),
+    )
+}
+
+/// Build the `elicitation/create` response for a user's answer to `ask_question`.
+fn question_elicitation_reply(questions: &[ElicitedQuestion], decision: &Decision) -> Value {
+    match decision {
+        Decision::Answer { answers } => {
+            let mut content = serde_json::Map::new();
+            for q in questions {
+                let Some(answer) = answers.get(&q.question).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if q.multi {
+                    if let Some(consts) = match_multi_options(answer, &q.options) {
+                        content.insert(q.select_key.clone(), json!(consts));
+                    } else if let Some(other) = &q.other_key {
+                        content.insert(other.clone(), json!(answer));
+                    } else {
+                        content.insert(q.select_key.clone(), json!([answer]));
+                    }
+                } else if let Some((value, _)) = q.options.iter().find(|(_, label)| label == answer) {
+                    content.insert(q.select_key.clone(), json!(value));
+                } else if let Some(other) = &q.other_key {
+                    content.insert(other.clone(), json!(answer));
+                } else {
+                    content.insert(q.select_key.clone(), json!(answer));
+                }
+            }
+            json!({ "action": "accept", "content": content })
+        }
+        Decision::Decline { .. } => json!({ "action": "decline" }),
+        _ => json!({ "action": "cancel" }),
+    }
+}
+
+/// Split a multi-select answer (`", "`-joined labels, in option order) back into each picked
+/// option's `const` value. Matches against the known labels directly so labels containing `", "`
+/// aren't split apart; returns `None` when the user typed an "Other" answer.
+fn match_multi_options(answer: &str, options: &[(String, String)]) -> Option<Vec<String>> {
+    fn go(rest: &str, options: &[(String, String)], picked: &mut Vec<String>) -> bool {
+        for (i, (value, label)) in options.iter().enumerate() {
+            if let Some(tail) = rest.strip_prefix(label.as_str()) {
+                if tail.is_empty() {
+                    picked.push(value.clone());
+                    return true;
+                }
+                if let Some(next) = tail.strip_prefix(", ") {
+                    picked.push(value.clone());
+                    if go(next, &options[i + 1..], picked) {
+                        return true;
+                    }
+                    picked.pop();
+                }
+            }
+        }
+        false
+    }
+    let mut picked = Vec::new();
+    go(answer, options, &mut picked).then_some(picked)
+}
+
+/// Adapt an ACP `elicitation/create` payload to the snake_case shape `ElicitationCard::parse`
+/// reads (`requested_schema`, `display_name`).
+fn map_elicitation_input(params: &Value, agent_label: &str) -> Value {
+    let mut input = if params.is_object() { params.clone() } else { json!({}) };
+    if input.get("requested_schema").is_none()
+        && let Some(schema) = params.get("requestedSchema")
+    {
+        input["requested_schema"] = schema.clone();
+    }
+    if input.get("display_name").is_none() && input.get("mcp_server_name").is_none() {
+        let server = params
+            .get("serverName")
+            .or_else(|| params.get("_meta").and_then(|m| m.get("serverName")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(agent_label);
+        input["display_name"] = json!(server);
+    }
+    input
+}
+
+/// Build the `elicitation/create` response for a general form or URL elicitation.
+fn general_elicitation_reply(decision: &Decision) -> Value {
+    let (action, content) = match decision {
+        Decision::Elicit { action, content } => (*action, content.clone()),
+        Decision::Approve | Decision::ApproveForSession => (ElicitAction::Accept, None),
+        Decision::Decline { .. } => (ElicitAction::Decline, None),
+        _ => (ElicitAction::Cancel, None),
+    };
+    let mut answer = json!({ "action": action.name() });
+    if let (ElicitAction::Accept, Some(content)) = (action, content) {
+        answer["content"] = content;
+    }
+    answer
 }
 
 #[cfg(test)]
@@ -1276,6 +1550,195 @@ mod tests {
             assert_eq!(mode_from_id(mode_id(mode)), Some(mode));
         }
         assert_eq!(mode_id(PermissionMode::FullAccess), "auto");
+    }
+
+    #[test]
+    fn ask_question_elicitation_maps_to_question_card_and_answers_back() {
+        let params = json!({
+            "sessionId": "s1",
+            "toolCallId": "call_1",
+            "mode": "form",
+            "message": "The agent has 2 questions.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Which fruit?",
+                        "oneOf": [
+                            { "const": "1", "title": "Apple" },
+                            { "const": "2", "title": "Pear" }
+                        ]
+                    },
+                    "q1_other": {
+                        "type": "string",
+                        "title": "Other",
+                        "description": "Optional free-form answer to: Which fruit?"
+                    },
+                    "q2": {
+                        "type": "array",
+                        "title": "Which fixes?",
+                        "items": {
+                            "anyOf": [
+                                { "const": "1", "title": "Fixes (hover, width, guard)" },
+                                { "const": "2", "title": "Docs" },
+                                { "const": "3", "title": "Tests (unit, integration)" }
+                            ]
+                        }
+                    },
+                    "q2_other": {
+                        "type": "string",
+                        "title": "Other",
+                        "description": "Optional free-form answer to: Which fixes?"
+                    }
+                }
+            }
+        });
+        let (questions, input) = parse_question_elicitation(&params).expect("recognized as AskUserQuestion");
+        assert_eq!(input["questions"][0]["question"], "Which fruit?");
+        assert_eq!(input["questions"][0]["multiSelect"], false);
+        assert_eq!(input["questions"][0]["options"][1]["label"], "Pear");
+        assert_eq!(input["questions"][1]["question"], "Which fixes?");
+        assert_eq!(input["questions"][1]["multiSelect"], true);
+
+        // Picked options (including multi-select labels that contain commas).
+        let picked = Decision::Answer {
+            answers: std::collections::BTreeMap::from([
+                ("Which fruit?".into(), "Pear".into()),
+                ("Which fixes?".into(), "Fixes (hover, width, guard), Tests (unit, integration)".into()),
+            ]),
+        };
+        assert_eq!(
+            question_elicitation_reply(&questions, &picked),
+            json!({ "action": "accept", "content": { "q1": "2", "q2": ["1", "3"] } })
+        );
+
+        // Free-form "Other" answers go to the companion `_other` fields.
+        let other = Decision::Answer {
+            answers: std::collections::BTreeMap::from([
+                ("Which fruit?".into(), "Mango".into()),
+                ("Which fixes?".into(), "Skip for now".into()),
+            ]),
+        };
+        assert_eq!(
+            question_elicitation_reply(&questions, &other),
+            json!({ "action": "accept", "content": { "q1_other": "Mango", "q2_other": "Skip for now" } })
+        );
+
+        assert_eq!(
+            question_elicitation_reply(&questions, &Decision::Decline { feedback: None }),
+            json!({ "action": "decline" })
+        );
+        assert_eq!(question_elicitation_reply(&questions, &Decision::Cancel), json!({ "action": "cancel" }));
+    }
+
+    #[test]
+    fn non_question_elicitation_maps_to_elicitation_card() {
+        let form = json!({
+            "mode": "form",
+            "message": "Confirm deployment",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "env": { "type": "string", "enum": ["staging", "prod"] }
+                },
+                "required": ["env"]
+            }
+        });
+        assert!(parse_question_elicitation(&form).is_none());
+        let mapped = map_elicitation_input(&form, "Antigravity");
+        assert_eq!(mapped["display_name"], "Antigravity");
+        assert_eq!(mapped["requested_schema"]["required"][0], "env");
+
+        let url = json!({ "mode": "url", "url": "https://example.com/auth", "message": "Sign in" });
+        assert!(parse_question_elicitation(&url).is_none());
+
+        assert_eq!(
+            general_elicitation_reply(&Decision::Elicit {
+                action: ElicitAction::Accept,
+                content: Some(json!({ "env": "staging" })),
+            }),
+            json!({ "action": "accept", "content": { "env": "staging" } })
+        );
+        assert_eq!(
+            general_elicitation_reply(&Decision::Elicit { action: ElicitAction::Decline, content: None }),
+            json!({ "action": "decline" })
+        );
+        assert_eq!(general_elicitation_reply(&Decision::Cancel), json!({ "action": "cancel" }));
+    }
+
+    #[test]
+    fn ask_question_tool_call_maps_to_ask_user_question() {
+        let call = json!({
+            "name": "ask_question",
+            "args": {
+                "questions": [{
+                    "question": "Which fruit?",
+                    "options": ["Apple", "Pear"],
+                    "is_multi_select": false
+                }]
+            }
+        });
+        let (name, input) = map_tool(&call);
+        assert_eq!(name, "AskUserQuestion");
+        assert_eq!(input["questions"][0]["question"], "Which fruit?");
+        assert_eq!(input["questions"][0]["options"][0]["label"], "Apple");
+        assert_eq!(input["questions"][0]["multiSelect"], false);
+    }
+
+    /// Runs the real `agy` (signed in) and answers its `ask_question` through TJ's question format:
+    /// `cargo test -- --ignored live_antigravity_question_is_answered`.
+    #[test]
+    #[ignore]
+    fn live_antigravity_question_is_answered() {
+        let dir = std::env::temp_dir().join(format!("tj-acp-question-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut options = AcpOptions::antigravity(dir.clone());
+        options.model = Some("gemini-3.8-flash".into());
+        options.effort = Some("low".into());
+        // Even in Full access, ask_question must still prompt the user rather than auto-approving.
+        options.permission_mode = PermissionMode::FullAccess;
+        options.eighty_twenty = false;
+        let (session, events) = AcpSession::spawn(&options).unwrap();
+        session
+            .send_message(
+                "Use the ask_question tool to ask me which fruit I prefer, with the options Apple and Pear. Then reply with only the fruit I chose.",
+                &[],
+            )
+            .unwrap();
+        let (mut asked, mut reply) = (false, String::new());
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while Instant::now() < deadline {
+            let Ok(event) = smol::block_on(async {
+                smol::future::or(async { events.recv().await.map_err(|_| ()) }, async {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                    Err(())
+                })
+                .await
+            }) else {
+                continue;
+            };
+            match event {
+                AgentEvent::PermissionRequested(request) if request.tool_name == "AskUserQuestion" => {
+                    asked = true;
+                    let question = request.input["questions"][0]["question"].as_str().unwrap().to_string();
+                    let answers = std::collections::BTreeMap::from([(question, "Pear".to_string())]);
+                    session.respond(&request, Decision::Answer { answers }).unwrap();
+                }
+                AgentEvent::TextDelta(t) => reply.push_str(&t),
+                AgentEvent::TurnFinished { is_error, error, .. } => {
+                    assert!(!is_error, "{error:?}");
+                    break;
+                }
+                AgentEvent::Exited { stderr, .. } => panic!("agy exited: {stderr}"),
+                AgentEvent::Error(err) => panic!("{err}"),
+                _ => {}
+            }
+        }
+        assert!(asked, "expected AskUserQuestion via ACP elicitation/create");
+        assert!(reply.contains("Pear"), "expected Pear in reply: {reply}");
+        drop(session);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Runs the real `agy` (signed in) on a cheap model: `cargo test -- --ignored live_antigravity`.
