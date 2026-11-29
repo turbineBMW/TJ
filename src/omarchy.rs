@@ -271,7 +271,9 @@ impl Palette {
         set("input.border", border.clone());
         set("ring", accent.clone());
         set("caret", fg.clone());
-        set("selection.background", alpha(&selection, 0xcc));
+        // Selected text sits on the theme's accent. gpui-kit caps a selection at 30% opacity
+        // and draws the text in its own colour on top, so this is as strong as it can be.
+        set("selection.background", alpha(&accent, 0x4c));
         set("muted.background", chrome.clone());
         set("muted.foreground", muted.clone());
         set("accent.background", tint(&bg, 0.08));
@@ -691,6 +693,7 @@ blue = "#509475"
         assert_eq!(config["mode"], "dark");
         assert_eq!(config["font.family"], "Noto Sans");
         assert_eq!(colors["primary.background"], "#509475");
+        assert_eq!(colors["selection.background"], "#5094754c");
         // The content is the theme's background; the surfaces around it are Chrome's for it.
         let chrome = chrome_colors("#111c18", false).unwrap();
         assert_eq!(colors["background"], "#111c18");
