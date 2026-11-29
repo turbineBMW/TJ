@@ -47,10 +47,6 @@ gpui_kit::actions!(thread, [FirstMessage, PreviousMessage, NextMessage, LastMess
 
 /// How long a message's label in the message navigator may be.
 const MESSAGE_LABEL: usize = 30;
-/// The navigator's width, whatever the label.
-const MESSAGE_NAV_WIDTH: f32 = 480.0;
-/// Room under the last row for the message navigator, so it covers nothing at the end.
-const MESSAGE_NAV_ROOM: f32 = 48.0;
 /// The list of the user's messages the navigator opens: its width, and how long each line may be.
 const MESSAGE_MENU_WIDTH: f32 = 520.0;
 const MESSAGE_MENU_LINE: usize = 72;
@@ -194,16 +190,23 @@ const STOP_SIZE: f32 = 10.0;
 /// How far (pixels) the crest of the spinner verb's wave lifts a letter.
 const WAVE_LIFT: f32 = 2.5;
 
-/// The spinner verb `steps` into a turn, as Claude Code shows it under the conversation, with
-/// the wave lifting its letters one at a time.
+/// The spinner verb `steps` into a turn, shown in the composer's top strip with the wave lifting
+/// its letters one at a time.
 fn spinner_line(seed: u64, steps: u64, color: Hsla) -> impl IntoElement {
     let text = format!("{}…", crate::working::verb(seed, steps));
     let letters = text.chars().count();
-    h_flex().id("spinner-verb").test_support().text_sm().text_color(color).children(
-        text.chars()
-            .zip(crate::working::wave(steps, letters))
-            .map(|(letter, lift)| div().relative().top(px(-WAVE_LIFT * lift)).child(letter.to_string())),
-    )
+    h_flex()
+        .debug_selector(|| "spinner-verb".into())
+        .id("spinner-verb")
+        .test_support()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .children(
+            text.chars()
+                .zip(crate::working::wave(steps, letters))
+                .map(|(letter, lift)| div().relative().top(px(-WAVE_LIFT * lift)).child(letter.to_string())),
+        )
 }
 
 /// Who the thread is and where it keeps its transcript.
@@ -3355,7 +3358,7 @@ impl ThreadView {
             None
         };
         let accent = cx.theme().primary;
-        let spinner = working.map(|(_, steps, seed)| spinner_line(seed, steps, accent));
+        let spinner = working.map(|(_, steps, seed)| spinner_line(seed, steps, accent).into_any_element());
 
         let nav = self.message_nav(cx);
         let has_messages = nav.count > 0;
@@ -3369,14 +3372,13 @@ impl ThreadView {
                     .w_full()
                     .justify_center()
                     .child(div().w_full().max_w(px(MAX_CONVERSATION_WIDTH)).child(row))
-                    .when(last && has_messages, |el| el.pb(px(MESSAGE_NAV_ROOM)))
+                    .when(last, |el| el.pb_2())
             })
         })
         .scrollbar(true)
         // The message navigator has its own way to the end.
         .jump_button(!has_messages)
         .with_bottom_fade(bg);
-        let message_nav = has_messages.then(|| self.render_message_nav(&nav, cx));
 
         let menus = self.menus.clone();
         let (account_id, account_name, mode) = (self.account_id.clone(), self.account_name.clone(), self.mode);
@@ -3572,8 +3574,11 @@ impl ThreadView {
             .tooltip("Attach images or files (or paste or drop them here)")
             .on_click(cx.listener(|this, _, window, cx| this.pick_files(window, cx)));
 
-        let card = self.render_composer_card(attach, account_menu, mode_menu, model_menu, cx).into_any_element();
-        if self.is_fresh() {
+        let status_strip =
+            (!fresh).then(|| self.render_status_strip(spinner, has_messages.then_some(&nav), cx)).flatten();
+        let card =
+            self.render_composer_card(status_strip, attach, account_menu, mode_menu, model_menu, cx).into_any_element();
+        if fresh {
             return self.render_intro(card, cx).into_any_element();
         }
 
@@ -3588,21 +3593,19 @@ impl ThreadView {
             .size_full()
             .rounded_t(px(crate::panes::CONTENT_RADIUS))
             .bg(bg)
-            .child(div().relative().flex_1().min_h_0().child(transcript).children(message_nav))
-            .when_some(spinner, |el, spinner| {
-                el.child(
-                    h_flex()
-                        .w_full()
-                        .justify_center()
-                        // Lined up with the messages' text.
-                        .child(div().w_full().max_w(px(MAX_CONVERSATION_WIDTH)).px_4().pt_1().pb_2().child(spinner)),
-                )
-            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(transcript)
+                    .when(has_messages, |el| el.child(self.render_transcript_watch(cx))),
+            )
             .child(
                 h_flex()
                     .w_full()
                     .justify_center()
-                    .pb_3()
+                    .pb_2()
                     // Same width and inset as the messages above, so the edges line up.
                     .child(div().w_full().max_w(px(MAX_CONVERSATION_WIDTH)).px_3().child(card)),
             )
@@ -3610,13 +3613,77 @@ impl ThreadView {
             .into_any_element()
     }
 
-    /// A pill over the bottom of the transcript for reading back through what the user sent:
-    /// First, Previous, which message this is (a list of them all when clicked), Next, Last,
-    /// and the end of the conversation.
+    /// Watches the transcript bounds so a scroll or click in the conversation ends a message pick
+    /// from the navigator.
+    fn render_transcript_watch(&self, cx: &mut Context<Self>) -> AnyElement {
+        let frame = self.transcript_bounds.clone();
+        let pinned = self.message_pin.is_some();
+        let view = cx.entity().downgrade();
+        canvas(
+            {
+                let frame = frame.clone();
+                move |bounds, _, _| frame.set(bounds)
+            },
+            move |_, _, window, _| {
+                if !pinned {
+                    return;
+                }
+                let unpin = move |at: Point<Pixels>, phase: DispatchPhase, cx: &mut App| {
+                    if phase == DispatchPhase::Capture && frame.get().contains(&at) {
+                        view.update(cx, |t, cx| t.unpin_message(cx)).ok();
+                    }
+                };
+                let on_press = unpin.clone();
+                window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| unpin(e.position, phase, cx));
+                window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| on_press(e.position, phase, cx));
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    /// A slim docked header strip on the composer card: the working spinner on the left and the
+    /// message navigator on the right. Sharing one row keeps the bottom compact and avoids any
+    /// layout jump when a turn starts or ends.
+    fn render_status_strip(
+        &self,
+        spinner: Option<AnyElement>,
+        nav: Option<&MessageNav>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if spinner.is_none() && nav.is_none() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (border, bg) = (theme.border, theme.background);
+        let nav = nav.map(|nav| self.render_message_nav(nav, cx));
+        Some(
+            h_flex()
+                .w_full()
+                .min_h(px(28.))
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_0p5()
+                .rounded_t(px(11.))
+                .bg(bg.opacity(0.55))
+                .border_b_1()
+                .border_color(border)
+                .when_some(spinner, |el, s| el.child(div().flex_shrink_0().pl_1().child(s)))
+                .child(div().flex_1().min_w_0().flex().justify_end().children(nav))
+                .into_any_element(),
+        )
+    }
+
+    /// Controls in the composer's top strip for reading back through what the user sent:
+    /// First/Last (when there are more than two), Previous, which message this is (a list of them
+    /// all when clicked), Next, and a jump to the end of the conversation.
     fn render_message_nav(&self, nav: &MessageNav, cx: &mut Context<Self>) -> AnyElement {
         use gpui_kit::assets::IconName;
         let theme = cx.theme();
-        let (border, bg, radius, muted) = (theme.border, theme.background, theme.radius_full(), theme.muted_foreground);
+        let (border, radius, muted) = (theme.border, theme.radius_full(), theme.muted_foreground);
         let texts = self.message_texts();
         // Its label once the helper model has written one, else how it starts.
         let names: Vec<(Option<String>, String)> = texts
@@ -3629,15 +3696,16 @@ impl ThreadView {
             (None, _) => message_line(&texts[n], MESSAGE_LABEL),
         };
         let label = match nav.current {
-            Some(n) => format!("{} of {} · {}", n + 1, nav.count, short(n)),
+            Some(n) => format!("{}/{} · {}", n + 1, nav.count, short(n)),
             None if nav.count == 1 => "1 message".to_string(),
             None => format!("{} messages", nav.count),
         };
         let scrolled_up = self.scroller.read(cx).is_scrolled_up();
+        let show_ends = nav.count > 2;
         let button = |id: &'static str, icon: IconName, tip: &str, key: &str, disabled: bool| {
             Button::new(id)
                 .ghost()
-                .small()
+                .xsmall()
                 .icon(icon)
                 .tooltip(crate::keybindings::tooltip(tip, key, cx))
                 .rounded(radius)
@@ -3660,7 +3728,7 @@ impl ThreadView {
             .on_click(step(MessageStep::Last));
         let end = Button::new("message-end")
             .ghost()
-            .small()
+            .xsmall()
             .icon(IconName::ArrowDown)
             .tooltip("Jump to latest")
             .rounded(radius)
@@ -3670,8 +3738,8 @@ impl ThreadView {
                 this.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
             }));
         let (thread, current) = (cx.entity(), nav.current);
-        let list = Button::new("message-list").ghost().small().label(label).rounded(radius).dropdown_menu_with_anchor(
-            Anchor::BottomCenter,
+        let list = Button::new("message-list").ghost().xsmall().label(label).rounded(radius).dropdown_menu_with_anchor(
+            Anchor::BottomRight,
             move |menu, _, _| {
                 let mut menu = menu
                     .scrollable(true)
@@ -3711,83 +3779,30 @@ impl ThreadView {
             },
         );
 
-        // A scroll or click in the transcript ends a pick by the navigator; its own clicks don't.
-        let (frame, pill) = (self.transcript_bounds.clone(), Rc::new(Cell::new(Bounds::default())));
-        let pinned = self.message_pin.is_some();
-        let view = cx.entity().downgrade();
-        let watch = canvas(
-            {
-                let frame = frame.clone();
-                move |bounds, _, _| frame.set(bounds)
-            },
-            {
-                let pill = pill.clone();
-                move |_, _, window, _| {
-                    if !pinned {
-                        return;
-                    }
-                    let unpin = move |at: Point<Pixels>, phase: DispatchPhase, cx: &mut App| {
-                        if phase == DispatchPhase::Capture && frame.get().contains(&at) && !pill.get().contains(&at) {
-                            view.update(cx, |t, cx| t.unpin_message(cx)).ok();
-                        }
-                    };
-                    let on_press = unpin.clone();
-                    window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| unpin(e.position, phase, cx));
-                    window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| on_press(e.position, phase, cx));
-                }
-            },
-        )
-        .absolute()
-        .size_full();
-        let pill_bounds = canvas(move |bounds, _, _| pill.set(bounds), |_, _, _, _| {}).absolute().size_full();
-
-        div()
-            .absolute()
-            .inset_0()
-            .child(watch)
-            .child(
-                div().absolute().left_0().right_0().bottom_2().flex().justify_center().child(
-                    h_flex()
-                        .id("message-nav")
-                        .relative()
-                        // A fixed width, so it doesn't jump about as the label changes; in a
-                        // narrow pane the label gives way.
-                        .w(px(MESSAGE_NAV_WIDTH))
-                        .max_w(relative(0.95))
-                        .gap_0p5()
-                        .p_1()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .shadow_md()
-                        .child(pill_bounds)
-                        .child(first)
-                        .child(previous)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .flex()
-                                .justify_center()
-                                .text_color(muted)
-                                .child(list),
-                        )
-                        .child(next)
-                        .child(last)
-                        .child(div().w_px().h_4().mx_0p5().bg(border))
-                        .child(end),
-                ),
-            )
+        h_flex()
+            .debug_selector(|| "message-nav".into())
+            .id("message-nav")
+            .test_support()
+            .min_w_0()
+            .max_w_full()
+            .items_center()
+            .gap_0p5()
+            .when(show_ends, |el| el.child(div().flex_shrink_0().child(first)))
+            .child(div().flex_shrink_0().child(previous))
+            .child(div().min_w_0().overflow_hidden().flex().text_color(muted).child(list))
+            .child(div().flex_shrink_0().child(next))
+            .when(show_ends, |el| el.child(div().flex_shrink_0().child(last)))
+            .child(div().flex_shrink_0().w_px().h_3p5().mx_0p5().bg(border))
+            .child(div().flex_shrink_0().child(end))
             .into_any_element()
     }
 
-    /// The prompt card: attachments, the prompt, and a row of menus with a round send button
-    /// (a red stop button while the agent works). The same card on the start screen and in a
-    /// session.
+    /// The prompt card: an optional docked top status strip (working spinner + message navigator),
+    /// attachments, the prompt, and a row of menus with a round send button (a red stop button
+    /// while the agent works). The same card on the start screen and in a session.
     fn render_composer_card(
         &self,
+        header: Option<AnyElement>,
         attach: impl IntoElement,
         account_menu: impl IntoElement,
         mode_menu: impl IntoElement,
@@ -3799,7 +3814,14 @@ impl ThreadView {
         let (accent, accent_fg) = (theme.primary, theme.primary_foreground);
         let can_send = self.agent.is_some() || self.backend.is_some();
         let fresh = self.is_fresh();
-        let button = div().flex_none().size_8().rounded_full().flex().items_center().justify_center().cursor_pointer();
+        let button = div()
+            .flex_none()
+            .map(|el| if fresh { el.size_8() } else { el.size_7() })
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer();
         let send = if self.status != Status::Idle {
             // The theme's red, so stopping reads as stopping.
             let (stop, stop_fg) = (theme.danger, theme.danger_foreground);
@@ -3817,14 +3839,9 @@ impl ThreadView {
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         };
 
-        self.composer_frame(cx)
+        let body = v_flex()
             .w_full()
-            .gap_2()
-            .p_3()
-            .rounded_xl()
-            .border_1()
-            .border_color(border)
-            .bg(card)
+            .map(|el| if fresh { el.gap_2().p_3() } else { el.gap_1().px_3().py_2() })
             .children(self.render_attachments(cx))
             // Roomier on the start screen; in a session it grows with what's typed.
             .child(div().when(fresh, |el| el.min_h(px(64.))).child(self.prompt_box(false, cx)))
@@ -3832,6 +3849,7 @@ impl ThreadView {
             .child(crate::caret::overlay_growing(&self.prompt, card))
             .child(
                 h_flex()
+                    .items_center()
                     .gap_1()
                     .text_color(muted)
                     .child(attach)
@@ -3840,7 +3858,19 @@ impl ThreadView {
                     .child(div().flex_1())
                     .child(model_menu)
                     .child(send),
-            )
+            );
+
+        self.composer_frame(cx)
+            .debug_selector(|| "composer-card".into())
+            .id("composer-card")
+            .test_support()
+            .w_full()
+            .rounded_xl()
+            .border_1()
+            .border_color(border)
+            .bg(card)
+            .children(header)
+            .child(body)
     }
 
     /// Before the first message: a heading, a large prompt card, and where the session will run.
@@ -5718,6 +5748,38 @@ mod tests {
         thread.update(cx, |t, cx| t.send("fourth", cx));
         assert_eq!(picked(cx), None);
         assert!(thread.read_with(cx, |t, cx| t.scroller.read(cx).is_following_tail()));
+    }
+
+    #[gpui_kit::test]
+    fn the_spinner_and_message_navigator_share_the_composers_top_strip(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        thread.update(cx, |t, cx| t.send("first", cx));
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let card_running = cx.debug_bounds("composer-card").expect("composer card");
+        let spinner = cx.debug_bounds("spinner-verb").expect("working spinner");
+        let nav = cx.debug_bounds("message-nav").expect("message navigator");
+        assert!(spinner.right() < nav.left(), "spinner on the left, navigator on the right");
+        assert!(spinner.bottom() > nav.top() && nav.bottom() > spinner.top(), "both share one row");
+        assert!(spinner.top() >= card_running.top() && nav.bottom() <= card_running.bottom(), "docked inside the card");
+        assert!(card_running.size.height <= px(130.), "compact dock height, got {:?}", card_running.size.height);
+
+        thread.update(cx, |t, cx| {
+            t.handle(
+                AgentEvent::TurnFinished {
+                    cost_usd: None,
+                    process_total_usd: None,
+                    duration_ms: None,
+                    is_error: false,
+                    error: None,
+                },
+                cx,
+            );
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        let card_idle = cx.debug_bounds("composer-card").expect("composer card when idle");
+        assert_eq!(card_idle.size.height, card_running.size.height, "stopping a turn causes no vertical layout jump");
     }
 
     #[gpui_kit::test]
