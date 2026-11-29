@@ -12,6 +12,7 @@ use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke};
 
 use crate::panes;
 use crate::settings::Settings;
+use crate::thread;
 use crate::workspace;
 
 /// Where a command sits in the Keybindings tab.
@@ -60,6 +61,7 @@ macro_rules! command {
 
 const WS: &str = workspace::CONTEXT;
 const PANES: &str = panes::CONTEXT;
+const THREAD: &str = thread::CONTEXT;
 
 /// Every command with a shortcut, in the order the Keybindings tab lists them.
 pub static COMMANDS: &[Command] = &[
@@ -86,6 +88,11 @@ pub static COMMANDS: &[Command] = &[
         ["ctrl-shift-j"],
         workspace::OpenActivity
     ),
+    // Only inside a thread, so terminals keep Alt and the arrows for their shell.
+    command!("first_message", "Go to your first message", Projects, THREAD, ["alt-home"], thread::FirstMessage),
+    command!("previous_message", "Go to your previous message", Projects, THREAD, ["alt-up"], thread::PreviousMessage),
+    command!("next_message", "Go to your next message", Projects, THREAD, ["alt-down"], thread::NextMessage),
+    command!("last_message", "Go to your last message", Projects, THREAD, ["alt-end"], thread::LastMessage),
     command!(
         "send_to_agent",
         "Send the terminal's selection to the agent",

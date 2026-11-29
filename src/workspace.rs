@@ -133,6 +133,9 @@ pub struct Workspace {
     changes: HashMap<String, Entity<ProjectChanges>>,
     /// Per account: the models `claude` offers it (loaded once, in the background).
     models: HashMap<String, Vec<crate::agent::ModelChoice>>,
+    /// The models `agy models` lists, for the Models tab (empty without `agy`).
+    agy_models: Option<Vec<crate::agent::ModelChoice>>,
+    agy_models_loading: bool,
     models_loading: std::collections::HashSet<String>,
     /// Per account and project folder: the slash commands `claude` accepts there (loaded once,
     /// in the background; a project's own commands and skills are part of it).
@@ -165,6 +168,7 @@ impl Workspace {
             problem = Some(format!("Accounts file problem, using detected accounts instead: {err:#}").into());
             Accounts::detect(&home)
         });
+        cx.set_global(account_dirs(&accounts, &home, !launch.no_summaries));
         let state = State::load(&paths).unwrap_or_else(|err| {
             // Starting over saves at once, so keep the old file where the user can get it back.
             problem = Some(
@@ -206,6 +210,8 @@ impl Workspace {
             problem,
             changes: HashMap::new(),
             models: HashMap::new(),
+            agy_models: None,
+            agy_models_loading: false,
             models_loading: Default::default(),
             commands: Default::default(),
             commands_loading: Default::default(),
@@ -480,6 +486,46 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// List every model the Models tab offers: each Claude account's, and Antigravity's when
+    /// `agy` is installed. Each list is asked for once.
+    fn load_helper_models(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.accounts.accounts.iter().map(|a| a.id.clone()).collect();
+        for id in ids {
+            self.load_models(&id, cx);
+        }
+        if self.no_summaries || self.agy_models.is_some() || self.agy_models_loading {
+            return;
+        }
+        if !crate::agent::acp::on_path("agy") {
+            self.agy_models = Some(Vec::new());
+            return;
+        }
+        self.agy_models_loading = true;
+        cx.spawn(async move |this, cx| {
+            let models = cx.background_executor().spawn(async { crate::helper::antigravity_models() }).await;
+            let _ = this.update(cx, |this: &mut Workspace, cx| {
+                this.agy_models_loading = false;
+                match models {
+                    Ok(models) => this.agy_models = Some(models),
+                    Err(err) => eprintln!("tj: could not list Antigravity's models: {err:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// What a background job's menu in the Models tab offers.
+    pub(crate) fn helper_options(&self) -> Vec<crate::helper::MenuOption> {
+        let models = |id: &str| self.models.get(id).cloned().unwrap_or_else(crate::agent::ModelChoice::fallback);
+        crate::helper::options(&self.account_names(), &self.accounts.default, &models, self.agy_models.as_deref())
+    }
+
+    /// Each account's id and name.
+    pub(crate) fn account_names(&self) -> Vec<(String, String)> {
+        self.accounts.accounts.iter().map(|a| (a.id.clone(), a.name.clone())).collect()
     }
 
     /// Ask `claude` once, in the background, which slash commands a project offers on an account.
@@ -1311,6 +1357,7 @@ impl Workspace {
             return;
         }
         self.accounts.default = account_id.to_string();
+        cx.set_global(account_dirs(&self.accounts, &self.home, !self.no_summaries));
         if let Err(err) = self.accounts.save_default(&self.paths) {
             self.problem = Some(format!("Could not save the default account: {err:#}").into());
         }
@@ -1319,6 +1366,7 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_helper_models(cx);
         let workspace = cx.entity().downgrade();
         let view = cx.new(|cx| crate::settings_view::SettingsView::new(workspace, window, cx));
         self.settings_view = Some(view.downgrade());
@@ -1455,7 +1503,7 @@ impl Workspace {
             let config_dir = self
                 .active_thread()
                 .and_then(|t| self.accounts.get(&t.read(cx).account_id).and_then(|a| a.config_path(&self.home)));
-            Summarizer::Claude { config_dir }
+            Summarizer::Model(crate::helper::target(crate::helper::Job::Changes, config_dir, cx))
         };
         let requests = self.active_thread().map(|t| t.read(cx).recent_requests(3)).unwrap_or_default();
         changes.update(cx, |c, cx| {
@@ -1499,7 +1547,7 @@ impl Workspace {
             let config_dir = self
                 .active_thread()
                 .and_then(|t| self.accounts.get(&t.read(cx).account_id).and_then(|a| a.config_path(&self.home)));
-            Summarizer::Claude { config_dir }
+            Summarizer::Model(crate::helper::target(crate::helper::Job::Changes, config_dir, cx))
         };
         changes.update(cx, |c, cx| {
             // Focus first, so only this file is summarized.
@@ -2617,6 +2665,15 @@ fn processes_to_stop(mut idle: Vec<(String, Duration, bool)>) -> Vec<String> {
     stop
 }
 
+/// Each account's Claude config directory, for background jobs that name an account.
+fn account_dirs(accounts: &Accounts, home: &std::path::Path, enabled: bool) -> crate::helper::AccountDirs {
+    crate::helper::AccountDirs {
+        enabled,
+        default: accounts.get(&accounts.default).and_then(|a| a.config_path(home)),
+        dirs: accounts.accounts.iter().map(|a| (a.id.clone(), a.config_path(home))).collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Launch, Workspace};
@@ -3640,8 +3697,8 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog), "the button opens the modal");
-        // General first; Ctrl+PageDown moves to Appearance.
-        cx.simulate_keystrokes("ctrl-pagedown");
+        // General first, then Models; Ctrl+PageDown twice moves to Appearance.
+        cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown");
         cx.update(|window, cx| {
             window.render_frame(cx);
             window.click(SharedString::from("transparent-sidebar"), cx);
@@ -3664,7 +3721,7 @@ mod tests {
         let mono =
             |cx: &mut VisualTestContext| cx.update(|_, cx| cx.global::<crate::settings::Settings>().mono_font.clone());
         // Appearance: Follow theme, Interface font, Monospace font.
-        cx.simulate_keystrokes("ctrl-pagedown down down enter");
+        cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown down down enter");
         assert_eq!(view.read_with(cx, |v, _| v.picking_font()), Some(FontKind::Mono), "Enter opens the list");
         cx.simulate_input("r ");
         assert_eq!(view.read_with(cx, |v, _| v.picking_font()), Some(FontKind::Mono), "R and Space are typed");
@@ -4012,6 +4069,25 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_background_job_is_moved_to_another_model_from_the_models_tab(cx: &mut TestAppContext) {
+        use crate::helper::{Choice, Job};
+        let (window, workspace, paths, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("ctrl-,");
+        let options = workspace.read_with(cx, |w, _| w.helper_options());
+        let default = options.iter().position(|o| o.choice == Choice::default()).expect("Haiku is offered");
+        // The first row is the thread overview; Enter moves it to the next model in its menu.
+        cx.simulate_keystrokes("ctrl-pagedown enter");
+        let saved = crate::settings::Settings::load(&paths);
+        assert_eq!(saved.helper(Job::Overview), options[default + 1].choice);
+        assert_eq!(saved.helper(Job::Labels), Choice::default(), "the other jobs keep theirs");
+        // Left goes back, and the default isn't written down.
+        cx.simulate_keystrokes("left");
+        assert!(crate::settings::Settings::load(&paths).helper_models.is_empty());
+    }
+
+    #[gpui_kit::test]
     fn a_shortcut_is_recorded_from_the_keybindings_tab(cx: &mut TestAppContext) {
         let (window, workspace, paths, _) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
@@ -4019,7 +4095,7 @@ mod tests {
         cx.simulate_keystrokes("ctrl-,");
         assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog), "Ctrl+, opens settings");
         let view = workspace.read_with(cx, |w, _| w.settings_view.clone()).and_then(|v| v.upgrade()).unwrap();
-        cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown");
+        cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown ctrl-pagedown");
         // The first row is "Next project"; Enter waits for its new key.
         cx.simulate_keystrokes("enter");
         assert_eq!(view.read_with(cx, |v, _| v.recording()), Some("next_project"));
