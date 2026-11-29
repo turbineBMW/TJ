@@ -1,9 +1,11 @@
 //! The boundary between TJ's UI and a coding agent.
 //!
 //! A backend runs one agent session and reports what happens as [`AgentEvent`]s on a
-//! channel; the UI drives it through [`AgentSession`]. Claude is the only backend today
-//! ([`claude`]); [`ScriptedAgent`] replays canned events for demos and tests.
+//! channel; the UI drives it through [`AgentSession`]. The backends are Claude Code
+//! ([`claude`]) and agents that speak ACP, Antigravity so far ([`acp`]); [`ScriptedAgent`]
+//! replays canned events for demos and tests.
 
+pub mod acp;
 pub mod claude;
 pub mod pricing;
 
@@ -15,8 +17,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Which coding agent runs a thread. Claude is the only backend today; the others are the
-/// agents T3 Code supports, listed so a thread can name one (and show its mark) once TJ
+/// Which coding agent runs a thread. Claude and Antigravity have backends; the others are
+/// the agents T3 Code supports, listed so a thread can name one (and show its mark) once TJ
 /// grows a backend for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -106,6 +108,29 @@ impl PermissionMode {
             Self::Auto => "Auto",
             Self::Plan => "Plan",
             Self::FullAccess => "Full access",
+        }
+    }
+}
+
+/// A permission mode as the thread's agent names and explains it, for the mode menu.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModeChoice {
+    pub mode: PermissionMode,
+    pub name: String,
+    /// Empty for Claude's, whose names say enough.
+    pub description: String,
+}
+
+impl ModeChoice {
+    /// An agent's modes before its session has listed them: TJ's own for Claude, the agent's
+    /// for the others.
+    pub fn defaults(agent: AgentKind) -> Vec<Self> {
+        match agent {
+            AgentKind::Antigravity => acp::antigravity_modes(),
+            _ => PermissionMode::ALL
+                .into_iter()
+                .map(|mode| Self { mode, name: mode.label().into(), description: String::new() })
+                .collect(),
         }
     }
 }
@@ -214,6 +239,10 @@ pub struct UsageWindow {
     /// For a spending limit: what's been spent and the cap.
     #[serde(default)]
     pub spend: Option<Spend>,
+    /// One of the account's own limits although it's scoped to some models (Antigravity's
+    /// model groups), so it's always shown, not only near its end like a model's extra limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always_shown: bool,
 }
 
 /// Money spent against a limit, in the currency's units (dollars, not cents).
@@ -243,6 +272,13 @@ pub enum AgentEvent {
     },
     /// The model that answered (it changes when the model is switched mid-session).
     ModelInUse(String),
+    /// The models this session offers, for the thread's model menu (agents that list them
+    /// when a session starts rather than up front).
+    Models(Vec<ModelChoice>),
+    /// The agent named the conversation.
+    Title(String),
+    /// The permission modes this session offers, in the agent's own words.
+    Modes(Vec<ModeChoice>),
     /// A new block of assistant text begins; following deltas belong to it.
     TextStarted,
     TextDelta(String),
@@ -375,6 +411,17 @@ pub struct ModelChoice {
 }
 
 impl ModelChoice {
+    /// An agent's menu before any of its sessions has listed its models.
+    pub fn unlisted(agent: AgentKind) -> Vec<Self> {
+        vec![Self {
+            value: "default".into(),
+            name: "Default".into(),
+            description: format!("{}'s default model. The others show once a session has started.", agent.label()),
+            resolved: None,
+            efforts: Vec::new(),
+        }]
+    }
+
     /// Used until `claude` has listed the real ones (and if it can't).
     pub fn fallback() -> Vec<Self> {
         let effort = ["low", "medium", "high", "xhigh", "max"].map(String::from).to_vec();

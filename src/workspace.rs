@@ -14,7 +14,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
-use crate::agent::{AgentEvent, claude::SessionOptions};
+use crate::agent::{AgentEvent, AgentKind, acp::AcpOptions, claude::SessionOptions};
 use crate::agent_slot::{AgentSlot, AgentSlotEvent};
 use crate::attention::{self, Attention, AttentionKind, Reminder};
 use crate::changes::{ProjectChanges, ReviewEvent, ReviewView, Summarizer};
@@ -340,12 +340,22 @@ impl Workspace {
         if !self.threads.contains_key(thread_id) {
             let account = self.accounts.resolve(meta.account.as_deref(), project.account.as_deref()).clone();
             let project_path = project.path.clone();
+            let agent = meta.agent;
+            let claude = agent == AgentKind::Claude;
             // A Claude session lives in its account's config directory; resume it only there.
-            let session_id = meta.session_id.clone().filter(|_| meta.session_account.as_deref() == Some(&account.id));
+            let session_id =
+                meta.session_id.clone().filter(|_| !claude || meta.session_account.as_deref() == Some(&account.id));
             let mode = meta.mode.or(project.mode).unwrap_or_default();
             // The thread's own model and effort, else the project's, else `--model` / defaults.
-            let model_choice = meta.model.clone().or(project.model.clone()).or(self.model.clone());
-            let effort = meta.effort.clone().or(project.effort.clone());
+            // The project's and `--model` name Claude models, so other agents only have their own.
+            let (model_choice, effort) = if claude {
+                (
+                    meta.model.clone().or(project.model.clone()).or(self.model.clone()),
+                    meta.effort.clone().or(project.effort.clone()),
+                )
+            } else {
+                (meta.model.clone(), meta.effort.clone())
+            };
             let setup = ThreadSetup {
                 model_choice: model_choice.clone(),
                 effort: effort.clone(),
@@ -356,27 +366,37 @@ impl Workspace {
                 account_name: account.name.clone(),
                 transcript: self.scripted.is_none().then(|| self.paths.transcript(&meta.id)),
             };
+            let eighty_twenty = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.eighty_twenty);
+            let notes = std::env::current_exe().ok().map(|binary| {
+                Box::new(crate::agent::claude::NotesServer {
+                    binary,
+                    context: crate::notes_mcp::Context {
+                        file: crate::notes::notes_file(&self.paths.data_dir, &project.id),
+                        project_dir: project.path.clone(),
+                        project_name: project.name.clone(),
+                        thread: Some(meta.id.clone()),
+                        transcript: Some(self.paths.transcript(&meta.id)),
+                    },
+                })
+            });
             let backend = match self.scripted.take() {
                 Some(events) => Backend::Scripted(events),
+                None if agent == AgentKind::Antigravity => Backend::Acp(AcpOptions {
+                    model: model_choice,
+                    effort,
+                    permission_mode: mode,
+                    eighty_twenty,
+                    notes,
+                    ..AcpOptions::antigravity(project.path.clone())
+                }),
                 None => Backend::Claude(SessionOptions {
                     cwd: project.path.clone(),
                     config_dir: account.config_path(&self.home),
                     model: model_choice,
                     effort,
                     permission_mode: mode,
-                    eighty_twenty: cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.eighty_twenty),
-                    notes: std::env::current_exe().ok().map(|binary| {
-                        Box::new(crate::agent::claude::NotesServer {
-                            binary,
-                            context: crate::notes_mcp::Context {
-                                file: crate::notes::notes_file(&self.paths.data_dir, &project.id),
-                                project_dir: project.path.clone(),
-                                project_name: project.name.clone(),
-                                thread: Some(meta.id.clone()),
-                                transcript: Some(self.paths.transcript(&meta.id)),
-                            },
-                        })
-                    }),
+                    eighty_twenty,
+                    notes,
                     ..Default::default()
                 }),
             };
@@ -384,6 +404,7 @@ impl Workspace {
             let id = thread_id.to_string();
             self._subscriptions.push(cx.subscribe(&thread, move |this, _, _: &ThreadChanged, cx| {
                 this.sync_thread(&id, cx);
+                this.keep_listed_models(&id, cx);
                 // A turn that just ended may put one idle process over the limit.
                 this.stop_idle_processes(cx);
                 if let Some(changes) = this.state.thread(&id).and_then(|(p, _)| this.changes.get(&p.id)).cloned() {
@@ -413,6 +434,8 @@ impl Workspace {
                     this.active = Some(id.clone());
                     match action {
                         ThreadAction::SwitchAccount(account) => this.switch_account(account, cx),
+                        ThreadAction::SwitchAgent(agent) => this.switch_agent(&id, *agent, window, cx),
+                        ThreadAction::MakeAgentDefault => this.make_project_default_agent(cx),
                         ThreadAction::MakeAccountDefault => this.make_project_default_account(cx),
                         ThreadAction::MakeModeDefault => this.make_project_default_mode(cx),
                         ThreadAction::MakeModelDefault => this.make_project_default_model(cx),
@@ -511,25 +534,41 @@ impl Workspace {
             self.accounts.accounts.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
         for (id, thread) in &self.threads {
             let Some((project, _)) = self.state.thread(id) else { continue };
+            let agent = thread.read(cx).agent_kind;
             let menus = MenuContext {
+                agents: available_agents(),
+                project_agent: project.agent.unwrap_or_default(),
                 accounts: accounts.clone(),
                 project_name: project.name.clone(),
                 project_account: self.accounts.resolve(None, project.account.as_deref()).id.clone(),
                 project_mode: project.mode.unwrap_or_default(),
                 project_dir: display_path(&project.path, &self.home),
                 branch: git_branch(&project.path),
-                models: self
-                    .models
-                    .get(&thread.read(cx).account_id)
-                    .cloned()
-                    .unwrap_or_else(crate::agent::ModelChoice::fallback),
+                models: match agent {
+                    AgentKind::Claude => self
+                        .models
+                        .get(&thread.read(cx).account_id)
+                        .cloned()
+                        .unwrap_or_else(crate::agent::ModelChoice::fallback),
+                    // Listed by the thread's own session, else by the agent's last one.
+                    other => thread
+                        .read(cx)
+                        .listed_models
+                        .clone()
+                        .or_else(|| self.state.agent_models.get(&other).cloned())
+                        .unwrap_or_else(|| crate::agent::ModelChoice::unlisted(other)),
+                },
                 project_model: project.model.clone(),
                 project_effort: project.effort.clone(),
-                commands: self
-                    .commands
-                    .get(&(thread.read(cx).account_id.clone(), project.path.clone()))
-                    .cloned()
-                    .unwrap_or_default(),
+                // Other agents list theirs when a session starts.
+                commands: match agent {
+                    AgentKind::Claude => self
+                        .commands
+                        .get(&(thread.read(cx).account_id.clone(), project.path.clone()))
+                        .cloned()
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                },
             };
             thread.update(cx, |t, cx| {
                 t.menus = menus;
@@ -564,9 +603,13 @@ impl Workspace {
         let t = thread.read(cx);
         let (title, session_id, account_id, mode) =
             (t.title.clone(), t.session_id.clone(), t.account_id.clone(), t.mode);
-        let (model, effort, named) = (t.model_choice.clone(), t.effort.clone(), t.named);
+        let (model, effort, named, agent) = (t.model_choice.clone(), t.effort.clone(), t.named, t.agent_kind);
+        // The project's model and effort are Claude's; other agents' threads keep their own.
+        let (project_model, project_effort) =
+            if agent == AgentKind::Claude { (project_model, project_effort) } else { (None, None) };
         let Some(meta) = self.state.thread_mut(thread_id) else { return };
         meta.named = named;
+        meta.agent = agent;
         let changed = meta.title != title || meta.session_id != session_id;
         meta.title = title;
         meta.session_account = session_id.as_ref().map(|_| account_id.clone());
@@ -1101,6 +1144,59 @@ impl Workspace {
         self.refresh_menus(cx);
     }
 
+    /// Run a thread that hasn't started with another agent. Its view is made again for the
+    /// new agent, keeping what was typed.
+    fn switch_agent(&mut self, thread_id: &str, agent: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.threads.get(thread_id).cloned() else { return };
+        let (fresh, current, draft) = {
+            let t = thread.read(cx);
+            (t.is_fresh(), t.agent_kind, t.prompt_text(cx))
+        };
+        if !fresh || current == agent {
+            return;
+        }
+        let Some(meta) = self.state.thread_mut(thread_id) else { return };
+        meta.agent = agent;
+        // Model names belong to the agent that offered them.
+        meta.model = None;
+        meta.effort = None;
+        meta.session_id = None;
+        self.threads.remove(thread_id);
+        self.open_thread(thread_id, window, cx);
+        if let Some(thread) = self.threads.get(thread_id).cloned() {
+            thread.update(cx, |t, cx| t.set_prompt(&draft, window, cx));
+            let focus = thread.read(cx).prompt_focus(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    fn make_project_default_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.active_thread() else { return };
+        let agent = thread.read(cx).agent_kind;
+        let Some(project_id) = self.active_project().map(|p| p.id.clone()) else { return };
+        if let Some(project) = self.state.project_mut(&project_id) {
+            project.agent = (agent != AgentKind::Claude).then_some(agent);
+        }
+        self.save();
+        self.refresh_menus(cx);
+        cx.notify();
+    }
+
+    /// Keep the models a thread's session listed, for its agent's new threads.
+    fn keep_listed_models(&mut self, thread_id: &str, cx: &mut Context<Self>) {
+        let Some(thread) = self.threads.get(thread_id) else { return };
+        let (agent, models) = {
+            let t = thread.read(cx);
+            (t.agent_kind, t.listed_models.clone())
+        };
+        let Some(models) = models else { return };
+        if self.state.agent_models.get(&agent) != Some(&models) {
+            self.state.agent_models.insert(agent, models);
+            self.save();
+            self.refresh_menus(cx);
+        }
+    }
+
     fn make_project_default_account(&mut self, cx: &mut Context<Self>) {
         let Some(thread) = self.active_thread() else { return };
         let account = thread.read(cx).account_id.clone();
@@ -1132,11 +1228,18 @@ impl Workspace {
     /// Open the project's terminal and start `claude auth login` for the thread's account.
     fn log_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.active_thread() else { return };
-        let account_id = thread.read(cx).account_id.clone();
+        let (account_id, agent) = {
+            let t = thread.read(cx);
+            (t.account_id.clone(), t.agent_kind)
+        };
         let Some(account) = self.accounts.get(&account_id).cloned() else { return };
-        let command = match account.config_path(&self.home) {
-            Some(dir) => format!("CLAUDE_CONFIG_DIR={} claude auth login\r", shell_quote(&dir.display().to_string())),
-            None => "claude auth login\r".to_string(),
+        let command = match (agent, account.config_path(&self.home)) {
+            // Antigravity's own screen offers its sign-in methods when it has none.
+            (AgentKind::Antigravity, _) => "agy\r".to_string(),
+            (_, Some(dir)) => {
+                format!("CLAUDE_CONFIG_DIR={} claude auth login\r", shell_quote(&dir.display().to_string()))
+            }
+            (_, None) => "claude auth login\r".to_string(),
         };
         let Some(project_id) = self.active_project().map(|p| p.id.clone()) else { return };
         let Some(panes) = self.project_panes(&project_id, None, window, cx) else { return };
@@ -2389,6 +2492,21 @@ fn initials(name: &str) -> String {
     letters.to_uppercase()
 }
 
+/// The agents a thread can run: Claude, and Antigravity when `agy` is installed. Looked up
+/// once; installing one later needs a restart.
+fn available_agents() -> Vec<AgentKind> {
+    static AGENTS: std::sync::OnceLock<Vec<AgentKind>> = std::sync::OnceLock::new();
+    AGENTS
+        .get_or_init(|| {
+            let mut agents = vec![AgentKind::Claude];
+            if crate::agent::acp::on_path("agy") {
+                agents.push(AgentKind::Antigravity);
+            }
+            agents
+        })
+        .clone()
+}
+
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
@@ -2579,6 +2697,66 @@ mod tests {
         let saved = State::load(&paths).unwrap();
         assert_eq!(saved.projects[0].threads.len(), 2);
         assert_eq!(saved.selected_thread, Some(first));
+    }
+
+    #[gpui_kit::test]
+    fn a_new_thread_switches_agent_and_a_project_can_default_to_one(cx: &mut TestAppContext) {
+        use crate::agent::{AgentEvent, AgentKind};
+        let (window, workspace, paths, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (project_id, thread_id) =
+            workspace.read_with(cx, |w, _| (w.state.projects[0].id.clone(), w.active.clone().unwrap()));
+        let view = workspace.read_with(cx, |w, _| w.threads[&thread_id].clone());
+        assert_eq!(view.read_with(cx, |t, _| t.agent_kind), AgentKind::Claude);
+        view.update_in(cx, |t, window, cx| t.set_prompt("Half a thought", window, cx));
+
+        // Before the first message: a new view for the new agent, keeping what was typed.
+        workspace.update_in(cx, |w, window, cx| w.switch_agent(&thread_id, AgentKind::Antigravity, window, cx));
+        let switched = workspace.read_with(cx, |w, _| w.threads[&thread_id].clone());
+        assert_ne!(switched, view);
+        assert_eq!(switched.read_with(cx, |t, _| t.agent_kind), AgentKind::Antigravity);
+        assert_eq!(switched.read_with(cx, |t, cx| t.prompt_text(cx)), "Half a thought");
+        let shown =
+            workspace.read_with(cx, |w, cx| w.panes[&project_id].read(cx).agent_slot().read(cx).thread().cloned());
+        assert_eq!(shown, Some(switched.clone()), "the pane shows the new view");
+        let saved = State::load(&paths).unwrap();
+        assert_eq!(saved.projects[0].threads[0].agent, AgentKind::Antigravity);
+        // Its menus are Antigravity's: no Claude models or commands.
+        let menus = switched.read_with(cx, |t, _| t.menus.clone());
+        assert_eq!(menus.models, crate::agent::ModelChoice::unlisted(AgentKind::Antigravity));
+        assert!(menus.commands.is_empty());
+
+        // Once the conversation has begun, the thread keeps its agent.
+        switched.update(cx, |t, cx| {
+            t.handle(AgentEvent::TextStarted, cx);
+            t.handle(AgentEvent::TextDelta("Hello".into()), cx);
+        });
+        workspace.update_in(cx, |w, window, cx| w.switch_agent(&thread_id, AgentKind::Claude, window, cx));
+        let kept = workspace.read_with(cx, |w, _| w.threads[&thread_id].clone());
+        assert_eq!(kept, switched);
+        assert_eq!(kept.read_with(cx, |t, _| t.agent_kind), AgentKind::Antigravity);
+
+        // The models a session lists are kept for the agent's next threads.
+        let listed = vec![crate::agent::ModelChoice {
+            value: "gemini-4-neon".into(),
+            name: "Gemini 4 Neon".into(),
+            description: String::new(),
+            resolved: Some("Gemini 4 Neon".into()),
+            efforts: vec!["low".into(), "high".into()],
+        }];
+        kept.update(cx, |t, cx| t.handle(AgentEvent::Models(listed.clone()), cx));
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.state.agent_models.get(&AgentKind::Antigravity).cloned()),
+            Some(listed.clone())
+        );
+
+        // Made the project's default, new threads start with it and its listed models.
+        workspace.update(cx, |w, cx| w.make_project_default_agent(cx));
+        workspace.update_in(cx, |w, window, cx| w.new_thread(&project_id, window, cx));
+        let next = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        assert_eq!(next.read_with(cx, |t, _| t.agent_kind), AgentKind::Antigravity);
+        assert_eq!(next.read_with(cx, |t, _| t.menus.models.clone()), listed);
+        assert_eq!(State::load(&paths).unwrap().projects[0].agent, Some(AgentKind::Antigravity));
     }
 
     /// Two threads in the demo project: (project id, first thread, second thread, which is active).

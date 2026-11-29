@@ -154,6 +154,7 @@ pub fn label(window: &UsageWindow) -> (&'static str, String) {
         "spend_daily" => ("💸", "Daily spend".into()),
         "spend_weekly" => ("💸", "Weekly spend".into()),
         "spend_monthly" => ("💳", "Monthly spend".into()),
+        id if id.starts_with("five_hour") => ("⏱️", scoped("5-hour")),
         id if id.starts_with("seven_day") || id.starts_with("weekly") => ("📅", scoped("Weekly")),
         id if id.starts_with("monthly") => ("🗓️", scoped("Monthly")),
         id if id.starts_with("spend_") => ("💸", format!("{} spend", capitalize(&id["spend_".len()..]))),
@@ -164,7 +165,7 @@ pub fn label(window: &UsageWindow) -> (&'static str, String) {
 /// Whether a window is worth a row. A model's own weekly window is shown only once the server
 /// says it's getting close; the account's windows always are.
 pub fn shown(window: &UsageWindow) -> bool {
-    window.scope.is_none() || window.severity.as_deref().is_some_and(|s| s != "normal")
+    window.always_shown || window.scope.is_none() || window.severity.as_deref().is_some_and(|s| s != "normal")
 }
 
 fn capitalize(s: &str) -> String {

@@ -52,7 +52,8 @@ impl AgentSlot {
 
     /// Show this thread instead of the one shown now.
     pub fn set_thread(&mut self, id: &str, view: Entity<ThreadView>, cx: &mut Context<Self>) {
-        if self.thread_id() == Some(id) {
+        // The same thread in a new view (its agent was switched) takes the old one's place.
+        if self.thread.as_ref().is_some_and(|(shown, old)| shown == id && *old == view) {
             return;
         }
         self._thread_subscription = Some(cx.observe(&view, |_, _, cx| cx.notify()));
@@ -135,6 +136,8 @@ impl AgentSlot {
                         .child(task.text.clone()),
                 )
         });
+        // Claude writes the overview, on the thread's own account; other agents' threads have none.
+        let written = t.agent_kind == crate::agent::AgentKind::Claude;
         let body = v_flex()
             .gap_2()
             .child(field("GOAL", &ov.goal, fg, "No goal established yet"))
@@ -153,6 +156,7 @@ impl AgentSlot {
                     .children(tasks)
                     .when(ov.tasks.is_empty(), |el| el.child(empty("No tasks yet"))),
             );
+        let body = if written { body } else { v_flex().child(empty("Overviews are written for Claude threads only.")) };
         let view = view.clone();
         v_flex()
             .id("overview")
@@ -167,14 +171,16 @@ impl AgentSlot {
                         div().flex_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("OVERVIEW"),
                     )
                     .when(t.overview_busy, |el| el.child(div().text_xs().text_color(muted).child("updating…")))
-                    .child(
-                        Button::new("refresh-overview")
-                            .xsmall()
-                            .ghost()
-                            .label("↻")
-                            .tooltip("Update the overview now")
-                            .on_click(move |_, _, cx| view.update(cx, |t, cx| t.update_overview(cx))),
-                    ),
+                    .when(written, |el| {
+                        el.child(
+                            Button::new("refresh-overview")
+                                .xsmall()
+                                .ghost()
+                                .label("↻")
+                                .tooltip("Update the overview now")
+                                .on_click(move |_, _, cx| view.update(cx, |t, cx| t.update_overview(cx))),
+                        )
+                    }),
             )
             .child(body)
     }
@@ -184,11 +190,15 @@ impl AgentSlot {
     /// window, and what the thread has cost. The model is left to the prompt card.
     fn metrics(&self, view: &Entity<ThreadView>, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = view.read(cx);
-        let account = crate::usage::Usage::get(cx, &t.account_id).cloned().unwrap_or_default();
+        // A Claude thread shows its account's limits; another agent's, the agent's own.
+        let claude = t.agent_kind == crate::agent::AgentKind::Claude;
+        let account = crate::usage::Usage::get(cx, &t.usage_key()).cloned().unwrap_or_default();
         // Before the first turn, the room the model had last time.
         let window =
             t.context_window.or_else(|| t.model_name().and_then(|m| crate::usage::Usage::context_window(cx, &m)));
-        let (account_name, cost, context) = (t.account_name.clone(), t.cost(), (t.context_tokens, window));
+        let account_name = if claude { t.account_name.clone() } else { t.agent_kind.label().to_string() };
+        let (cost, context) = (t.cost(), (t.context_tokens, window));
+        let agent = t.agent_kind.label();
         let estimating = t.cost_estimate > 0.0;
         let theme = cx.theme();
         let (muted, fg) = (theme.muted_foreground, theme.foreground);
@@ -324,10 +334,11 @@ impl AgentSlot {
             .child(account_name)
             .children(plan.map(|plan| div().font_weight(FontWeight::SEMIBOLD).child(format!("· {plan}"))));
         let quiet = account.windows.is_empty().then(|| {
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child("No usage limits reported yet; they show once Claude starts on this account.")
+            div().text_xs().text_color(muted).child(if claude {
+                "No usage limits reported yet; they show once Claude starts on this account.".to_string()
+            } else {
+                format!("No usage limits reported yet; they show once {agent} has started.")
+            })
         });
         v_flex()
             .id("metrics")

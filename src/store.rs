@@ -300,6 +300,9 @@ pub struct Project {
     pub model: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    /// The agent new threads start with; Claude when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentKind>,
     #[serde(default)]
     pub threads: Vec<ThreadMeta>,
     /// The project's tabs and each one's panes (the agent, terminals, the review, GitHub).
@@ -460,6 +463,10 @@ pub struct State {
     /// Notifications to show again later (picked on a notification).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reminders: Vec<Reminder>,
+    /// The models each agent that lists them only in a running session offered last
+    /// (Antigravity), so a new thread's model menu has them before its first message.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub agent_models: std::collections::HashMap<AgentKind, Vec<crate::agent::ModelChoice>>,
 }
 
 impl State {
@@ -518,6 +525,7 @@ impl State {
             mode: None,
             model: None,
             effort: None,
+            agent: None,
             threads: Vec::new(),
             area: None,
             layout: None,
@@ -547,6 +555,7 @@ impl State {
     pub fn new_thread(&mut self, project_id: &str) -> Option<String> {
         let now = now();
         let project = self.project_mut(project_id)?;
+        let agent = project.agent.unwrap_or_default();
         let id = new_id();
         project.threads.insert(
             0,
@@ -561,7 +570,7 @@ impl State {
                 mode: None,
                 model: None,
                 effort: None,
-                agent: AgentKind::default(),
+                agent,
                 archived: false,
                 named: false,
                 unseen: None,

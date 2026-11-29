@@ -9,7 +9,8 @@ What's missing or rough, roughly in priority order. ROADMAP.md has the direction
 - [x] **Model picker.** Model and effort from a dropdown next to Send, listed by `claude` for the account, switchable mid-session, with project defaults.
 - [x] **Attachments and `@file` mentions** in the prompt box: an `@` file picker with chips, and images pasted, dropped or picked.
 - [x] **Account-switch handoff** sends a summary for long conversations (word for word when short), and survives a restart.
-- [ ] **Other agent backends** (Codex, pi) through the `AgentSession` interface.
+- [x] **Antigravity** through an ACP client (`src/agent/acp.rs`).
+- [ ] **Other agent backends** (Codex, pi, Gemini CLI): ACP agents can reuse `src/agent/acp.rs`.
 
 ## Keyboard
 
