@@ -129,7 +129,10 @@ pub struct TerminalView {
     exit_status: Option<std::process::ExitStatus>,
     /// The shell's process id, for reading its working directory.
     pid: Option<u32>,
-    _pump: Task<()>,
+    /// Shared handle to the event channel so [`Drop`] can close it on the UI thread before
+    /// stopping the PTY reader.
+    events_rx: smol::channel::Receiver<TermEvent>,
+    pump: Option<Task<()>>,
     /// Where the grid's top-left corner is in the window, for turning mouse positions into cells.
     origin: gpui_kit::Point<Pixels>,
     /// A drag is selecting text.
@@ -236,14 +239,20 @@ impl TerminalView {
 
         Ok(cx.new(|cx| {
             // Drain terminal events on the UI thread; a burst of output becomes one repaint.
+            let pump_rx = rx.clone();
             let pump = cx.spawn(async move |this, cx| {
-                while let Ok(first) = rx.recv().await {
+                while let Ok(first) = pump_rx.recv().await {
                     let mut events = vec![first];
-                    while let Ok(more) = rx.try_recv() {
+                    while let Ok(more) = pump_rx.try_recv() {
                         events.push(more);
                     }
-                    if this.update(cx, |this: &mut TerminalView, cx| this.handle_events(events, cx)).is_err() {
-                        break;
+                    match this.update(cx, |this: &mut TerminalView, cx| this.handle_events(events, cx)) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            pump_rx.close();
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
             });
@@ -258,7 +267,8 @@ impl TerminalView {
                 exited: false,
                 exit_status: None,
                 pid,
-                _pump: pump,
+                events_rx: rx,
+                pump: Some(pump),
                 origin: gpui_kit::Point::default(),
                 selecting: false,
                 drag_at: None,
@@ -294,7 +304,8 @@ impl TerminalView {
         std::fs::read_link(format!("/proc/{}/cwd", self.pid?)).ok()
     }
 
-    fn handle_events(&mut self, events: Vec<TermEvent>, cx: &mut Context<Self>) {
+    fn handle_events(&mut self, events: Vec<TermEvent>, cx: &mut Context<Self>) -> bool {
+        let mut done = false;
         for event in events {
             match event {
                 TermEvent::Title(title) => self.title = Some(title),
@@ -321,6 +332,7 @@ impl TerminalView {
                     }
                 }
                 TermEvent::Exit => {
+                    done = true;
                     if !self.exited {
                         self.exited = true;
                         cx.emit(TerminalExited);
@@ -331,6 +343,7 @@ impl TerminalView {
             }
         }
         cx.notify();
+        done
     }
 
     /// Send text to the shell as if typed (used by the spike's `--type` hook).
@@ -1542,6 +1555,10 @@ impl Render for TerminalView {
 
 impl Drop for TerminalView {
     fn drop(&mut self) {
+        // Drop the UI-thread reader and close the channel before telling the PTY thread to exit,
+        // so dropping the last Sender from the PTY thread cannot wake a live GPUI task.
+        self.pump.take();
+        self.events_rx.close();
         let _ = self.notifier.0.send(Msg::Shutdown);
     }
 }
