@@ -20,7 +20,9 @@ use serde_json::Value;
 
 use crate::activity;
 use crate::agent::{
-    AgentEvent, AgentSession, Decision, ElicitAction, PermissionMode, PermissionRequest, ScriptedAgent, ScriptedCall,
+    AgentEvent, AgentKind, AgentSession, Decision, ElicitAction, PermissionMode, PermissionRequest, ScriptedAgent,
+    ScriptedCall,
+    acp::{AcpOptions, AcpSession},
     claude::{self, ClaudeSession, SessionOptions},
 };
 use crate::attention::{AttentionKind, one_line};
@@ -75,13 +77,17 @@ impl EventEmitter<ThreadOpenedPrs> for ThreadView {}
 #[derive(Clone, Debug, PartialEq)]
 pub enum ThreadAction {
     SwitchAccount(String),
+    /// Run the thread with another agent (only before its first message).
+    SwitchAgent(AgentKind),
+    /// Make the thread's agent the one new threads in its project start with.
+    MakeAgentDefault,
     /// Make the thread's model and effort the default for new threads in its project.
     MakeModelDefault,
     /// Make the thread's account the default for new threads in its project.
     MakeAccountDefault,
     /// Make the thread's mode the default for new threads in its project.
     MakeModeDefault,
-    /// Start `claude auth login` for the thread's account in a terminal.
+    /// Sign in to the thread's agent in a terminal (`claude auth login` for its account).
     LogIn,
     /// Open a terminal with this command on its command line, not run (a reply's code block).
     RunInTerminal(String),
@@ -134,6 +140,9 @@ fn command_text(code: &str) -> String {
 /// What the composer's menus offer, provided by the workspace.
 #[derive(Clone, Default)]
 pub struct MenuContext {
+    /// The agents a thread can run (Claude, and those installed), and the project's default.
+    pub agents: Vec<AgentKind>,
+    pub project_agent: AgentKind,
     /// (id, name) of every account.
     pub accounts: Vec<(String, String)>,
     pub project_name: String,
@@ -191,8 +200,61 @@ pub struct ThreadSetup {
 /// How the thread starts its agent when the first prompt is sent.
 pub enum Backend {
     Claude(SessionOptions),
+    /// An agent that speaks ACP (Antigravity).
+    Acp(AcpOptions),
     /// Plays back canned events (demos and tests); the events start on the first prompt.
     Scripted(Vec<(std::time::Duration, AgentEvent)>),
+}
+
+impl Backend {
+    /// The agent it runs. Scripted threads stand in for Claude.
+    pub fn kind(&self) -> AgentKind {
+        match self {
+            Backend::Acp(options) => options.agent,
+            Backend::Claude(_) | Backend::Scripted(_) => AgentKind::Claude,
+        }
+    }
+
+    fn permission_mode(&self) -> PermissionMode {
+        match self {
+            Backend::Claude(options) => options.permission_mode,
+            Backend::Acp(options) => options.permission_mode,
+            Backend::Scripted(_) => PermissionMode::default(),
+        }
+    }
+
+    /// What the next process starts with.
+    fn set_permission_mode(&mut self, mode: PermissionMode) {
+        match self {
+            Backend::Claude(options) => options.permission_mode = mode,
+            Backend::Acp(options) => options.permission_mode = mode,
+            Backend::Scripted(_) => {}
+        }
+    }
+
+    fn set_model(&mut self, model: Option<String>) {
+        match self {
+            Backend::Claude(options) => options.model = model,
+            Backend::Acp(options) => options.model = model,
+            Backend::Scripted(_) => {}
+        }
+    }
+
+    fn set_effort(&mut self, effort: Option<String>) {
+        match self {
+            Backend::Claude(options) => options.effort = effort,
+            Backend::Acp(options) => options.effort = effort,
+            Backend::Scripted(_) => {}
+        }
+    }
+
+    fn cwd(&self) -> Option<PathBuf> {
+        match self {
+            Backend::Claude(options) => Some(options.cwd.clone()),
+            Backend::Acp(options) => Some(options.cwd.clone()),
+            Backend::Scripted(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -487,6 +549,13 @@ pub struct ThreadView {
     project_files: Option<Arc<Vec<String>>>,
     listing_files: bool,
     backend: Option<Backend>,
+    /// The agent the backend runs.
+    pub agent_kind: AgentKind,
+    /// The models the running session listed (agents that list them only once a session
+    /// starts); the workspace keeps them for the agent's other threads.
+    pub listed_models: Option<Vec<crate::agent::ModelChoice>>,
+    /// The permission modes the running session listed, in its agent's words.
+    listed_modes: Option<Vec<crate::agent::ModeChoice>>,
     agent: Option<Box<dyn AgentSession>>,
     _pump: Option<Task<()>>,
     /// Background work the running process started (shells, subagents, monitors). Stopping
@@ -525,15 +594,13 @@ impl ThreadView {
 
     /// A thread with an identity, replaying its saved transcript if there is one.
     pub fn open(setup: ThreadSetup, backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mode = match &backend {
-            Backend::Claude(options) => options.permission_mode,
-            Backend::Scripted(_) => PermissionMode::default(),
-        };
+        let mode = backend.permission_mode();
+        let agent_kind = backend.kind();
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder("Ask Claude…  (Enter sends, Shift+Enter adds a line)")
+                .placeholder(format!("Ask {}…  (Enter sends, Shift+Enter adds a line)", agent_kind.label()))
         });
         cx.subscribe_in(&prompt, window, |this, _, event: &InputEvent, window, cx| match event {
             // Shift+Enter has already inserted a newline; only a plain or Ctrl+Enter sends.
@@ -592,6 +659,9 @@ impl ThreadView {
             project_files: None,
             listing_files: false,
             backend: Some(backend),
+            agent_kind,
+            listed_models: None,
+            listed_modes: None,
             agent: None,
             _pump: None,
             background: HashSet::new(),
@@ -806,8 +876,8 @@ impl ThreadView {
             return;
         }
         self.model_choice = model.clone();
-        if let Some(Backend::Claude(options)) = &mut self.backend {
-            options.model = model.clone();
+        if let Some(backend) = &mut self.backend {
+            backend.set_model(model.clone());
         }
         // The new model may not offer the current effort level; drop it if so.
         let efforts = self.model_info().map(|m| m.efforts.clone()).unwrap_or_default();
@@ -828,8 +898,8 @@ impl ThreadView {
             return;
         }
         self.effort = effort.clone();
-        if let Some(Backend::Claude(options)) = &mut self.backend {
-            options.effort = effort.clone();
+        if let Some(backend) = &mut self.backend {
+            backend.set_effort(effort.clone());
         }
         if let Some(agent) = &self.agent
             && let Err(err) = agent.set_effort(effort.as_deref())
@@ -869,6 +939,29 @@ impl ThreadView {
         }
     }
 
+    /// The modes the mode menu offers, in the agent's words.
+    pub fn modes(&self) -> Vec<crate::agent::ModeChoice> {
+        self.listed_modes.clone().unwrap_or_else(|| crate::agent::ModeChoice::defaults(self.agent_kind))
+    }
+
+    /// How the agent names and explains `mode` (TJ's own name when it doesn't list it).
+    pub fn mode_choice(&self, mode: PermissionMode) -> crate::agent::ModeChoice {
+        self.modes().into_iter().find(|m| m.mode == mode).unwrap_or_else(|| crate::agent::ModeChoice {
+            mode,
+            name: mode.label().into(),
+            description: String::new(),
+        })
+    }
+
+    /// Where the thread's usage limits are kept: its Claude account's, or its agent's (other
+    /// agents have one sign-in for every thread).
+    pub fn usage_key(&self) -> String {
+        match self.agent_kind {
+            AgentKind::Claude => self.account_id.clone(),
+            other => format!("agent:{}", other.label().to_lowercase()),
+        }
+    }
+
     /// A thread that hasn't started yet shows the intro instead of an empty conversation.
     pub fn is_fresh(&self) -> bool {
         self.rows.is_empty()
@@ -889,7 +982,6 @@ impl ThreadView {
         cx.notify();
     }
 
-    #[cfg(test)]
     pub fn prompt_text(&self, cx: &App) -> String {
         self.prompt.read(cx).value().to_string()
     }
@@ -970,10 +1062,7 @@ impl ThreadView {
 
     /// Where the agent runs, which is where mentions are relative to.
     fn project_dir(&self) -> PathBuf {
-        match &self.backend {
-            Some(Backend::Claude(options)) => options.cwd.clone(),
-            _ => default_cwd(),
-        }
+        self.backend.as_ref().and_then(Backend::cwd).unwrap_or_else(default_cwd)
     }
 
     /// Open, update or close the `@file` picker after the prompt text changed.
@@ -1578,8 +1667,11 @@ impl ThreadView {
         let (popover, border, muted, selected_bg) = (theme.popover, theme.border, theme.muted_foreground, theme.accent);
         let mono = theme.mono_font_family.clone();
         let empty = match self.commands().is_empty() {
-            true => Some("Claude hasn't listed its commands yet. They show once it has started."),
-            false if picker.matches.is_empty() => Some("No matching commands. Enter sends it as typed."),
+            true => Some(format!(
+                "{} hasn't listed its commands yet. They show once it has started.",
+                self.agent_kind.label()
+            )),
+            false if picker.matches.is_empty() => Some("No matching commands. Enter sends it as typed.".into()),
             false => None,
         };
         let list = v_flex()
@@ -1739,9 +1831,27 @@ impl ThreadView {
     }
 
     pub fn set_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
+        // Other agents fix a turn's mode when it starts; only Full access, which TJ does by
+        // approving what's asked, changes a turn under way.
+        if self.agent_kind != AgentKind::Claude
+            && self.agent.is_some()
+            && self.status != Status::Idle
+            && mode != self.mode
+        {
+            let agent = self.agent_kind.label();
+            let text = if mode == PermissionMode::FullAccess {
+                format!("Full access from now on: TJ approves whatever {agent} asks.")
+            } else {
+                format!(
+                    "{agent} uses {} from your next message. This turn keeps the mode it started with.",
+                    self.mode_choice(mode).name
+                )
+            };
+            self.notice(NoticeKind::Info, text, cx);
+        }
         self.mode = mode;
-        if let Some(Backend::Claude(options)) = &mut self.backend {
-            options.permission_mode = mode;
+        if let Some(backend) = &mut self.backend {
+            backend.set_permission_mode(mode);
         }
         if let Some(agent) = &self.agent
             && let Err(err) = agent.set_permission_mode(mode)
@@ -1813,8 +1923,8 @@ impl ThreadView {
         if let Decision::StartPlan { accept_edits } = &decision {
             let mode = if *accept_edits { PermissionMode::AcceptEdits } else { PermissionMode::Ask };
             self.mode = mode;
-            if let Some(Backend::Claude(options)) = &mut self.backend {
-                options.permission_mode = mode;
+            if let Some(backend) = &mut self.backend {
+                backend.set_permission_mode(mode);
             }
         }
         if let Some(agent) = &self.agent
@@ -2008,6 +2118,12 @@ impl ThreadView {
                     let _ = session.request_usage();
                     (Box::new(session), events)
                 }
+                Some(Backend::Acp(options)) => {
+                    options.resume = self.session_id.clone();
+                    let (session, events) = AcpSession::spawn(options)?;
+                    let _ = session.request_usage();
+                    (Box::new(session), events)
+                }
                 Some(Backend::Scripted(events)) => {
                     let (agent, rx) = ScriptedAgent::start(std::mem::take(events));
                     self.scripted_log = Some(agent.log.clone());
@@ -2062,7 +2178,7 @@ impl ThreadView {
     /// is no process to stop.
     pub fn idle_for(&self) -> Option<std::time::Duration> {
         let stoppable = self.agent.is_some()
-            && matches!(self.backend, Some(Backend::Claude(_)))
+            && matches!(self.backend, Some(Backend::Claude(_) | Backend::Acp(_)))
             && self.status == Status::Idle
             && self.background.is_empty()
             && self.queued.is_none()
@@ -2114,7 +2230,12 @@ impl ThreadView {
         }
         match &event {
             // Process lifecycle and live usage aren't part of the conversation.
-            AgentEvent::Started { .. } | AgentEvent::Exited { .. } | AgentEvent::Usage(_) | AgentEvent::Plan(_) => {}
+            AgentEvent::Started { .. }
+            | AgentEvent::Exited { .. }
+            | AgentEvent::Usage(_)
+            | AgentEvent::Plan(_)
+            | AgentEvent::Models(_)
+            | AgentEvent::Modes(_) => {}
             AgentEvent::TextDelta(text) if !self.replaying => self.pending_text.push_str(text),
             _ => self.write(Record::Event { event: event.clone() }),
         }
@@ -2126,8 +2247,12 @@ impl ThreadView {
         let session_before = self.session_id.clone();
         // A finished tool may have changed files; the workspace refreshes the project's changes.
         let tool_finished = matches!(event, AgentEvent::ToolFinished { .. });
+        // The workspace saves a new title and keeps a listed model menu for new threads.
+        let described = matches!(event, AgentEvent::Title(_) | AgentEvent::Models(_));
         self.handle_event(event, cx);
-        if !self.replaying && (tool_finished || self.status != status_before || self.session_id != session_before) {
+        if !self.replaying
+            && (tool_finished || described || self.status != status_before || self.session_id != session_before)
+        {
             cx.emit(ThreadChanged);
         }
     }
@@ -2145,13 +2270,16 @@ impl ThreadView {
                 if !commands.is_empty() {
                     self.session_commands = commands;
                 }
-                if let Some(version) = version.filter(|v| !self.version_warned && claude::is_newer_than_tested(v)) {
+                let (binary, tested) = match self.agent_kind {
+                    AgentKind::Antigravity => ("agy", crate::agent::acp::TESTED_VERSION),
+                    _ => ("claude", claude::TESTED_VERSION),
+                };
+                if let Some(version) = version.filter(|v| !self.version_warned && claude::is_newer(v, tested)) {
                     self.version_warned = true;
                     self.notice(
                         NoticeKind::Warning,
                         format!(
-                            "claude {version} is newer than the version TJ was tested with ({}). If something looks wrong, that's the likely cause.",
-                            claude::TESTED_VERSION
+                            "{binary} {version} is newer than the version TJ was tested with ({tested}). If something looks wrong, that's the likely cause."
                         ),
                         cx,
                     );
@@ -2163,6 +2291,13 @@ impl ThreadView {
             AgentEvent::SessionInfo { session_id, model } => {
                 self.session_id = Some(session_id);
                 self.model = model.or(self.model.take());
+            }
+            AgentEvent::Models(models) => self.listed_models = Some(models),
+            AgentEvent::Modes(modes) => self.listed_modes = Some(modes),
+            AgentEvent::Title(title) => {
+                if !self.named {
+                    self.title = Some(title);
+                }
             }
             AgentEvent::SubagentStarted { tool_use_id, description, agent_type } => {
                 if let Some(ix) = self.subagent_row(&tool_use_id) {
@@ -2427,8 +2562,8 @@ impl ThreadView {
                     crate::usage::Usage::set_context_window(cx, model, window);
                 }
             }
-            AgentEvent::Usage(windows) => crate::usage::Usage::update(cx, &self.account_id, |u| u.merge(windows)),
-            AgentEvent::Plan(plan) => crate::usage::Usage::update(cx, &self.account_id, |u| u.plan = Some(plan)),
+            AgentEvent::Usage(windows) => crate::usage::Usage::update(cx, &self.usage_key(), |u| u.merge(windows)),
+            AgentEvent::Plan(plan) => crate::usage::Usage::update(cx, &self.usage_key(), |u| u.plan = Some(plan)),
             AgentEvent::CostEstimate(dollars) => self.cost_estimate += dollars,
             AgentEvent::TurnFinished { cost_usd, process_total_usd, duration_ms, is_error, error } => {
                 // Older transcripts kept the process's running total; a smaller one is a new
@@ -2491,7 +2626,7 @@ impl ThreadView {
                     let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
                     let code = code.map_or("a signal".to_string(), |c| format!("code {c}"));
                     if !std::mem::take(&mut self.interrupted) && !self.replaying {
-                        let why = format!("Claude's process exited ({code}). {detail}");
+                        let why = format!("{}'s process exited ({code}). {detail}", self.agent_kind.label());
                         cx.emit(ThreadNeedsYou {
                             kind: AttentionKind::Stopped,
                             detail: one_line(&why, NEEDS_YOU_DETAIL),
@@ -2499,7 +2634,10 @@ impl ThreadView {
                     }
                     self.notice(
                         NoticeKind::Error,
-                        format!("Claude stopped ({code}). {detail} Sending another message resumes the conversation."),
+                        format!(
+                            "{} stopped ({code}). {detail} Sending another message resumes the conversation.",
+                            self.agent_kind.label()
+                        ),
                         cx,
                     );
                 }
@@ -2617,14 +2755,18 @@ impl ThreadView {
 
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_elicitation_inputs(ix, window, cx);
+        let agent = self.agent_kind.label();
+        // ACP has no way to pass a reason with a refusal, so only Claude is asked for one.
+        let takes_feedback = self.agent_kind == AgentKind::Claude;
         if let Some(Row::Approval(row)) = self.rows.get_mut(ix)
+            && takes_feedback
             && row.outcome.is_none()
             && row.feedback.is_none()
             && !matches!(row.kind, ApprovalKind::Elicitation(_))
         {
             let hint = match row.kind {
-                ApprovalKind::Plan(_) => "Optional: what should change in the plan?",
-                _ => "Optional: tell Claude why, or what to do instead",
+                ApprovalKind::Plan(_) => "Optional: what should change in the plan?".to_string(),
+                _ => format!("Optional: tell {agent} why, or what to do instead"),
             };
             row.feedback = Some(cx.new(|cx| InputState::new(window, cx).placeholder(hint)));
         }
@@ -2893,12 +3035,11 @@ impl ThreadView {
                             .rounded_md()
                             .border_1()
                             .border_color(if pending { accent } else { border })
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("Claude wants to use {}", request.tool_name)),
-                            )
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!(
+                                "{} wants to use {}",
+                                self.agent_kind.label(),
+                                request.tool_name
+                            )))
                             .child(
                                 div()
                                     .px_2()
@@ -3017,15 +3158,53 @@ impl ThreadView {
         let (account_id, account_name, mode) = (self.account_id.clone(), self.account_name.clone(), self.mode);
         let thread = cx.entity();
 
+        let (agent_kind, fresh) = (self.agent_kind, self.is_fresh());
         let account_menu = Button::new("account-menu")
             .ghost()
             .xsmall()
-            .label(format!("Claude · {account_name}"))
+            .label(match agent_kind {
+                AgentKind::Claude => format!("Claude · {account_name}"),
+                other => other.label().to_string(),
+            })
             .icon(gpui_kit::assets::IconName::ChevronDown)
             .dropdown_menu({
                 let (menus, thread, account_id, account_name) =
                     (menus.clone(), thread.clone(), account_id.clone(), account_name.clone());
                 move |menu, _window, _cx| {
+                    let mut menu = menu;
+                    if menus.agents.len() > 1 {
+                        // A thread keeps the agent it started with.
+                        menu = menu.label(if fresh { "Agent" } else { "Agent (a new thread can use another)" });
+                        for kind in &menus.agents {
+                            let (thread, kind) = (thread.clone(), *kind);
+                            menu = menu.item(
+                                PopupMenuItem::new(kind.label())
+                                    .checked(kind == agent_kind)
+                                    .disabled(!fresh && kind != agent_kind)
+                                    .on_click(move |_, _, cx| {
+                                        thread.update(cx, |_, cx| cx.emit(ThreadAction::SwitchAgent(kind)))
+                                    }),
+                            );
+                        }
+                        let t = thread.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!(
+                                "Use {} for new threads in {}",
+                                agent_kind.label(),
+                                menus.project_name
+                            ))
+                            .checked(agent_kind == menus.project_agent)
+                            .on_click(move |_, _, cx| t.update(cx, |_, cx| cx.emit(ThreadAction::MakeAgentDefault))),
+                        );
+                        menu = menu.separator();
+                    }
+                    if agent_kind != AgentKind::Claude {
+                        let t = thread.clone();
+                        return menu.item(
+                            PopupMenuItem::new(format!("Sign in to {}…", agent_kind.label()))
+                                .on_click(move |_, _, cx| t.update(cx, |_, cx| cx.emit(ThreadAction::LogIn))),
+                        );
+                    }
                     let mut menu = menu.label("Account");
                     for (id, name) in &menus.accounts {
                         let (thread, id) = (thread.clone(), id.clone());
@@ -3049,26 +3228,44 @@ impl ThreadView {
                 }
             });
 
+        let (modes, mode_name) = (self.modes(), self.mode_choice(mode).name);
+        let described = modes.iter().any(|m| !m.description.is_empty());
         let mode_menu = Button::new("mode-menu")
             .ghost()
             .xsmall()
-            .label(mode.label())
+            .label(mode_name.clone())
             .icon(gpui_kit::assets::IconName::ChevronDown)
             .dropdown_menu({
                 let (menus, thread) = (menus.clone(), thread.clone());
                 move |menu, _window, _cx| {
-                    let mut menu = menu.label("Permission mode");
-                    for m in PermissionMode::ALL {
-                        let thread = thread.clone();
+                    let mut menu = menu.label(format!("Permission mode ({})", agent_kind.label()));
+                    // An agent's own modes come with what they do, two lines each like models.
+                    if described {
+                        menu = menu.min_w(px(MODEL_MENU_WIDTH)).max_w(px(MODEL_MENU_WIDTH));
+                    }
+                    for choice in &modes {
+                        let (thread, m) = (thread.clone(), choice.mode);
+                        let item = if choice.description.is_empty() {
+                            PopupMenuItem::new(choice.name.clone())
+                        } else {
+                            let (name, description) = (choice.name.clone(), choice.description.clone());
+                            PopupMenuItem::element(move |_, cx| {
+                                let muted = cx.theme().muted_foreground;
+                                v_flex()
+                                    .w(px(MODEL_MENU_WIDTH - 56.0))
+                                    .py_0p5()
+                                    .child(div().text_sm().child(name.clone()))
+                                    .child(div().text_xs().text_color(muted).child(description.clone()))
+                            })
+                        };
                         menu = menu.item(
-                            PopupMenuItem::new(m.label())
-                                .checked(m == mode)
+                            item.checked(m == mode)
                                 .on_click(move |_, _, cx| thread.update(cx, |t, cx| t.set_mode(m, cx))),
                         );
                     }
                     let thread = thread.clone();
                     menu.separator().item(
-                        PopupMenuItem::new(format!("Make {} the default for {}", mode.label(), menus.project_name))
+                        PopupMenuItem::new(format!("Use {mode_name} for new threads in {}", menus.project_name))
                             .checked(mode == menus.project_mode)
                             .on_click(move |_, _, cx| {
                                 thread.update(cx, |_, cx| cx.emit(ThreadAction::MakeModeDefault))
@@ -3128,6 +3325,9 @@ impl ThreadView {
                                     }),
                             );
                         }
+                    }
+                    if agent_kind != AgentKind::Claude {
+                        return menu;
                     }
                     let is_default = choice == menus.project_model && effort == menus.project_effort;
                     let thread = thread.clone();
@@ -3294,7 +3494,7 @@ impl ThreadView {
                             .when_some(self.menus.branch.clone(), |el, branch| {
                                 el.child(footnote(gpui_kit::assets::IconName::GitBranch, branch))
                             })
-                            .child(footnote(gpui_kit::assets::IconName::Shield, self.mode.label().to_string())),
+                            .child(footnote(gpui_kit::assets::IconName::Shield, self.mode_choice(self.mode).name)),
                     ),
             )
     }
@@ -4939,6 +5139,54 @@ mod tests {
             let (at, _) = row.summary.as_ref().expect("a card");
             assert_eq!(&row.raw[..*at], "Fixed the bug.\n\n");
         });
+    }
+
+    #[gpui_kit::test]
+    fn an_antigravity_thread_names_its_modes_and_says_when_a_change_applies(cx: &mut TestAppContext) {
+        use crate::agent::{AgentKind, PermissionMode, acp::AcpOptions};
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::keymap::init(cx);
+        });
+        let (window, thread) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    // Nothing is started: the scripted agent stands in for agy's session.
+                    let mut thread = ThreadView::new(Backend::Acp(AcpOptions::antigravity(default_cwd())), window, cx);
+                    thread.attach_scripted(ScriptedAgent::start(Vec::new()).0);
+                    thread
+                })
+            })
+            .unwrap()
+        });
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let notice = |t: &ThreadView| match t.rows.last() {
+            Some(Row::Notice(_, text)) => Some(text.to_string()),
+            _ => None,
+        };
+        thread.update(cx, |t, cx| {
+            assert_eq!(t.agent_kind, AgentKind::Antigravity);
+            // Antigravity's own names, with what each does.
+            assert_eq!(t.mode_choice(PermissionMode::Ask).name, "Default");
+            assert!(t.modes().iter().all(|m| !m.description.is_empty()));
+
+            // Between turns a change just applies.
+            t.set_mode(PermissionMode::AcceptEdits, cx);
+            assert_eq!(notice(t), None);
+
+            // During one, Antigravity keeps the turn's mode; the thread says so.
+            t.status = Status::Running;
+            t.set_mode(PermissionMode::Auto, cx);
+            assert_eq!(
+                notice(t).as_deref(),
+                Some("Antigravity uses Auto from your next message. This turn keeps the mode it started with.")
+            );
+            // Full access is TJ's own doing, so it starts at once.
+            t.set_mode(PermissionMode::FullAccess, cx);
+            assert_eq!(notice(t).as_deref(), Some("Full access from now on: TJ approves whatever Antigravity asks."));
+        });
+        let sent = thread.read_with(cx, |t, _| t.scripted_log.clone().unwrap().lock().unwrap().clone());
+        assert!(sent.contains(&ScriptedCall::SetPermissionMode(PermissionMode::Auto)), "the agent is still told");
     }
 
     #[gpui_kit::test]

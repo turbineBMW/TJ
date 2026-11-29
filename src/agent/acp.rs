@@ -1,0 +1,1340 @@
+//! ACP backend: runs an agent that speaks the Agent Client Protocol (JSON-RPC 2.0, one message
+//! per line on its stdio) and turns what it says into [`AgentEvent`]s.
+//!
+//! Antigravity (`agy acp`) is the agent this was written and recorded against
+//! (`tests/fixtures/antigravity/`). ACP itself is documented (agentclientprotocol.com), but its
+//! tool calls are loosely typed, so Antigravity's tools are mapped onto the names and inputs of
+//! Claude Code's (`run_command` is `Bash`, `edit_file` is `Edit`): the thread's tool cards,
+//! activity log and PR tracking then work unchanged. Unknown messages are skipped.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::Context as _;
+use serde_json::{Value, json};
+
+use super::{
+    AgentEvent, AgentKind, AgentSession, Decision, ModeChoice, ModelChoice, PermissionMode, PermissionRequest,
+    PromptImage, SlashCommand, UsageWindow, claude::NotesServer,
+};
+
+/// The `agy` version the protocol handling was written and recorded against.
+pub const TESTED_VERSION: &str = "1.5.19";
+
+const PROTOCOL_VERSION: u64 = 1;
+const STDERR_LINES_KEPT: usize = 40;
+/// How long starting a session may take before TJ gives up on it.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How to start a session.
+#[derive(Clone, Debug)]
+pub struct AcpOptions {
+    pub agent: AgentKind,
+    pub binary: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    /// A value from the agent's model list; the agent's own choice when `None`.
+    pub model: Option<String>,
+    /// A thinking level the model offers; the agent's own when `None`.
+    pub effort: Option<String>,
+    pub permission_mode: PermissionMode,
+    /// Continue an earlier conversation.
+    pub resume: Option<String>,
+    /// Also ask for an 80/20 summary at the end of finished work.
+    pub eighty_twenty: bool,
+    /// Give the session TJ's notes server.
+    pub notes: Option<Box<NotesServer>>,
+}
+
+impl AcpOptions {
+    /// Google's Antigravity CLI, `agy` on `PATH`.
+    pub fn antigravity(cwd: PathBuf) -> Self {
+        Self {
+            agent: AgentKind::Antigravity,
+            binary: "agy".into(),
+            args: vec!["acp".into()],
+            cwd,
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::default(),
+            resume: None,
+            eighty_twenty: true,
+            notes: None,
+        }
+    }
+
+    /// What `session/new` and `session/resume` are given. Antigravity appends `_meta`'s
+    /// system prompt to its own; other agents ignore it.
+    fn session_params(&self) -> Value {
+        let servers = match &self.notes {
+            Some(notes) => json!([{
+                "name": "tj",
+                "command": notes.binary.display().to_string(),
+                "args": notes.context.to_args(),
+                "env": [],
+            }]),
+            None => json!([]),
+        };
+        json!({
+            "cwd": self.cwd.display().to_string(),
+            "mcpServers": servers,
+            "_meta": { "antigravity": { "systemPrompt": {
+                "append": super::claude::instructions(self.notes.is_some(), self.eighty_twenty),
+            }}},
+        })
+    }
+}
+
+/// Whether `name` is an executable on `PATH`.
+pub fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+}
+
+/// The ACP mode a permission mode runs as. There is no "nothing asks" mode, so Full access
+/// runs as Auto and TJ approves whatever is still asked.
+pub fn mode_id(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => "default",
+        PermissionMode::AcceptEdits => "accept-edits",
+        PermissionMode::Auto | PermissionMode::FullAccess => "auto",
+        PermissionMode::Plan => "plan",
+    }
+}
+
+/// The modes a session offers, as TJ's permission modes with the agent's names and
+/// descriptions, then Full access, which TJ adds by approving whatever is still asked.
+pub fn mode_choices(modes: &Value, label: &str) -> Vec<ModeChoice> {
+    let mut choices: Vec<ModeChoice> = modes["availableModes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|m| {
+            let mode = mode_from_id(m["id"].as_str()?)?;
+            Some(ModeChoice {
+                mode,
+                name: m["name"].as_str().map(str::to_owned).unwrap_or_else(|| mode.label().into()),
+                description: m["description"].as_str().unwrap_or_default().to_string(),
+            })
+        })
+        .collect();
+    if choices.iter().any(|c| c.mode == PermissionMode::Auto) {
+        choices.push(ModeChoice {
+            mode: PermissionMode::FullAccess,
+            name: PermissionMode::FullAccess.label().into(),
+            description: format!("TJ approves everything {label} asks; {label} runs in Auto."),
+        });
+    }
+    choices
+}
+
+/// Antigravity's modes as `agy` 1.5.19 describes them, for a thread whose session hasn't
+/// started yet.
+pub fn antigravity_modes() -> Vec<ModeChoice> {
+    let modes = json!({ "availableModes": [
+        { "id": "default", "name": "Default", "description": "Ask before edits and commands, per your permission settings." },
+        { "id": "accept-edits", "name": "Accept edits", "description": "Approve file edits in the workspace without asking." },
+        { "id": "auto", "name": "Auto", "description": "Approve edits and safe commands; ask before irreversible actions." },
+        { "id": "plan", "name": "Plan", "description": "Plan carefully before executing a task." },
+    ]});
+    mode_choices(&modes, AgentKind::Antigravity.label())
+}
+
+fn mode_from_id(id: &str) -> Option<PermissionMode> {
+    match id {
+        "default" => Some(PermissionMode::Ask),
+        "accept-edits" => Some(PermissionMode::AcceptEdits),
+        "auto" => Some(PermissionMode::Auto),
+        "plan" => Some(PermissionMode::Plan),
+        _ => None,
+    }
+}
+
+/// A running ACP agent.
+pub struct AcpSession {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    agent: AgentKind,
+    stdin: Mutex<ChildStdin>,
+    child: Mutex<Child>,
+    next_id: AtomicU64,
+    /// Requests sent to the agent that wait for a response, by id.
+    pending: Mutex<HashMap<u64, Pending>>,
+    state: Mutex<State>,
+    tx: smol::channel::Sender<AgentEvent>,
+    /// Antigravity's binary and the folder to run its quota command in; other agents have
+    /// no way to report usage limits.
+    usage: Option<(PathBuf, PathBuf)>,
+    /// A quota check is running; another isn't started meanwhile.
+    usage_busy: AtomicBool,
+}
+
+enum Pending {
+    /// Startup blocks on the answer.
+    Wait(mpsc::Sender<Result<Value, String>>),
+    /// A turn, started then; its response ends it.
+    Prompt(Instant),
+    /// Only a failure matters: it's shown as "Could not {what}".
+    Report(&'static str),
+}
+
+#[derive(Default)]
+struct State {
+    /// Set once the session exists; until then the UI's calls wait in `queued`.
+    session_id: Option<String>,
+    queued: Vec<Op>,
+    /// Questions the user hasn't answered: TJ's id -> the agent's request id and options.
+    asked: HashMap<String, Asked>,
+    full_access: bool,
+    /// The mode TJ last set, so the agent's own changes can be told apart.
+    mode: Option<&'static str>,
+    /// Which settings the agent offers through `session/set_config_option`.
+    config: HashSet<String>,
+    /// The model and thinking level the session started with: "default" goes back to them.
+    default_model: Option<String>,
+    default_effort: Option<String>,
+}
+
+struct Asked {
+    rpc_id: Value,
+    options: Vec<Value>,
+}
+
+/// Something for the session, sent when it exists.
+enum Op {
+    Prompt(Vec<Value>),
+    Cancel,
+    Mode(PermissionMode),
+    Model(Option<String>),
+    Effort(Option<String>),
+}
+
+impl AcpSession {
+    /// Start the agent and return the session plus the channel its events arrive on. The
+    /// session itself is set up in the background; calls made before it's ready wait.
+    pub fn spawn(options: &AcpOptions) -> anyhow::Result<(Self, smol::channel::Receiver<AgentEvent>)> {
+        let mut command = Command::new(&options.binary);
+        command
+            .args(&options.args)
+            .current_dir(&options.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let label = options.agent.label();
+        let mut child = command.spawn().with_context(|| format!("could not start {}", options.binary.display()))?;
+        let stdin = child.stdin.take().context("agent stdin")?;
+        let stdout = child.stdout.take().context("agent stdout")?;
+        let stderr = child.stderr.take().context("agent stderr")?;
+
+        let (tx, rx) = smol::channel::unbounded();
+        let inner = Arc::new(Inner {
+            agent: options.agent,
+            stdin: Mutex::new(stdin),
+            child: Mutex::new(child),
+            next_id: AtomicU64::new(1),
+            pending: Mutex::default(),
+            state: Mutex::new(State {
+                full_access: options.permission_mode == PermissionMode::FullAccess,
+                ..Default::default()
+            }),
+            tx,
+            usage: (options.agent == AgentKind::Antigravity).then(|| (options.binary.clone(), options.cwd.clone())),
+            usage_busy: AtomicBool::new(false),
+        });
+
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        {
+            let tail = stderr_tail.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let mut tail = tail.lock().unwrap();
+                    if tail.len() == STDERR_LINES_KEPT {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line);
+                }
+            });
+        }
+        {
+            let inner = inner.clone();
+            std::thread::spawn(move || {
+                let mut parser = Parser::default();
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    inner.receive(&line, &mut parser);
+                }
+                // stdout closed: the process is ending. Startup stops waiting.
+                inner.pending.lock().unwrap().clear();
+                let code = inner.child.lock().unwrap().wait().ok().and_then(|status| status.code());
+                let stderr = stderr_tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
+                inner.emit(AgentEvent::Exited { code, stderr });
+            });
+        }
+        {
+            let (inner, options) = (inner.clone(), options.clone());
+            std::thread::spawn(move || {
+                if let Err(err) = inner.start(&options) {
+                    inner.emit(AgentEvent::Error(format!("{label} could not start a session: {err}")));
+                    // Nothing works without a session; the thread sees the process end.
+                    let _ = inner.child.lock().unwrap().kill();
+                }
+            });
+        }
+        Ok((Self { inner }, rx))
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        let _ = self.inner.child.lock().unwrap().kill();
+    }
+}
+
+impl Inner {
+    fn emit(&self, event: AgentEvent) {
+        let _ = self.tx.send_blocking(event);
+    }
+
+    fn write(&self, message: &Value) -> anyhow::Result<()> {
+        let mut stdin = self.stdin.lock().unwrap();
+        serde_json::to_writer(&mut *stdin, message)?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        Ok(())
+    }
+
+    fn request(&self, method: &str, params: Value, pending: Pending) -> anyhow::Result<()> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.pending.lock().unwrap().insert(id, pending);
+        self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+    }
+
+    fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
+        self.write(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+    }
+
+    fn reply(&self, id: &Value, result: Value) -> anyhow::Result<()> {
+        self.write(&json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    /// Send a request and wait for its result. Only startup does this.
+    fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let (tx, rx) = mpsc::channel();
+        self.request(method, params, Pending::Wait(tx)).map_err(|err| format!("{err:#}"))?;
+        match rx.recv_timeout(STARTUP_TIMEOUT) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!("no answer to {method}")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("the process ended".into()),
+        }
+    }
+
+    /// Say hello, open (or continue) the session, apply the thread's settings, then send what
+    /// the UI asked for in the meantime.
+    fn start(&self, options: &AcpOptions) -> Result<(), String> {
+        let hello = self.call(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
+                "clientInfo": { "name": "tj", "title": "TJ", "version": env!("CARGO_PKG_VERSION") },
+            }),
+        )?;
+        let version = hello["agentInfo"]["version"].as_str().map(str::to_owned);
+        let can_resume = hello["agentCapabilities"]["sessionCapabilities"].get("resume").is_some();
+        let label = self.agent.label();
+
+        let params = options.session_params();
+        let mut session = None;
+        if let Some(id) = options.resume.clone() {
+            let mut resume = params.clone();
+            resume["sessionId"] = json!(id);
+            match can_resume.then(|| self.call("session/resume", resume)) {
+                Some(Ok(reply)) => session = Some((id, reply)),
+                Some(Err(err)) => self.emit(AgentEvent::Error(format!(
+                    "Could not continue the earlier {label} conversation ({err}). This is a new one."
+                ))),
+                None => self.emit(AgentEvent::Error(format!(
+                    "{label} can't continue an earlier conversation. This is a new one."
+                ))),
+            }
+        }
+        let (session_id, reply) = match session {
+            Some(session) => session,
+            None => {
+                let reply = self.call("session/new", params).map_err(|err| signed_out_hint(label, err))?;
+                let id = reply["sessionId"].as_str().ok_or("it gave no session id")?.to_string();
+                (id, reply)
+            }
+        };
+
+        // Antigravity names the account's plan ("Google AI Pro").
+        if let Some(tier) = reply["_meta"]["antigravity"]["tier"]["name"].as_str().filter(|t| !t.is_empty()) {
+            self.emit(AgentEvent::Plan(tier.to_string()));
+        }
+        let catalog = Catalog::read(&reply);
+        self.emit(AgentEvent::SessionInfo { session_id: session_id.clone(), model: catalog.current_name() });
+        if !catalog.models.is_empty() {
+            self.emit(AgentEvent::Models(catalog.choices(label)));
+        }
+        let modes = mode_choices(&reply["modes"], label);
+        if !modes.is_empty() {
+            self.emit(AgentEvent::Modes(modes));
+        }
+        self.emit(AgentEvent::Started {
+            version,
+            permission_mode: Some(options.permission_mode),
+            commands: Vec::new(),
+        });
+
+        let mut state = self.state.lock().unwrap();
+        state.config = catalog.config.clone();
+        state.default_model = catalog.current_model.clone();
+        state.default_effort = catalog.current_effort.clone();
+        let mut ops = Vec::new();
+        if mode_id(options.permission_mode) != reply["modes"]["currentModeId"].as_str().unwrap_or("default") {
+            ops.push(Op::Mode(options.permission_mode));
+        } else {
+            state.mode = Some(mode_id(options.permission_mode));
+        }
+        if options.model.is_some() {
+            ops.push(Op::Model(options.model.clone()));
+        }
+        if options.effort.is_some() {
+            ops.push(Op::Effort(options.effort.clone()));
+        }
+        ops.append(&mut state.queued);
+        state.session_id = Some(session_id.clone());
+        for op in ops {
+            if let Err(err) = self.send(&mut state, &session_id, op) {
+                self.emit(AgentEvent::Error(format!("{err:#}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Send `op` now if the session exists, else once it does.
+    fn op(&self, op: Op) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        match state.session_id.clone() {
+            Some(id) => self.send(&mut state, &id, op),
+            None => {
+                state.queued.push(op);
+                Ok(())
+            }
+        }
+    }
+
+    fn send(&self, state: &mut State, session: &str, op: Op) -> anyhow::Result<()> {
+        match op {
+            Op::Prompt(blocks) => self.request(
+                "session/prompt",
+                json!({ "sessionId": session, "prompt": blocks }),
+                Pending::Prompt(Instant::now()),
+            ),
+            Op::Cancel => {
+                // Questions still open are answered as cancelled, as the protocol asks.
+                for (id, asked) in state.asked.drain() {
+                    self.reply(&asked.rpc_id, json!({ "outcome": { "outcome": "cancelled" } }))?;
+                    self.emit(AgentEvent::PermissionWithdrawn { id });
+                }
+                self.notify("session/cancel", json!({ "sessionId": session }))
+            }
+            Op::Mode(mode) => {
+                state.full_access = mode == PermissionMode::FullAccess;
+                state.mode = Some(mode_id(mode));
+                self.request(
+                    "session/set_mode",
+                    json!({ "sessionId": session, "modeId": mode_id(mode) }),
+                    Pending::Report("change mode"),
+                )
+            }
+            Op::Model(model) => {
+                let Some(model) = model.or(state.default_model.clone()) else { return Ok(()) };
+                if state.config.contains("model") {
+                    self.set_config(session, "model", &model, "switch model")
+                } else {
+                    self.request(
+                        "session/set_model",
+                        json!({ "sessionId": session, "modelId": model }),
+                        Pending::Report("switch model"),
+                    )
+                }
+            }
+            Op::Effort(effort) => match effort.or(state.default_effort.clone()) {
+                Some(effort) if state.config.contains(EFFORT_OPTION) => {
+                    self.set_config(session, EFFORT_OPTION, &effort, "change thinking level")
+                }
+                _ => Ok(()),
+            },
+        }
+    }
+
+    fn set_config(&self, session: &str, id: &str, value: &str, what: &'static str) -> anyhow::Result<()> {
+        self.request(
+            "session/set_config_option",
+            json!({ "sessionId": session, "configId": id, "value": value }),
+            Pending::Report(what),
+        )
+    }
+
+    fn receive(self: &Arc<Self>, line: &str, parser: &mut Parser) {
+        let Ok(message) = serde_json::from_str::<Value>(line) else { return };
+        match (message.get("method").and_then(Value::as_str), message.get("id")) {
+            (Some("session/request_permission"), Some(id)) => self.ask(id.clone(), &message["params"], parser),
+            (Some(method), Some(id)) => {
+                // Only what TJ said it offers is asked for; anything else is refused.
+                let error = json!({ "code": -32601, "message": format!("TJ does not offer {method}") });
+                let _ = self.write(&json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+            }
+            (Some("session/update"), None) => {
+                let update = &message["params"]["update"];
+                if update["sessionUpdate"] == "current_mode_update" {
+                    self.mode_changed(update["currentModeId"].as_str().unwrap_or_default());
+                }
+                for event in parser.update(update) {
+                    self.emit(event);
+                }
+            }
+            (Some(_), None) => {}
+            (None, Some(id)) => self.finish(id, &message, parser),
+            (None, None) => {}
+        }
+    }
+
+    /// Read the account's quota in the background; it arrives as [`AgentEvent::Usage`].
+    fn refresh_usage(self: &Arc<Self>) {
+        let Some((binary, cwd)) = self.usage.clone() else { return };
+        if self.usage_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let inner = self.clone();
+        std::thread::spawn(move || {
+            match antigravity_usage(&binary, &cwd) {
+                Ok(windows) if !windows.is_empty() => inner.emit(AgentEvent::Usage(windows)),
+                Ok(_) => {}
+                // Not worth a notice: the panel keeps what it had.
+                Err(err) => eprintln!("tj: could not read Antigravity's usage: {err:#}"),
+            }
+            inner.usage_busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// The agent changed mode. It says so after TJ's own changes too; those are skipped.
+    fn mode_changed(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let Some(mode) = mode_from_id(id) else { return };
+        if state.mode == Some(mode_id(mode)) {
+            return;
+        }
+        state.mode = Some(mode_id(mode));
+        state.full_access = false;
+        self.emit(AgentEvent::Started { version: None, permission_mode: Some(mode), commands: Vec::new() });
+    }
+
+    /// A response to one of TJ's requests.
+    fn finish(self: &Arc<Self>, id: &Value, message: &Value, parser: &mut Parser) {
+        let Some(pending) = id.as_u64().and_then(|id| self.pending.lock().unwrap().remove(&id)) else { return };
+        let result = match message.get("error") {
+            Some(error) => Err(error_text(error)),
+            None => Ok(message["result"].clone()),
+        };
+        match pending {
+            Pending::Wait(tx) => {
+                let _ = tx.send(result);
+            }
+            Pending::Prompt(started) => {
+                parser.end_turn();
+                self.emit(turn_finished(self.agent.label(), result, started.elapsed()));
+                // The turn used some of the quota.
+                self.refresh_usage();
+            }
+            Pending::Report(what) => {
+                if let Err(err) = result {
+                    self.emit(AgentEvent::Error(format!("Could not {what}: {err}")));
+                }
+            }
+        }
+    }
+
+    /// The agent asks before a tool call.
+    fn ask(&self, rpc_id: Value, params: &Value, parser: &mut Parser) {
+        let options: Vec<Value> = params["options"].as_array().cloned().unwrap_or_default();
+        let call = &params["toolCall"];
+        let mut state = self.state.lock().unwrap();
+        if state.full_access
+            && let Some(option) = pick(&options, &["allow_once", "allow_always"])
+        {
+            let _ = self.reply(&rpc_id, json!({ "outcome": { "outcome": "selected", "optionId": option } }));
+            return;
+        }
+        // The call's card shows first, so the question has something to point at.
+        for event in parser.update(call) {
+            self.emit(event);
+        }
+        let (tool_name, input) = map_tool(call);
+        let id = format!("acp-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let request = PermissionRequest {
+            id: id.clone(),
+            tool_name,
+            tool_use_id: call["toolCallId"].as_str().map(str::to_owned),
+            description: tool_args(call).get("toolSummary").and_then(Value::as_str).map(str::to_owned),
+            input,
+            suggestions: Vec::new(),
+            reason: None,
+            no_standing_grant: pick(&options, &["allow_always"]).is_none(),
+        };
+        state.asked.insert(id, Asked { rpc_id, options });
+        self.emit(AgentEvent::PermissionRequested(request));
+    }
+}
+
+impl AgentSession for AcpSession {
+    fn send_message(&self, text: &str, images: &[PromptImage]) -> anyhow::Result<()> {
+        self.inner.op(Op::Prompt(prompt_blocks(text, images)))
+    }
+
+    fn respond(&self, request: &PermissionRequest, decision: Decision) -> anyhow::Result<()> {
+        let inner = &self.inner;
+        let Some(asked) = inner.state.lock().unwrap().asked.remove(&request.id) else { return Ok(()) };
+        let wanted: &[&str] = match decision {
+            Decision::Approve | Decision::Answer { .. } | Decision::StartPlan { .. } => &["allow_once", "allow_always"],
+            Decision::ApproveForSession => &["allow_always", "allow_once"],
+            Decision::Decline { .. } | Decision::Cancel | Decision::Elicit { .. } => &["reject_once", "reject_always"],
+        };
+        let outcome = match pick(&asked.options, wanted) {
+            Some(option) => json!({ "outcome": "selected", "optionId": option }),
+            None => json!({ "outcome": "cancelled" }),
+        };
+        inner.reply(&asked.rpc_id, json!({ "outcome": outcome }))?;
+        if decision == Decision::Cancel {
+            inner.op(Op::Cancel)?;
+        }
+        Ok(())
+    }
+
+    fn interrupt(&self) -> anyhow::Result<()> {
+        self.inner.op(Op::Cancel)
+    }
+
+    fn set_permission_mode(&self, mode: PermissionMode) -> anyhow::Result<()> {
+        self.inner.op(Op::Mode(mode))
+    }
+
+    fn set_model(&self, model: Option<&str>) -> anyhow::Result<()> {
+        self.inner.op(Op::Model(model.map(str::to_owned)))
+    }
+
+    fn set_effort(&self, effort: Option<&str>) -> anyhow::Result<()> {
+        self.inner.op(Op::Effort(effort.map(str::to_owned)))
+    }
+
+    fn request_usage(&self) -> anyhow::Result<()> {
+        self.inner.refresh_usage();
+        Ok(())
+    }
+}
+
+/// Antigravity's usage limits, as its `/usage` screen shows them. `agy` prints them for a
+/// slash command in print mode without asking a model or saving a conversation, so this
+/// costs nothing. Blocking (about a second and a half).
+pub fn antigravity_usage(binary: &Path, cwd: &Path) -> anyhow::Result<Vec<UsageWindow>> {
+    let output = Command::new(binary)
+        .args(["-p", "/usage", "--output-format", "json"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("could not start {}", binary.display()))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{} -p /usage exited with {}: {}",
+        binary.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout).context("reading agy's /usage reply")?;
+    Ok(quota_windows(&reply["command"]["data"]))
+}
+
+/// Each model group's 5-hour and weekly limits, as windows scoped to the group ("Gemini").
+pub fn quota_windows(data: &Value) -> Vec<UsageWindow> {
+    let groups = data["groups"].as_array().map(Vec::as_slice).unwrap_or_default();
+    groups
+        .iter()
+        .flat_map(|group| {
+            let name = group["name"].as_str().unwrap_or_default();
+            let scope =
+                name.strip_suffix(" models").or_else(|| name.strip_suffix(" Models")).unwrap_or(name).to_string();
+            let buckets = group["buckets"].as_array().map(Vec::as_slice).unwrap_or_default();
+            buckets.iter().filter_map(move |bucket| {
+                let remaining = bucket["remaining_fraction"].as_f64()?;
+                let kind = match bucket["window"].as_str() {
+                    Some("5h") => "five_hour",
+                    Some("weekly") => "seven_day",
+                    _ => bucket["id"].as_str()?,
+                };
+                // An untouched limit has no reset time (it says 1970).
+                let resets_at = bucket["reset_time"]
+                    .as_str()
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                    .map(|t| t.timestamp())
+                    .filter(|&t| t > 0);
+                Some(UsageWindow {
+                    id: format!("{kind}:{scope}"),
+                    utilization: (1.0 - remaining).clamp(0.0, 1.0),
+                    resets_at,
+                    severity: None,
+                    scope: Some(scope.clone()),
+                    spend: None,
+                    always_shown: true,
+                })
+            })
+        })
+        .collect()
+}
+
+/// A prompt's content blocks: images first, then the text.
+pub fn prompt_blocks(text: &str, images: &[PromptImage]) -> Vec<Value> {
+    use base64::Engine as _;
+    let mut blocks: Vec<Value> = images
+        .iter()
+        .map(|image| {
+            json!({
+                "type": "image",
+                "mimeType": image.media_type,
+                "data": base64::engine::general_purpose::STANDARD.encode(image.data.as_slice()),
+            })
+        })
+        .collect();
+    if !text.is_empty() || blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    blocks
+}
+
+/// The first of `kinds` the agent offers, as its option id.
+fn pick(options: &[Value], kinds: &[&str]) -> Option<String> {
+    kinds.iter().find_map(|kind| {
+        options.iter().find(|o| o["kind"] == *kind).and_then(|o| o["optionId"].as_str()).map(str::to_owned)
+    })
+}
+
+fn error_text(error: &Value) -> String {
+    let message = error["message"].as_str().unwrap_or("unknown error");
+    match error["data"].as_str().or_else(|| error["data"]["message"].as_str()) {
+        Some(detail) if !detail.is_empty() && detail != message => format!("{message}: {detail}"),
+        _ => message.to_string(),
+    }
+}
+
+/// Starting a session fails this way when the agent isn't signed in.
+fn signed_out_hint(label: &str, err: String) -> String {
+    let lower = err.to_lowercase();
+    if lower.contains("auth") || lower.contains("sign in") || lower.contains("log in") || lower.contains("login") {
+        format!("{err}. Sign in from the agent menu under the prompt (Sign in to {label}…), then send again.")
+    } else {
+        err
+    }
+}
+
+/// The event a turn's response ends it with.
+fn turn_finished(label: &str, result: Result<Value, String>, took: Duration) -> AgentEvent {
+    let duration_ms = Some(took.as_millis() as u64);
+    let (is_error, error) = match result {
+        Ok(reply) => match reply["stopReason"].as_str().unwrap_or("end_turn") {
+            "max_tokens" => (true, Some("The reply reached the model's length limit.".to_string())),
+            "max_turn_requests" => (true, Some(format!("The turn reached {label}'s limit on model requests."))),
+            "refusal" => (true, Some("The model refused to go on.".to_string())),
+            _ => (false, None),
+        },
+        Err(err) => (true, Some(err)),
+    };
+    AgentEvent::TurnFinished { cost_usd: None, process_total_usd: None, duration_ms, is_error, error }
+}
+
+/// The thinking-level setting's id.
+const EFFORT_OPTION: &str = "thought_level";
+
+/// The models a new session describes.
+#[derive(Debug, Default)]
+struct Catalog {
+    /// (value, name, thinking levels) per model.
+    models: Vec<(String, String, Vec<String>)>,
+    current_model: Option<String>,
+    current_effort: Option<String>,
+    config: HashSet<String>,
+}
+
+impl Catalog {
+    /// Read `configOptions` (model and thinking level as separate settings), else the older
+    /// `models` list (one id per model and level).
+    fn read(reply: &Value) -> Self {
+        let options = reply["configOptions"].as_array().cloned().unwrap_or_default();
+        let config = options.iter().filter_map(|o| o["id"].as_str()).map(str::to_owned).collect();
+        let option = |id: &str| options.iter().find(|o| o["id"] == id);
+        let ids: Vec<&str> = reply["models"]["availableModels"]
+            .as_array()
+            .map(|models| models.iter().filter_map(|m| m["modelId"].as_str()).collect())
+            .unwrap_or_default();
+        if let Some(model) = option("model") {
+            let levels: Vec<String> = option(EFFORT_OPTION)
+                .and_then(|o| o["options"].as_array())
+                .map(|levels| levels.iter().filter_map(|l| l["value"].as_str()).map(str::to_owned).collect())
+                .unwrap_or_default();
+            let models = model["options"]
+                .as_array()
+                .map(|choices| {
+                    choices
+                        .iter()
+                        .filter_map(|choice| {
+                            let value = choice["value"].as_str()?;
+                            let name = choice["name"].as_str().unwrap_or(value);
+                            // A model offers the levels it has an id for (`gemini-4-neon-high`).
+                            let efforts = levels
+                                .iter()
+                                .filter(|level| ids.contains(&format!("{value}-{level}").as_str()))
+                                .cloned()
+                                .collect();
+                            Some((value.to_string(), name.to_string(), efforts))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Self {
+                models,
+                current_model: model["currentValue"].as_str().map(str::to_owned),
+                current_effort: option(EFFORT_OPTION).and_then(|o| o["currentValue"].as_str()).map(str::to_owned),
+                config,
+            };
+        }
+        let models = reply["models"]["availableModels"]
+            .as_array()
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|m| {
+                        let id = m["modelId"].as_str()?;
+                        Some((id.to_string(), m["name"].as_str().unwrap_or(id).to_string(), Vec::new()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            models,
+            current_model: reply["models"]["currentModelId"].as_str().map(str::to_owned),
+            current_effort: None,
+            config,
+        }
+    }
+
+    fn current_name(&self) -> Option<String> {
+        let current = self.current_model.as_deref()?;
+        self.models.iter().find(|(value, ..)| value == current).map(|(_, name, _)| name.clone())
+    }
+
+    /// The model menu: "Default" (what the agent starts with), then each model.
+    fn choices(&self, label: &str) -> Vec<ModelChoice> {
+        let default = ModelChoice {
+            value: "default".into(),
+            name: "Default".into(),
+            description: match self.current_name() {
+                Some(name) => format!("{label}'s default, {name}"),
+                None => format!("{label}'s default model"),
+            },
+            resolved: self.current_name(),
+            efforts: self
+                .current_model
+                .as_ref()
+                .and_then(|current| self.models.iter().find(|(value, ..)| value == current))
+                .map(|(.., efforts)| efforts.clone())
+                .unwrap_or_default(),
+        };
+        std::iter::once(default)
+            .chain(self.models.iter().map(|(value, name, efforts)| ModelChoice {
+                value: value.clone(),
+                name: name.clone(),
+                description: String::new(),
+                resolved: Some(name.clone()),
+                efforts: efforts.clone(),
+            }))
+            .collect()
+    }
+}
+
+/// Turns `session/update`s into [`AgentEvent`]s. One parser reads one process.
+#[derive(Default)]
+pub struct Parser {
+    /// Assistant text is streaming; the next chunk continues its block.
+    in_text: bool,
+    started: HashSet<String>,
+    finished: HashSet<String>,
+    /// The current model's value, from the `model` setting.
+    model: Option<String>,
+}
+
+impl Parser {
+    pub fn update(&mut self, update: &Value) -> Vec<AgentEvent> {
+        match update["sessionUpdate"].as_str().unwrap_or_default() {
+            "agent_message_chunk" => {
+                let Some(text) = update["content"]["text"].as_str().filter(|t| !t.is_empty()) else {
+                    return Vec::new();
+                };
+                let mut events = Vec::new();
+                if !self.in_text {
+                    self.in_text = true;
+                    events.push(AgentEvent::TextStarted);
+                }
+                events.push(AgentEvent::TextDelta(text.to_string()));
+                events
+            }
+            "tool_call" | "tool_call_update" => self.tool(update),
+            "usage_update" => {
+                vec![AgentEvent::Context { tokens: update["used"].as_u64(), window: update["size"].as_u64() }]
+            }
+            "session_info_update" => update["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| AgentEvent::Title(t.to_string()))
+                .into_iter()
+                .collect(),
+            "available_commands_update" => {
+                let commands = parse_commands(&update["availableCommands"]);
+                if commands.is_empty() {
+                    return Vec::new();
+                }
+                vec![AgentEvent::Started { version: None, permission_mode: None, commands }]
+            }
+            "config_option_update" => {
+                let options = update["configOptions"].as_array().cloned().unwrap_or_default();
+                let Some(model) = options.iter().find(|o| o["id"] == "model") else { return Vec::new() };
+                let current = model["currentValue"].as_str().map(str::to_owned);
+                if current.is_none() || current == self.model {
+                    return Vec::new();
+                }
+                self.model = current.clone();
+                let name = model["options"]
+                    .as_array()
+                    .and_then(|choices| choices.iter().find(|c| c["value"].as_str() == current.as_deref()))
+                    .and_then(|c| c["name"].as_str())
+                    .map(str::to_owned);
+                name.or(current).map(AgentEvent::ModelInUse).into_iter().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn end_turn(&mut self) {
+        self.in_text = false;
+    }
+
+    fn tool(&mut self, update: &Value) -> Vec<AgentEvent> {
+        let Some(id) = update["toolCallId"].as_str() else { return Vec::new() };
+        let mut events = Vec::new();
+        if self.started.insert(id.to_string()) {
+            self.in_text = false;
+            let (name, input) = map_tool(update);
+            events.push(AgentEvent::ToolStarted { id: id.to_string(), name, input });
+        }
+        let status = update["status"].as_str().unwrap_or_default();
+        if matches!(status, "completed" | "failed") && self.finished.insert(id.to_string()) {
+            events.push(AgentEvent::ToolFinished {
+                id: id.to_string(),
+                output: tool_output(update),
+                is_error: status == "failed",
+                images: Vec::new(),
+                took_ms: None,
+            });
+        }
+        events
+    }
+}
+
+pub fn parse_commands(commands: &Value) -> Vec<SlashCommand> {
+    commands
+        .as_array()
+        .map(|commands| {
+            commands
+                .iter()
+                .filter_map(|c| {
+                    Some(SlashCommand {
+                        name: c["name"].as_str()?.trim_start_matches('/').to_string(),
+                        description: c["description"].as_str().unwrap_or_default().to_string(),
+                        argument_hint: c["input"]["hint"].as_str().unwrap_or_default().to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A call's arguments: Antigravity's `args`, else ACP's `rawInput`.
+fn tool_args(call: &Value) -> &Value {
+    if call["args"].is_object() { &call["args"] } else { &call["rawInput"] }
+}
+
+/// A tool call as the Claude Code tool it does the work of, so the thread shows it the same
+/// way; the agent's own name and arguments when there is none.
+pub fn map_tool(call: &Value) -> (String, Value) {
+    let args = tool_args(call);
+    let text = |keys: &[&str]| keys.iter().find_map(|k| args.get(*k).and_then(Value::as_str)).map(str::to_owned);
+    let number = |key: &str| args.get(key).and_then(Value::as_u64);
+    let title = call["title"].as_str().unwrap_or_default().to_string();
+    let path = text(&["Path", "AbsolutePath", "TargetFile", "File", "path", "file_path"])
+        .or_else(|| call["locations"][0]["path"].as_str().map(str::to_owned));
+    // The edit's own texts, else the diff the agent reports with its result.
+    let diff = call["content"]
+        .as_array()
+        .and_then(|blocks| blocks.iter().find(|b| b["type"] == "diff"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let name = call["name"].as_str().unwrap_or_default();
+    let kind = call["kind"].as_str().unwrap_or_default();
+    match (name, kind) {
+        ("run_command", _) | ("", "execute") => {
+            let mut input = json!({ "command": text(&["CommandLine", "command", "Command"]).unwrap_or(title) });
+            if let Some(summary) = text(&["toolSummary", "description"]) {
+                input["description"] = json!(summary);
+            }
+            ("Bash".into(), input)
+        }
+        ("read_file" | "view_file", _) | ("", "read") if path.is_some() => {
+            let mut input = json!({ "file_path": path });
+            if let Some(start) = number("StartLine") {
+                input["offset"] = json!(start);
+                if let Some(end) = number("EndLine") {
+                    input["limit"] = json!(end.saturating_sub(start) + 1);
+                }
+            }
+            ("Read".into(), input)
+        }
+        ("write_file" | "write_to_file", _) => {
+            let content = text(&["Content", "CodeContent", "content"]).or(diff["newText"].as_str().map(str::to_owned));
+            ("Write".into(), json!({ "file_path": path, "content": content.unwrap_or_default() }))
+        }
+        ("edit_file" | "replace_file_content", _) | ("", "edit") => {
+            let old = text(&["Target", "TargetContent", "old_string"]).or(diff["oldText"].as_str().map(str::to_owned));
+            let new = text(&["Replacement", "ReplacementContent", "new_string"])
+                .or(diff["newText"].as_str().map(str::to_owned));
+            match old {
+                Some(old) => (
+                    "Edit".into(),
+                    json!({ "file_path": path, "old_string": old, "new_string": new.unwrap_or_default() }),
+                ),
+                None => ("Write".into(), json!({ "file_path": path, "content": new.unwrap_or_default() })),
+            }
+        }
+        ("grep_search", _) | ("", "search") => {
+            let pattern = text(&["Query", "Pattern", "pattern", "query"]).unwrap_or(title);
+            let mut input = json!({ "pattern": pattern });
+            if let Some(dir) = text(&["SearchPath", "SearchDirectory", "path"]).or(path) {
+                input["path"] = json!(dir);
+            }
+            ("Grep".into(), input)
+        }
+        ("find_by_name" | "list_dir", _) => {
+            let pattern = text(&["Pattern", "pattern"]).unwrap_or_else(|| "*".into());
+            let dir = text(&["SearchDirectory", "DirectoryPath", "path"]).or(path);
+            ("Glob".into(), json!({ "pattern": pattern, "path": dir }))
+        }
+        ("search_web", _) => ("WebSearch".into(), json!({ "query": text(&["query", "Query"]).unwrap_or(title) })),
+        ("read_url_content", _) | ("", "fetch") => {
+            ("WebFetch".into(), json!({ "url": text(&["Url", "url", "URL"]).unwrap_or(title) }))
+        }
+        _ => {
+            let name = if name.is_empty() { title } else { name.to_string() };
+            let input = if args.is_object() { args.clone() } else { json!({}) };
+            (name, input)
+        }
+    }
+}
+
+/// What a finished call printed or returned. A command's output drops Antigravity's header
+/// (when it ran, its exit code) and the carriage returns of its terminal.
+fn tool_output(call: &Value) -> String {
+    let raw = &call["rawOutput"];
+    let text = raw.as_str().map(str::to_owned).or_else(|| raw["output"].as_str().map(str::to_owned)).or_else(|| {
+        let parts: Vec<&str> = call["content"]
+            .as_array()?
+            .iter()
+            .filter_map(|block| (block["type"] == "content").then(|| block["content"]["text"].as_str()).flatten())
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    });
+    let text = text.unwrap_or_default().replace("\r\n", "\n");
+    match text.split_once("\nCommand output:\n") {
+        Some((header, output)) if header.contains("Command exited with code") => {
+            let code = header.lines().find(|l| l.starts_with("Command exited with code")).unwrap_or_default();
+            if code.contains("code 0") || code.is_empty() {
+                output.trim_end().to_string()
+            } else {
+                format!("{}\n{}", output.trim_end(), code.trim_end_matches('.'))
+            }
+        }
+        _ => text.trim_end().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The agent's side of a recorded session: each line it sent, in order.
+    fn recorded(name: &str) -> Vec<Value> {
+        let path = format!("{}/tests/fixtures/antigravity/{name}.jsonl", env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn updates(messages: &[Value]) -> Vec<AgentEvent> {
+        let mut parser = Parser::default();
+        messages
+            .iter()
+            .filter(|m| m["method"] == "session/update")
+            .flat_map(|m| parser.update(&m["params"]["update"]))
+            .collect()
+    }
+
+    #[test]
+    fn a_command_turn_reads_as_bash_then_text() {
+        let events = updates(&recorded("command"));
+        let started = events.iter().find_map(|e| match e {
+            AgentEvent::ToolStarted { name, input, .. } => Some((name.clone(), input.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            started,
+            Some((
+                "Bash".to_string(),
+                json!({ "command": "ls src | head -3", "description": "List first three files in src" })
+            ))
+        );
+        let output = events.iter().find_map(|e| match e {
+            AgentEvent::ToolFinished { output, is_error: false, .. } => Some(output.clone()),
+            _ => None,
+        });
+        assert_eq!(output.as_deref(), Some("activity.rs\nagent\nagent_icon.rs"));
+        // One start per call although Antigravity repeats it in every update; one finish.
+        let starts = events.iter().filter(|e| matches!(e, AgentEvent::ToolStarted { .. })).count();
+        assert_eq!(starts, 2, "the command and the read");
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.starts_with("The project is a Rust package"), "{text}");
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::TextStarted)).count(), 1);
+        assert!(events.contains(&AgentEvent::Title("Run Shell Command And Read Cargo.toml".into())));
+        assert!(events.contains(&AgentEvent::Context { tokens: Some(11550), window: Some(1048576) }));
+    }
+
+    #[test]
+    fn file_tools_read_as_read_write_and_edit() {
+        let events = updates(&recorded("files"));
+        let calls: Vec<(String, Value)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolStarted { name, input, .. } => Some((name.clone(), input.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("Read".to_string(), json!({ "file_path": "/tmp/agy-scratch/notes.txt" })),
+                ("Write".to_string(), json!({ "file_path": "/tmp/agy-scratch/hello.txt", "content": "hi\n" })),
+                (
+                    "Edit".to_string(),
+                    json!({ "file_path": "/tmp/agy-scratch/notes.txt", "old_string": "beta", "new_string": "BETA" })
+                ),
+            ]
+        );
+        let read = events.iter().find_map(|e| match e {
+            AgentEvent::ToolFinished { output, .. } if output.contains("alpha") => Some(output.clone()),
+            _ => None,
+        });
+        assert_eq!(read.as_deref(), Some("Showing lines 1-3 of 3\n1: alpha\n2: beta\n3: gamma"));
+    }
+
+    #[test]
+    fn the_session_lists_models_with_their_thinking_levels() {
+        let messages = recorded("command");
+        let reply = messages.iter().find(|m| m["result"]["sessionId"].is_string()).unwrap();
+        let catalog = Catalog::read(&reply["result"]);
+        let choices = catalog.choices("Antigravity");
+        assert_eq!(choices[0].value, "default");
+        assert_eq!(choices[0].description, "Antigravity's default, Gemini 4 Neon");
+        let neon = choices.iter().find(|c| c.value == "gemini-4-neon").unwrap();
+        assert_eq!(neon.efforts, ["low", "medium", "high", "xhigh"]);
+        let flash = choices.iter().find(|c| c.value == "gemini-3.8-flash").unwrap();
+        assert_eq!(flash.efforts, ["low", "medium", "high"]);
+        let oss = choices.iter().find(|c| c.value == "gpt-oss-120b-medium").unwrap();
+        assert!(oss.efforts.is_empty(), "one id, no levels");
+        assert!(catalog.config.contains("model") && catalog.config.contains(EFFORT_OPTION));
+    }
+
+    #[test]
+    fn commands_are_listed() {
+        let events = updates(&recorded("command"));
+        let commands = events.iter().find_map(|e| match e {
+            AgentEvent::Started { commands, .. } if !commands.is_empty() => Some(commands.clone()),
+            _ => None,
+        });
+        let commands = commands.unwrap();
+        assert!(commands.iter().any(|c| c.name == "compact"));
+        assert!(commands.iter().any(|c| c.name == "plan"));
+    }
+
+    #[test]
+    fn usage_reads_each_groups_limits() {
+        let path = format!("{}/tests/fixtures/antigravity/usage.json", env!("CARGO_MANIFEST_DIR"));
+        let reply: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let windows = quota_windows(&reply["command"]["data"]);
+        let ids: Vec<&str> = windows.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["seven_day:Gemini", "five_hour:Gemini", "seven_day:Claude and GPT", "five_hour:Claude and GPT"]
+        );
+        let gemini = &windows[0];
+        assert!(gemini.utilization > 0.0 && gemini.utilization < 0.05, "{}", gemini.utilization);
+        assert!(gemini.resets_at.is_some());
+        assert!(windows.iter().all(|w| w.always_shown && crate::usage::shown(w)));
+        // The untouched group: nothing used, no reset time.
+        assert_eq!((windows[2].utilization, windows[2].resets_at), (0.0, None));
+        assert_eq!(crate::usage::label(&windows[1]).1, "5-hour · Gemini");
+        assert_eq!(crate::usage::label(&windows[2]).1, "Weekly · Claude and GPT");
+    }
+
+    #[test]
+    fn a_failed_command_keeps_its_exit_code() {
+        let call = json!({ "rawOutput": { "output": "Created At: x\nCommand exited with code 2.\n\nCommand output:\nnope\r\n" } });
+        assert_eq!(tool_output(&call), "nope\nCommand exited with code 2");
+    }
+
+    #[test]
+    fn answers_pick_the_offered_option() {
+        let options = vec![
+            json!({ "optionId": "allow", "kind": "allow_once" }),
+            json!({ "optionId": "deny", "kind": "reject_once" }),
+        ];
+        assert_eq!(pick(&options, &["allow_always", "allow_once"]).as_deref(), Some("allow"));
+        assert_eq!(pick(&options, &["reject_once"]).as_deref(), Some("deny"));
+        assert_eq!(pick(&options, &["allow_always"]), None);
+    }
+
+    #[test]
+    fn stop_reasons() {
+        let took = Duration::from_millis(5);
+        let ok = turn_finished("A", Ok(json!({ "stopReason": "end_turn" })), took);
+        assert!(matches!(ok, AgentEvent::TurnFinished { is_error: false, duration_ms: Some(5), .. }));
+        let cancelled = turn_finished("A", Ok(json!({ "stopReason": "cancelled" })), took);
+        assert!(matches!(cancelled, AgentEvent::TurnFinished { is_error: false, .. }));
+        let failed = turn_finished("A", Err("quota".into()), took);
+        assert!(matches!(failed, AgentEvent::TurnFinished { is_error: true, error: Some(e), .. } if e == "quota"));
+    }
+
+    #[test]
+    fn the_session_lists_its_modes_and_full_access() {
+        let messages = recorded("command");
+        let reply = messages.iter().find(|m| m["result"]["sessionId"].is_string()).unwrap();
+        let modes = mode_choices(&reply["result"]["modes"], "Antigravity");
+        let names: Vec<(PermissionMode, &str)> = modes.iter().map(|m| (m.mode, m.name.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                (PermissionMode::Ask, "Default"),
+                (PermissionMode::AcceptEdits, "Accept edits"),
+                (PermissionMode::Auto, "Auto"),
+                (PermissionMode::Plan, "Plan"),
+                (PermissionMode::FullAccess, "Full access"),
+            ]
+        );
+        assert!(modes[2].description.contains("safe commands"));
+        // What's shown before a session starts is the same list.
+        assert_eq!(antigravity_modes(), modes);
+    }
+
+    #[test]
+    fn modes_map_both_ways() {
+        for mode in [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Auto, PermissionMode::Plan] {
+            assert_eq!(mode_from_id(mode_id(mode)), Some(mode));
+        }
+        assert_eq!(mode_id(PermissionMode::FullAccess), "auto");
+    }
+
+    /// Runs the real `agy` (signed in) on a cheap model: `cargo test -- --ignored live_antigravity`.
+    /// It saves one conversation in Antigravity's history.
+    #[test]
+    #[ignore]
+    fn live_antigravity_runs_a_turn_and_asks_first() {
+        let dir = std::env::temp_dir().join(format!("tj-acp-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut options = AcpOptions::antigravity(dir.clone());
+        options.model = Some("gemini-3.8-flash".into());
+        options.effort = Some("low".into());
+        options.eighty_twenty = false;
+        let (session, events) = AcpSession::spawn(&options).unwrap();
+        session
+            .send_message("Run the shell command `echo tj-live-ok` and then reply with one word: done.", &[])
+            .unwrap();
+        let (mut asked, mut output, mut session_id, mut usage) = (false, String::new(), None, Vec::new());
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while Instant::now() < deadline {
+            let Ok(event) = smol::block_on(async {
+                smol::future::or(async { events.recv().await.map_err(|_| ()) }, async {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                    Err(())
+                })
+                .await
+            }) else {
+                continue;
+            };
+            match event {
+                AgentEvent::SessionInfo { session_id: id, .. } => session_id = Some(id),
+                AgentEvent::PermissionRequested(request) => {
+                    assert_eq!(request.tool_name, "Bash");
+                    asked = true;
+                    session.respond(&request, Decision::Approve).unwrap();
+                }
+                AgentEvent::ToolFinished { output: out, .. } => output = out,
+                AgentEvent::Usage(windows) => usage = windows,
+                AgentEvent::TurnFinished { is_error, error, .. } => {
+                    assert!(!is_error, "{error:?}");
+                    break;
+                }
+                AgentEvent::Exited { stderr, .. } => panic!("agy exited: {stderr}"),
+                AgentEvent::Error(err) => panic!("{err}"),
+                _ => {}
+            }
+        }
+        assert!(session_id.is_some());
+        assert!(asked, "Ask mode asks before a command");
+        assert!(output.contains("tj-live-ok"), "{output}");
+        // The quota is read after the turn, while the session runs.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while usage.is_empty() && Instant::now() < deadline {
+            if let Ok(AgentEvent::Usage(windows)) = events.recv_blocking() {
+                usage = windows;
+            }
+        }
+        assert!(usage.iter().any(|w| w.id == "five_hour:Gemini"), "{usage:?}");
+        drop(session);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

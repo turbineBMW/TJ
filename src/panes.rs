@@ -465,6 +465,11 @@ pub struct Panes {
 }
 
 impl Panes {
+    #[cfg(test)]
+    pub fn agent_slot(&self) -> &Entity<AgentSlot> {
+        &self.agent
+    }
+
     /// Restore `layout`, or start with `start` when there's nothing to restore. A layout from
     /// before there was one agent may show several conversations: the first becomes the agent
     /// and the rest are dropped.

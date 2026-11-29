@@ -43,6 +43,19 @@ assignment followed by the command that uses it: give each its own block, in the
 of the block.
 - When the user has to fill in a value, say which one in the text before the block.";
 
+/// What TJ adds to every agent's system prompt: [`TJ_INSTRUCTIONS`], then what the notes
+/// are for when the session has them, then the 80/20 summary when it's asked for.
+pub fn instructions(notes: bool, eighty_twenty: bool) -> String {
+    let mut instructions = TJ_INSTRUCTIONS.to_string();
+    if notes {
+        instructions = format!("{instructions}\n\n{}", crate::notes::INSTRUCTIONS);
+    }
+    if eighty_twenty {
+        instructions = format!("{instructions}\n\n{}", crate::summary::INSTRUCTIONS);
+    }
+    instructions
+}
+
 /// How to start a session.
 #[derive(Clone, Debug, Default)]
 pub struct SessionOptions {
@@ -103,14 +116,7 @@ impl SessionOptions {
         ]
         .map(String::from)
         .to_vec();
-        let mut instructions = TJ_INSTRUCTIONS.to_string();
-        if self.notes.is_some() {
-            instructions = format!("{instructions}\n\n{}", crate::notes::INSTRUCTIONS);
-        }
-        if self.eighty_twenty {
-            instructions = format!("{instructions}\n\n{}", crate::summary::INSTRUCTIONS);
-        }
-        args.extend(["--append-system-prompt".into(), instructions]);
+        args.extend(["--append-system-prompt".into(), instructions(self.notes.is_some(), self.eighty_twenty)]);
         if let Some(notes) = &self.notes {
             // Its tools only touch TJ's own notes file, so they don't ask for approval.
             args.extend(["--mcp-config".into(), notes.mcp_config(), "--allowedTools".into(), "mcp__tj".into()]);
@@ -803,6 +809,7 @@ fn usage_windows(limits: &Value) -> Vec<UsageWindow> {
                     severity: text(row, "severity"),
                     scope,
                     spend: None,
+                    always_shown: false,
                 })
             })
             .collect(),
@@ -959,9 +966,15 @@ pub fn parse_oneshot(output: &str) -> anyhow::Result<Value> {
 }
 
 /// Whether `version` is newer than [`TESTED_VERSION`], comparing dotted numbers.
+#[cfg(test)]
 pub fn is_newer_than_tested(version: &str) -> bool {
+    is_newer(version, TESTED_VERSION)
+}
+
+/// Whether dotted `version` is later than `tested`.
+pub fn is_newer(version: &str, tested: &str) -> bool {
     let parse = |v: &str| v.split('.').map(|p| p.trim().parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    parse(version) > parse(TESTED_VERSION)
+    parse(version) > parse(tested)
 }
 
 /// Read a recorded session (`{"dir": "out", "msg": ...}` per line) and return what the

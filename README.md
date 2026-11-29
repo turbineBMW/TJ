@@ -6,7 +6,7 @@ Named after Tony Jay, who voiced Judge Claude Frollo.
 
 ## Status
 
-- **Projects and threads.** A full-height sidebar lists your projects with their threads. Add a project with **+** at the top; start a thread with a project's **+**. Sending a message moves its thread to the top of its project, and the project to the top of the sidebar. Each thread keeps its Claude session running in the background, and a dot shows threads that are working (amber) or waiting for you. A thread that asked something, finished or stopped while you weren't looking is tinted, with its title in bold and a **?**, a **✓** or a **!**, until you open it (see "Notifications"). At the end of each thread's row is the mark of the agent running it, taken from T3 Code (Claude, Codex, OpenCode, Cursor, Grok, Pi, Kiro, Muse, fx and Antigravity; hover it for the name). Claude is the only backend so far, so today every thread shows Claude's. Black-and-white marks are drawn in the theme's text colour; coloured ones keep their colours.
+- **Projects and threads.** A full-height sidebar lists your projects with their threads. Add a project with **+** at the top; start a thread with a project's **+**. Sending a message moves its thread to the top of its project, and the project to the top of the sidebar. Each thread keeps its agent's session running in the background, and a dot shows threads that are working (amber) or waiting for you. A thread that asked something, finished or stopped while you weren't looking is tinted, with its title in bold and a **?**, a **✓** or a **!**, until you open it (see "Notifications"). At the end of each thread's row is the mark of the agent running it, taken from T3 Code (Claude, Codex, OpenCode, Cursor, Grok, Pi, Kiro, Muse, fx and Antigravity; hover it for the name). Claude and Antigravity have backends so far (see "Antigravity"). Black-and-white marks are drawn in the theme's text colour; coloured ones keep their colours.
 - **Managing threads and projects**: right-click a thread to rename (or double-click it), archive or delete it. A name you give stays; clearing it lets TJ name the thread again. Archived threads sit under "Archived (n)" at the bottom of their project. Archiving or deleting the thread on show moves the agent tab to the next thread in the same project. Right-click a project to remove it from TJ; its folder is never touched. Deleting asks first.
 - **Project pictures.** Each project shows a small picture in the sidebar and the top bar. TJ looks through the project for its icon or logo (a file named like `icon`, `logo`, `favicon`, `ic_launcher` or the project itself, or one in an `icons` folder; big square images win, and dependencies, build output and tests are skipped). With no icon it shows the project's initials. Right-click the project, or the picture in the top bar, to **Choose image…** (TJ keeps a copy, so moving the original doesn't break it), **Use initials**, or go back to **Use the project's icon**.
 - **`@file` mentions**: type `@` in the prompt box to pick a project file (Up/Down, then Enter or Tab; Escape closes the list). The file shows as a chip and is sent as `@path`, which Claude Code expands into the file's contents.
@@ -131,6 +131,21 @@ Test hooks:
 - `~/.local/share/tj/state.json`: projects, threads, defaults, and what was open.
 - `~/.local/share/tj/threads/<id>.jsonl`: each thread's transcript.
 
+## Antigravity
+
+When Google's Antigravity CLI (`agy`) is on `PATH` when TJ starts, a thread can run it instead of Claude. Pick **Antigravity** in the agent menu under the prompt box (the one that shows `Claude · <account>`) before the thread's first message. The same menu has **Use Antigravity for new threads in <project>**. A thread keeps the agent it started with.
+
+- **Sign in** once with **Sign in to Antigravity…** in that menu. It opens `agy` in a terminal, which offers Antigravity's sign-in methods. TJ uses whatever `agy` is signed in with; it has no Antigravity accounts of its own.
+- **Models and thinking level** come from Antigravity (Gemini, and Claude or GPT where your plan has them) and fill the model menu once a session has started. TJ remembers the list for the next thread.
+- **Modes**: the mode menu lists Antigravity's own modes (Default, Accept edits, Auto, Plan) with its descriptions. It has no mode where nothing asks, so TJ adds Full access, which runs as Auto while TJ approves whatever is still asked. Antigravity fixes a turn's mode when the turn starts, so a change made while it's working applies from your next message, and the thread says so. Full access is the exception: it applies at once.
+- **Tool calls** show as TJ's usual cards: `run_command` as Bash, `read_file` as Read, `edit_file` and `write_file` as Edit and Write with their diff.
+- Slash commands (`/compact`, `/plan`, `/goal`, …), images, the thread title, the context meter, TJ's notes server and resuming after a restart all work.
+- **Usage**: the status column shows your plan and each model group's 5-hour and weekly limits (Gemini, and Claude and GPT), read with `agy -p /usage` when a session starts and after each turn. That asks no model and costs nothing.
+- Not there yet: what a turn cost (Antigravity doesn't say), the overview (it's written by Claude), decline feedback (ACP can't carry it) and account-switch handoffs.
+- Every session is saved in Antigravity's own history too (`agy conversations list`).
+
+TJ starts `agy acp` and speaks the [Agent Client Protocol](https://agentclientprotocol.com) (JSON-RPC over stdio), like T3 Code. The client is `src/agent/acp.rs`, and recorded sessions in `tests/fixtures/antigravity/` pin the shapes it was written against (`agy` 1.5.19).
+
 ## How TJ talks to Claude
 
 TJ runs the `claude` binary and speaks the stdio protocol that Anthropic's Agent SDKs use: stream-json in both directions, plus control messages. Permission prompts come back to TJ as `can_use_tool` requests because it passes `--permission-prompt-tool=stdio`. This is the same mechanism T3 Code uses through the TypeScript SDK, without Node.
@@ -154,6 +169,7 @@ The protocol isn't a documented public API, so:
 ```bash
 cargo test                          # parser, decisions, terminal keys, and UI tests in headless windows
 cargo test -- --ignored live_       # runs the real claude once (needs a login; uses a little usage)
+cargo test -- --ignored live_antigravity   # runs the real agy once on a cheap model (needs agy signed in)
 ```
 
 ## Notes from the spike
