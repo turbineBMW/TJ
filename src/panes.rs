@@ -2044,6 +2044,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_shell_that_exits_closes_its_pane(cx: &mut TestAppContext) {
+        // This test waits on real OS I/O from `/bin/sh` exiting on alacritty's PTY reader thread.
+        cx.executor().allow_parking();
         let s = open(cx, None, false);
         let cx = &mut VisualTestContext::from_window(s.window, cx);
         s.panes.update_in(cx, |p, window, cx| p.new_terminal(window, cx));
