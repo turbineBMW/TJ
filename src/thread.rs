@@ -2992,13 +2992,12 @@ impl ThreadView {
         let (border, muted, secondary, accent) = (theme.border, theme.muted_foreground, theme.secondary, theme.primary);
         let mono = theme.mono_font_family.clone();
         let (danger, warning) = (theme.danger, theme.warning);
-        let pad = |el: Div| el.w_full().px_4().py_1p5();
+        let pad = |el: Div| el.w_full().px_4();
 
         match &self.rows[ix] {
             Row::User(body, _, images) => h_flex()
                 .w_full()
                 .px_4()
-                .py_2()
                 .justify_end()
                 .child(
                     v_flex()
@@ -3024,7 +3023,6 @@ impl ThreadView {
                 // A reply that is only a summary has no text above its card.
                 let text = row.summary.as_ref().is_none_or(|(at, _)| !row.raw[..*at].trim().is_empty());
                 pad(v_flex())
-                    .py_2()
                     .gap_2()
                     .when(text, |el| {
                         el.child(
@@ -3332,7 +3330,7 @@ impl ThreadView {
                 };
                 pad(div()).text_sm().text_color(color).child(text.clone()).into_any_element()
             }
-            Row::Footer(text) => pad(div()).pb_3().text_xs().text_color(muted).child(text.clone()).into_any_element(),
+            Row::Footer(text) => pad(div()).text_xs().text_color(muted).child(text.clone()).into_any_element(),
         }
     }
 }
@@ -3364,17 +3362,21 @@ impl ThreadView {
         let has_messages = nav.count > 0;
         let transcript = MessageScroller::new("transcript", self.scroller.clone(), move |ix, window, cx| {
             this.update(cx, |thread, cx| {
-                let last = ix + 1 == thread.rows.len();
                 let row =
                     if ix < thread.rows.len() { thread.render_row(ix, window, cx) } else { div().into_any_element() };
                 // Rows stay centred and no wider than a comfortable reading width.
-                h_flex()
-                    .w_full()
-                    .justify_center()
-                    .child(div().w_full().max_w(px(MAX_CONVERSATION_WIDTH)).child(row))
-                    .when(last, |el| el.pb_2())
+                h_flex().w_full().justify_center().child(
+                    div()
+                        .debug_selector(move || format!("transcript-row-{ix}"))
+                        .w_full()
+                        .max_w(px(MAX_CONVERSATION_WIDTH))
+                        .child(row),
+                )
             })
         })
+        // Match the composer's bottom inset (`pb_2`) between every row and at both ends of the list.
+        .with_list_style(StyleRefinement::default().pt_0().pb_2())
+        .with_row_style(StyleRefinement::default().pt_2().pb_0())
         .scrollbar(true)
         // The message navigator has its own way to the end.
         .jump_button(!has_messages)
@@ -5780,6 +5782,104 @@ mod tests {
         cx.update(|window, cx| window.render_frame(cx));
         let card_idle = cx.debug_bounds("composer-card").expect("composer card when idle");
         assert_eq!(card_idle.size.height, card_running.size.height, "stopping a turn causes no vertical layout jump");
+    }
+
+    #[gpui_kit::test]
+    fn transcript_row_spacing_matches_the_composers_bottom_padding(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        thread.update(cx, |t, cx| {
+            t.send("Check the build", cx);
+            t.handle(
+                AgentEvent::ToolStarted {
+                    id: "t1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "/p/src/main.rs" }),
+                },
+                cx,
+            );
+            t.handle(
+                AgentEvent::ToolFinished {
+                    id: "t1".into(),
+                    output: "fn main() {}".into(),
+                    is_error: false,
+                    images: Vec::new(),
+                    took_ms: None,
+                },
+                cx,
+            );
+            t.handle(
+                AgentEvent::ToolStarted {
+                    id: "t2".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "/p/Cargo.toml" }),
+                },
+                cx,
+            );
+            t.handle(
+                AgentEvent::ToolFinished {
+                    id: "t2".into(),
+                    output: "[package]".into(),
+                    is_error: false,
+                    images: Vec::new(),
+                    took_ms: None,
+                },
+                cx,
+            );
+            t.handle(AgentEvent::TextDelta("All good.\n\n---\n\n## 80/20\n✅ Result: **Ready**.".into()), cx);
+            t.handle(
+                AgentEvent::TurnFinished {
+                    cost_usd: Some(0.01),
+                    process_total_usd: None,
+                    duration_ms: Some(1200),
+                    is_error: false,
+                    error: None,
+                },
+                cx,
+            );
+        });
+        let viewport_height = cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.viewport_size().height
+        });
+
+        let composer = cx.debug_bounds("composer-card").expect("composer card");
+        let bottom_padding = viewport_height - composer.bottom();
+        assert!(bottom_padding > px(0.), "composer sits above the bottom edge");
+
+        let rows: Vec<_> =
+            ["transcript-row-0", "transcript-row-1", "transcript-row-2", "transcript-row-3", "transcript-row-4"]
+                .into_iter()
+                .map(|id| cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}")))
+                .collect();
+        assert_eq!(rows[0].top(), bottom_padding, "top inset matches composer bottom padding");
+        for pair in rows.windows(2) {
+            let gap = pair[1].top() - pair[0].bottom();
+            assert_eq!(gap, bottom_padding, "vertical gap between transcript rows matches composer bottom padding");
+        }
+        let summary = cx.debug_bounds("summary-card").expect("80/20 summary card");
+        assert_eq!(summary.bottom(), rows[3].bottom(), "summary card adds no extra outer vertical padding");
+
+        // Fill the viewport so the last row rests right above the composer card.
+        thread.update(cx, |t, cx| {
+            for n in 0..40 {
+                t.handle(
+                    AgentEvent::ToolStarted {
+                        id: format!("fill-{n}"),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": format!("/p/src/f{n}.rs") }),
+                    },
+                    cx,
+                );
+            }
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        let last = cx.debug_bounds("transcript-row-44").expect("last transcript row");
+        assert_eq!(
+            composer.top() - last.bottom(),
+            bottom_padding,
+            "gap between last row and composer matches composer bottom padding"
+        );
     }
 
     #[gpui_kit::test]
