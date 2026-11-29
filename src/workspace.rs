@@ -187,6 +187,16 @@ pub struct Workspace {
     _idle_check: Option<Task<()>>,
     /// Shows reminders picked on notifications when they're due.
     _reminder_check: Option<Task<()>>,
+    /// Periodic check for new commits on TJ's GitHub `main` branch.
+    _update_check: Option<Task<()>>,
+    /// New commits available on TJ's GitHub `main` branch, when the periodic check finds any.
+    available_update: Option<crate::update::Update>,
+    /// Commit SHA already installed via the update modal in this session, so the button stays
+    /// hidden for that commit until an even newer one lands on GitHub.
+    installed_update_sha: Option<String>,
+    /// Override the command the update modal runs (tests).
+    #[cfg(test)]
+    update_shell_override: Option<alacritty_terminal::tty::Shell>,
 }
 
 impl Workspace {
@@ -259,6 +269,11 @@ impl Workspace {
             _subscriptions: vec![notes_observer],
             _idle_check: None,
             _reminder_check: None,
+            _update_check: None,
+            available_update: None,
+            installed_update_sha: None,
+            #[cfg(test)]
+            update_shell_override: None,
         };
         this._idle_check = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -308,6 +323,9 @@ impl Workspace {
 
         this.find_icons(cx);
         this.watch_attention(window, cx);
+        if !this.no_summaries {
+            this.start_update_check(cx);
+        }
         // Save each terminal's current directory when the window closes.
         let workspace = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -1559,6 +1577,73 @@ impl Workspace {
         view.update(cx, |v, cx| v.focus(window, cx));
     }
 
+    fn start_update_check(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = crate::update::Target::detect() else { return };
+        self._update_check = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(crate::update::FIRST_CHECK).await;
+            loop {
+                let check_target = target.clone();
+                let result = cx.background_executor().spawn(async move { crate::update::check(&check_target) }).await;
+                let alive = this
+                    .update(cx, |w: &mut Workspace, cx| {
+                        // Only update state on a clean answer; a transient network failure keeps
+                        // whatever we last knew.
+                        if let Ok(found) = result {
+                            let next =
+                                found.filter(|u| w.installed_update_sha.as_deref() != Some(u.remote_sha.as_str()));
+                            if w.available_update != next {
+                                w.available_update = next;
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+                cx.background_executor().timer(crate::update::CHECK_EVERY).await;
+            }
+        }));
+    }
+
+    fn open_update_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_hover_overlay(cx);
+        let Some(update) = self.available_update.clone() else { return };
+        let repo = crate::update::Target::detect()
+            .map(|t| t.repo)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        #[cfg(test)]
+        let shell_override = self.update_shell_override.clone();
+        #[cfg(not(test))]
+        let shell_override = None;
+        let workspace = cx.entity().downgrade();
+        let view = cx.new(|cx| crate::update::UpdateView::new(workspace, repo, update, shell_override, window, cx));
+        let shown = view.clone();
+        window.open_dialog(cx, move |dialog, window, cx| crate::update::dialog(dialog, &shown, window, cx));
+        view.update(cx, |v, cx| v.focus(window, cx));
+    }
+
+    pub(crate) fn mark_update_installed(&mut self, sha: String, cx: &mut Context<Self>) {
+        self.installed_update_sha = Some(sha.clone());
+        if self.available_update.as_ref().is_some_and(|u| u.remote_sha == sha) {
+            self.available_update = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn restart_after_update(&mut self, cx: &mut Context<Self>) {
+        self.save_layouts(cx);
+        if let Some(binary) = crate::update::restart_binary(&self.home) {
+            match std::process::Command::new(&binary).spawn() {
+                Ok(_) => cx.quit(),
+                Err(err) => {
+                    self.problem = Some(format!("Could not restart TJ ({}): {err}", binary.display()).into());
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_hover_overlay(cx);
         let workspace = cx.entity().downgrade();
@@ -2132,6 +2217,14 @@ impl Workspace {
             .icon(IconName::Settings)
             .tooltip(crate::keybindings::tooltip("Settings", "settings", cx))
             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
+        let update_button = self.available_update.as_ref().map(|update| {
+            Button::new("update-button")
+                .ghost()
+                .small()
+                .child(Icon::new(IconName::CircleArrowUp).small().text_color(cx.theme().primary))
+                .tooltip(update.tooltip())
+                .on_click(cx.listener(|this, _, window, cx| this.open_update_modal(window, cx)))
+        });
         // A working thread's agent mark breathes instead of showing a dot.
         let working = self.threads.values().any(|t| t.read(cx).status == Status::Running);
         let breath = if working { crate::working::breath(crate::working::tick(window, cx)) } else { 1.0 };
@@ -2453,6 +2546,7 @@ impl Workspace {
                             } else {
                                 drag_area().into_any_element()
                             })
+                            .when_some(update_button, |el, btn| el.child(btn))
                             .child(settings),
                     ),
             )
@@ -4559,5 +4653,53 @@ mod tests {
         cx.simulate_keystrokes("enter");
         let threads = workspace.read_with(cx, |w, _| w.state.project(&project_id).unwrap().threads.len());
         assert_eq!(threads, 3);
+    }
+
+    #[gpui_kit::test]
+    fn update_button_appears_next_to_settings_and_opens_terminal_modal(cx: &mut TestAppContext) {
+        let (window, workspace, _, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let bounds_of = |cx: &mut VisualTestContext, id: &'static str| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.try_find(SharedString::from(id)).map(|el| el.bounds())
+            })
+        };
+
+        assert!(bounds_of(cx, "update-button").is_none(), "hidden without an update");
+
+        let sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+        workspace.update(cx, |w, cx| {
+            w.update_shell_override = Some(alacritty_terminal::tty::Shell::new("sleep".into(), vec!["60".into()]));
+            w.available_update = Some(crate::update::Update {
+                remote_name: "origin".into(),
+                remote_sha: sha.clone(),
+                ahead_by: Some(2),
+                latest_subject: Some("New release".into()),
+            });
+            cx.notify();
+        });
+
+        let update_bounds = bounds_of(cx, "update-button").expect("update button shown");
+        let settings_bounds = bounds_of(cx, "settings-button").expect("settings button shown");
+        assert!(
+            update_bounds.right() <= settings_bounds.left(),
+            "update button sits immediately left of settings: update={update_bounds:?}, settings={settings_bounds:?}"
+        );
+        assert!(
+            (f32::from(update_bounds.top()) - f32::from(settings_bounds.top())).abs() < 2.0,
+            "update and settings buttons align vertically"
+        );
+
+        cx.update(|window, cx| window.click(SharedString::from("update-button"), cx));
+        assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog), "clicking opens update modal");
+        assert!(bounds_of(cx, "update-modal").is_some(), "update modal renders");
+
+        cx.update(|window, cx| window.click(SharedString::from("update-close"), cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(!cx.update(gpui_kit::component::WindowExt::has_active_dialog), "Close dismisses the modal");
+
+        workspace.update(cx, |w, cx| w.mark_update_installed(sha, cx));
+        assert!(bounds_of(cx, "update-button").is_none(), "installing the update hides the button");
     }
 }

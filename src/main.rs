@@ -43,6 +43,7 @@ mod terminal;
 mod thread;
 mod tool_card;
 mod tracked;
+mod update;
 mod usage;
 mod working;
 mod workspace;

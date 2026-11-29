@@ -1608,7 +1608,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_new_project_starts_with_its_conversation_and_a_terminal(cx: &mut TestAppContext) {
-        let s = open(cx, None, true);
+        let s = open_with(cx, None, true, quiet_shell());
         let cx = &mut VisualTestContext::from_window(s.window, cx);
         assert_eq!(s.panes.read_with(cx, |p, _| p.shape()), vec![1, 1], "two tabs of one pane each");
         assert_eq!(s.panes.read_with(cx, |p, cx| p.active_thread_id(cx)), Some("t1".into()));

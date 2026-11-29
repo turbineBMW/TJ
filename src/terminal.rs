@@ -5,7 +5,7 @@ use std::{borrow::Cow, collections::HashMap, ops::Range, path::PathBuf, sync::Ar
 
 use alacritty_terminal::{
     event::{Event as TermEvent, EventListener, Notify, OnResize, WindowSize},
-    event_loop::{EventLoop, Notifier},
+    event_loop::{EventLoop, Msg, Notifier},
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
@@ -126,6 +126,7 @@ pub struct TerminalView {
     cell_font: SharedString,
     title: Option<String>,
     exited: bool,
+    exit_status: Option<std::process::ExitStatus>,
     /// The shell's process id, for reading its working directory.
     pid: Option<u32>,
     _pump: Task<()>,
@@ -172,6 +173,27 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
+        Self::spawn_inner(cwd, shell, false, window, cx)
+    }
+
+    /// Start a command in a PTY, draining remaining output when the child exits so the full
+    /// output stays visible after completion (used by the self-update modal).
+    pub fn spawn_command(
+        cwd: Option<PathBuf>,
+        shell: tty::Shell,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
+        Self::spawn_inner(cwd, Some(shell), true, window, cx)
+    }
+
+    fn spawn_inner(
+        cwd: Option<PathBuf>,
+        shell: Option<tty::Shell>,
+        drain_on_exit: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
         let size = GridSize { cols: 80, rows: 24 };
         let cell = cell_size(window, cx);
         let (tx, rx) = smol::channel::unbounded();
@@ -188,7 +210,7 @@ impl TerminalView {
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("COLORTERM".into(), "truecolor".into());
         env.insert("TERM_PROGRAM".into(), "tj".into());
-        let options = tty::Options { shell, working_directory: cwd, drain_on_exit: false, env };
+        let options = tty::Options { shell, working_directory: cwd, drain_on_exit, env };
         let scale = window.scale_factor();
         let pty = tty::new(&options, window_size(size, cell, scale), 0)?;
 
@@ -208,7 +230,7 @@ impl TerminalView {
         let pty = crate::images::FilteredPty::new(pty, filter)?;
         let pid = Some(pty.child_id());
 
-        let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)?;
+        let event_loop = EventLoop::new(term.clone(), listener, pty, drain_on_exit, false)?;
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
 
@@ -234,6 +256,7 @@ impl TerminalView {
                 cell_font: cx.theme().mono_font_family.clone(),
                 title: None,
                 exited: false,
+                exit_status: None,
                 pid,
                 _pump: pump,
                 origin: gpui_kit::Point::default(),
@@ -262,6 +285,10 @@ impl TerminalView {
         self.title.as_deref()
     }
 
+    pub fn exit_status(&self) -> Option<std::process::ExitStatus> {
+        self.exit_status
+    }
+
     /// The shell's current directory (Linux: `/proc/<pid>/cwd`).
     pub fn cwd(&self) -> Option<PathBuf> {
         std::fs::read_link(format!("/proc/{}/cwd", self.pid?)).ok()
@@ -286,7 +313,14 @@ impl TerminalView {
                     let rgb = self.term.lock().colors()[index].unwrap_or_else(|| default_rgb(index, &ansi));
                     self.write(format(rgb).into_bytes());
                 }
-                TermEvent::Exit | TermEvent::ChildExit(_) => {
+                TermEvent::ChildExit(status) => {
+                    self.exit_status = Some(status);
+                    if !self.exited {
+                        self.exited = true;
+                        cx.emit(TerminalExited);
+                    }
+                }
+                TermEvent::Exit => {
                     if !self.exited {
                         self.exited = true;
                         cx.emit(TerminalExited);
@@ -1503,6 +1537,12 @@ impl Render for TerminalView {
                 )
             })
             .context_menu(move |menu, _, cx| Self::right_click_menu(weak.clone(), menu, cx))
+    }
+}
+
+impl Drop for TerminalView {
+    fn drop(&mut self) {
+        let _ = self.notifier.0.send(Msg::Shutdown);
     }
 }
 

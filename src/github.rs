@@ -93,6 +93,11 @@ fn run_gh(token: Option<&str>, args: &[&str], input: Option<&str>) -> anyhow::Re
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// `gh api` GET for other modules (e.g. checking for TJ updates).
+pub(crate) fn api_get(token: &str, path: &str) -> anyhow::Result<Value> {
+    api(token, "GET", path, None)
+}
+
 /// `gh api` with a JSON body; returns the parsed response (`null` for an empty one).
 fn api(token: &str, method: &str, path: &str, body: Option<&Value>) -> anyhow::Result<Value> {
     let mut args = vec!["api", "-X", method, path, "-H", "Accept: application/vnd.github+json"];

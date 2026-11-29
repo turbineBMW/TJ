@@ -1057,9 +1057,10 @@ impl SettingsView {
                     v_flex()
                         .gap_1()
                         .child(div().text_xl().font_weight(FontWeight::BOLD).child("TJ"))
-                        .child(
-                            div().text_sm().text_color(muted).child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
-                        )
+                        .child(div().text_sm().text_color(muted).child(match crate::update::short_sha() {
+                            Some(sha) => format!("Version {} ({sha})", env!("CARGO_PKG_VERSION")),
+                            None => format!("Version {}", env!("CARGO_PKG_VERSION")),
+                        }))
                         .child(div().text_sm().child("A native GUI for coding agents, built in Rust on gpui."))
                         .child(
                             div()
