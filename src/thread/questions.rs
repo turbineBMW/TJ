@@ -546,6 +546,7 @@ impl ThreadView {
             String::new()
         };
 
+        let agent = self.agent_kind.label();
         let panel = v_flex()
             .debug_selector(|| "question-modal".into())
             .id("question-modal")
@@ -578,7 +579,7 @@ impl ThreadView {
             .child(
                 h_flex()
                     .justify_between()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Claude is asking"))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{agent} is asking")))
                     .child(div().text_xs().text_color(muted).child(step)),
             )
             .children(rows)
