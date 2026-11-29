@@ -122,13 +122,12 @@ pub fn summary_input(overview: &Overview, older: &[String]) -> String {
 
 /// Ask a cheap model for the summary. Blocking.
 pub fn summarize(
+    target: &crate::helper::Target,
     cwd: &Path,
-    config_dir: Option<&Path>,
     overview: &Overview,
     older: &[String],
 ) -> anyhow::Result<String> {
-    let answer =
-        crate::agent::claude::oneshot(cwd, config_dir, "haiku", PROMPT, &schema(), &summary_input(overview, older))?;
+    let answer = crate::helper::run(target, cwd, PROMPT, &schema(), &summary_input(overview, older))?;
     let summary = answer.get("summary").and_then(Value::as_str).unwrap_or_default().trim().to_string();
     anyhow::ensure!(!summary.is_empty(), "the summary came back empty");
     Ok(summary)
@@ -155,7 +154,13 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        let summary = super::summarize(&std::env::temp_dir(), None, &Overview::default(), &plain).unwrap();
+        let summary = super::summarize(
+            &crate::helper::Target::Claude { config_dir: None, model: "haiku".into() },
+            &std::env::temp_dir(),
+            &Overview::default(),
+            &plain,
+        )
+        .unwrap();
         for needle in ["feat/dark-toggle", "42", "settings.rs"] {
             assert!(summary.contains(needle), "{needle} missing from: {summary}");
         }

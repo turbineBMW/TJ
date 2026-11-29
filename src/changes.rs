@@ -210,21 +210,15 @@ fn summaries_from(structured: &Value) -> HashMap<String, String> {
         .collect()
 }
 
-/// Ask Claude (Haiku, no tools, nothing saved) for a summary of each file. Blocking.
+/// Ask the helper model (no tools, nothing saved) for a summary of each file. Blocking.
 pub fn summarize(
+    target: &crate::helper::Target,
     cwd: &Path,
-    config_dir: Option<&Path>,
     requests: &[String],
     files: &[&FileChange],
 ) -> anyhow::Result<HashMap<String, String>> {
-    let structured = crate::agent::claude::oneshot(
-        cwd,
-        config_dir,
-        "haiku",
-        SUMMARY_SYSTEM_PROMPT,
-        &summary_schema(),
-        &summary_prompt(requests, files),
-    )?;
+    let structured =
+        crate::helper::run(target, cwd, SUMMARY_SYSTEM_PROMPT, &summary_schema(), &summary_prompt(requests, files))?;
     Ok(summaries_from(&structured))
 }
 
@@ -244,8 +238,8 @@ fn truncate(text: &str, max: usize) -> String {
 /// Who writes the summaries.
 #[derive(Clone)]
 pub enum Summarizer {
-    /// Haiku on this account (`None`: Claude's default config directory).
-    Claude { config_dir: Option<PathBuf> },
+    /// The model settings pick for change summaries.
+    Model(crate::helper::Target),
     /// No summaries (tests).
     Off,
 }
@@ -421,7 +415,7 @@ impl ProjectChanges {
 
     /// Write summaries for the shown files that don't have one for their current version.
     pub fn summarize_missing(&mut self, summarizer: Summarizer, requests: Vec<String>, cx: &mut Context<Self>) {
-        let Summarizer::Claude { config_dir } = summarizer else { return };
+        let Summarizer::Model(target) = summarizer else { return };
         let missing = self.missing();
         if missing.is_empty() || self.summarizing {
             return;
@@ -434,7 +428,7 @@ impl ProjectChanges {
                 .background_executor()
                 .spawn(async move {
                     let refs: Vec<&FileChange> = files.iter().collect();
-                    summarize(&root, config_dir.as_deref(), &requests, &refs)
+                    summarize(&target, &root, &requests, &refs)
                 })
                 .await;
             let _ = this.update(cx, |this: &mut ProjectChanges, cx| {
@@ -1201,8 +1195,13 @@ diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-b\n+B\n";
         )
         .unwrap();
         let files: Vec<&FileChange> = changes.files.iter().collect();
-        let summaries =
-            summarize(&std::env::temp_dir(), None, &["Make the greeting friendlier".into()], &files).unwrap();
+        let summaries = summarize(
+            &crate::helper::Target::Claude { config_dir: None, model: "haiku".into() },
+            &std::env::temp_dir(),
+            &["Make the greeting friendlier".into()],
+            &files,
+        )
+        .unwrap();
         assert!(summaries.get("src/greet.rs").is_some_and(|s| !s.is_empty()), "{summaries:?}");
     }
 }

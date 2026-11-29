@@ -111,9 +111,9 @@ pub fn from_value(value: &Value) -> Option<Overview> {
     })
 }
 
-/// Ask Haiku for the revised overview. Blocking.
-pub fn write(cwd: &Path, config_dir: Option<&Path>, current: &Overview, delta: &str) -> anyhow::Result<Overview> {
-    let value = crate::agent::claude::oneshot(cwd, config_dir, "haiku", PROMPT, &schema(), &input(current, delta))?;
+/// Ask the helper model for the revised overview. Blocking.
+pub fn write(target: &crate::helper::Target, cwd: &Path, current: &Overview, delta: &str) -> anyhow::Result<Overview> {
+    let value = crate::helper::run(target, cwd, PROMPT, &schema(), &input(current, delta))?;
     from_value(&value).ok_or_else(|| anyhow::anyhow!("the overview reply was missing fields"))
 }
 
@@ -169,7 +169,13 @@ mod tests {
     #[ignore]
     fn live_overview_is_written() {
         let delta = "User: Add a dark mode toggle to the settings page, then open a PR.\n\nClaude: I'll add the toggle in settings.rs and wire it to the theme.\n\n(Claude used Edit: src/settings.rs)";
-        let overview = super::write(&std::env::temp_dir(), None, &Overview::default(), delta).unwrap();
+        let overview = super::write(
+            &crate::helper::Target::Claude { config_dir: None, model: "haiku".into() },
+            &std::env::temp_dir(),
+            &Overview::default(),
+            delta,
+        )
+        .unwrap();
         assert!(overview.goal.is_some(), "{overview:?}");
         assert!(!overview.tasks.is_empty(), "{overview:?}");
     }

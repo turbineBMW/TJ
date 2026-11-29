@@ -664,6 +664,11 @@ pub enum Record {
         overview: crate::overview::Overview,
         mark: usize,
     },
+    /// A short label for the user's message `message` (counted from 0), for the navigator.
+    Label {
+        message: usize,
+        label: String,
+    },
 }
 
 /// Appends records to a transcript file.

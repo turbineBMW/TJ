@@ -1,4 +1,4 @@
-//! The settings modal: General, Appearance, Keybindings and About, as tabs.
+//! The settings modal: General, Models, Appearance, Keybindings and About, as tabs.
 //!
 //! It works from the keyboard (ROADMAP.md, "Keyboard rules"): Ctrl+PageUp/PageDown switch
 //! tabs, Up/Down pick a row, Enter or Space toggles a switch, cycles a choice or starts
@@ -21,12 +21,14 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, MoveDown, MoveUp},
+    menu::{DropdownMenu as _, PopupMenuItem},
     slider::{Slider, SliderEvent, SliderState, SliderValue},
     switch::Switch,
     tab::{Tab, TabBar},
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
+use crate::helper::Job;
 use crate::keybindings::{self, COMMANDS, Group};
 use crate::settings::Settings;
 use crate::workspace::Workspace;
@@ -61,18 +63,25 @@ pub fn bindings() -> Vec<KeyBinding> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Models,
     Appearance,
     Keybindings,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 4] =
-        [SettingsTab::General, SettingsTab::Appearance, SettingsTab::Keybindings, SettingsTab::About];
+    const ALL: [SettingsTab; 5] = [
+        SettingsTab::General,
+        SettingsTab::Models,
+        SettingsTab::Appearance,
+        SettingsTab::Keybindings,
+        SettingsTab::About,
+    ];
 
     fn title(self) -> &'static str {
         match self {
             SettingsTab::General => "General",
+            SettingsTab::Models => "Models",
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Keybindings => "Keybindings",
             SettingsTab::About => "About",
@@ -87,6 +96,7 @@ impl SettingsTab {
     fn rows(self) -> Vec<RowKind> {
         match self {
             SettingsTab::General => vec![RowKind::DefaultAccount, RowKind::EightyTwenty],
+            SettingsTab::Models => (0..Job::ALL.len()).map(RowKind::Helper).collect(),
             SettingsTab::Appearance => {
                 vec![
                     RowKind::FollowTheme,
@@ -118,6 +128,8 @@ enum RowKind {
     TransparentSidebar,
     Opacity,
     CursorAnimation,
+    /// A background job's model, by its index in [`Job::ALL`].
+    Helper(usize),
     /// A command, by its index in [`COMMANDS`].
     Key(usize),
 }
@@ -347,6 +359,8 @@ impl SettingsView {
                 let headings = Group::ALL.iter().position(|g| *g == group).unwrap_or(0) + 1;
                 row + headings
             }
+            // A line about the jobs comes first.
+            SettingsTab::Models => row + 1,
             _ => row,
         }
     }
@@ -374,6 +388,7 @@ impl SettingsView {
             Some(RowKind::MonoFont) => self.open_fonts(FontKind::Mono, window, cx),
             Some(RowKind::Opacity | RowKind::CursorAnimation) => self.step_value(1., window, cx),
             Some(RowKind::Key(ix)) => self.start_recording(COMMANDS[ix].id, cx),
+            Some(RowKind::Helper(ix)) => self.step_helper(Job::ALL[ix], 1, cx),
             None => {}
         }
     }
@@ -389,6 +404,7 @@ impl SettingsView {
             Some(RowKind::UiFont) => self.step_font(FontKind::Ui, step as isize, cx),
             Some(RowKind::MonoFont) => self.step_font(FontKind::Mono, step as isize, cx),
             Some(RowKind::Opacity | RowKind::CursorAnimation) => self.step_value(step, window, cx),
+            Some(RowKind::Helper(ix)) => self.step_helper(Job::ALL[ix], step as isize, cx),
             Some(RowKind::Key(_)) | None => {}
         }
     }
@@ -425,6 +441,19 @@ impl SettingsView {
         let next = ids[(at + step).rem_euclid(ids.len() as isize) as usize].clone();
         workspace.update(cx, |w, cx| w.set_default_account(&next, cx));
         cx.notify();
+    }
+
+    /// Move `job` to the previous or next model its menu offers.
+    fn step_helper(&mut self, job: Job, step: isize, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else { return };
+        let options = workspace.read(cx).helper_options();
+        if options.is_empty() {
+            return;
+        }
+        let current = cx.try_global::<Settings>().map(|s| s.helper(job)).unwrap_or_default();
+        let at = options.iter().position(|o| o.choice == current).map_or(-1, |ix| ix as isize);
+        let next = options[(at + step).rem_euclid(options.len() as isize) as usize].choice.clone();
+        self.change(cx, |s| s.set_helper(job, next));
     }
 
     fn start_recording(&mut self, id: &'static str, cx: &mut Context<Self>) {
@@ -713,6 +742,69 @@ impl SettingsView {
                 cx,
             ),
         ]
+    }
+
+    /// A row per background job, each with a menu of every model on every account.
+    fn models(&self, picked: Option<RowKind>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(workspace) = self.workspace.upgrade() else { return Vec::new() };
+        let (options, accounts) = {
+            let w = workspace.read(cx);
+            (w.helper_options(), w.account_names())
+        };
+        let settings = cx.try_global::<Settings>().cloned().unwrap_or_default();
+        let muted = cx.theme().foreground.opacity(0.6);
+        let view = cx.entity().downgrade();
+        let mut rows = vec![
+            div()
+                .px_2()
+                .pb_1()
+                .text_xs()
+                .text_color(muted)
+                .child(
+                    "The jobs TJ runs in the background, each on a model of your choosing. A call counts against \
+                     the limits of the account it runs on. Antigravity's run in plan mode, and TJ deletes the \
+                     conversation each one saves.",
+                )
+                .into_any_element(),
+        ];
+        for (ix, job) in Job::ALL.into_iter().enumerate() {
+            let current = settings.helper(job);
+            let (options, view) = (options.clone(), view.clone());
+            let control = Button::new(SharedString::from(format!("helper-{}", job.id())))
+                .small()
+                .outline()
+                .label(crate::helper::describe(&current, &options, &accounts))
+                .icon(IconName::ChevronDown)
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                    let mut menu = menu.scrollable(true).max_h(px(360.));
+                    let mut section = None;
+                    for option in &options {
+                        if section != Some(&option.section) {
+                            if section.is_some() {
+                                menu = menu.separator();
+                            }
+                            menu = menu.label(option.section.clone());
+                            section = Some(&option.section);
+                        }
+                        let (view, choice) = (view.clone(), option.choice.clone());
+                        menu = menu.item(
+                            PopupMenuItem::new(option.name.clone()).checked(option.choice == current).on_click(
+                                move |_, _, cx| {
+                                    let choice = choice.clone();
+                                    let _ = view.update(cx, |v, cx| {
+                                        v.pick(RowKind::Helper(ix), cx);
+                                        v.change(cx, |s| s.set_helper(job, choice));
+                                    });
+                                },
+                            ),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element();
+            rows.push(self.row(RowKind::Helper(ix), picked, job.label(), Some(job.hint().into()), control, cx));
+        }
+        rows
     }
 
     fn appearance(&self, picked: Option<RowKind>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1057,6 +1149,7 @@ impl Render for SettingsView {
         let font_list = self.fonts.as_ref().map(|fonts| self.font_list(fonts, cx));
         let body = match self.tab {
             SettingsTab::General => self.general(picked, cx),
+            SettingsTab::Models => self.models(picked, cx),
             SettingsTab::Appearance => self.appearance(picked, cx),
             SettingsTab::Keybindings => self.keybindings(picked, cx),
             SettingsTab::About => self.about(cx),

@@ -1,14 +1,16 @@
 //! A conversation with an agent: the transcript, approval cards, and the prompt box.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, Mutex},
 };
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -37,6 +39,29 @@ mod questions;
 use elicitation::ElicitationCard;
 use questions::QuestionCard;
 pub use questions::bindings as question_bindings;
+
+/// The key context of a thread, for the shortcuts that move through its messages.
+pub const CONTEXT: &str = "Thread";
+
+gpui_kit::actions!(thread, [FirstMessage, PreviousMessage, NextMessage, LastMessage]);
+
+/// How long a message's label in the message navigator may be.
+const MESSAGE_LABEL: usize = 30;
+/// The navigator's width, whatever the label.
+const MESSAGE_NAV_WIDTH: f32 = 480.0;
+/// Room under the last row for the message navigator, so it covers nothing at the end.
+const MESSAGE_NAV_ROOM: f32 = 48.0;
+/// The list of the user's messages the navigator opens: its width, and how long each line may be.
+const MESSAGE_MENU_WIDTH: f32 = 520.0;
+const MESSAGE_MENU_LINE: usize = 72;
+
+/// A message on one line of at most `max` characters; one with only images says so.
+fn message_line(text: &str, max: usize) -> String {
+    match one_line(text, max) {
+        line if line.is_empty() => "Image".to_string(),
+        line => line,
+    }
+}
 
 /// How long the line in a notification about the thread may be.
 const NEEDS_YOU_DETAIL: usize = 180;
@@ -255,6 +280,18 @@ impl Backend {
             Backend::Scripted(_) => None,
         }
     }
+
+    /// Where `job` runs for this thread, and in which folder: on the thread's own Claude
+    /// account unless settings pick another (the default account's for other agents). Scripted
+    /// threads run none.
+    fn helper(&self, job: crate::helper::Job, cx: &App) -> Option<(crate::helper::Target, PathBuf)> {
+        let (cwd, own) = match self {
+            Backend::Claude(options) => (options.cwd.clone(), options.config_dir.clone()),
+            Backend::Acp(options) => (options.cwd.clone(), crate::helper::default_dir(cx)),
+            Backend::Scripted(_) => return None,
+        };
+        crate::helper::enabled(cx).then(|| (crate::helper::target(job, own, cx), cwd))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -393,8 +430,8 @@ enum ApprovalKind {
 // of rows at most, and boxing it would complicate every match on the cards.
 #[allow(clippy::large_enum_variant)]
 enum Row {
-    /// What the user sent, and the images that went with it.
-    User(Entity<TextViewState>, Vec<Arc<gpui_kit::Image>>),
+    /// What the user sent (shown, and as typed), and the images that went with it.
+    User(Entity<TextViewState>, SharedString, Vec<Arc<gpui_kit::Image>>),
     Assistant(AssistantRow),
     Tool(ToolRow),
     Approval(ApprovalRow),
@@ -487,6 +524,52 @@ struct CommandPicker {
 /// How many commands the picker shows at once (it scrolls through the rest).
 const COMMANDS_SHOWN: usize = 50;
 
+/// Where the message navigator goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageStep {
+    First,
+    Previous,
+    Next,
+    Last,
+}
+
+/// Where the reader is among the user's messages (each counted from 0).
+#[derive(Debug, PartialEq, Eq)]
+struct MessageNav {
+    count: usize,
+    /// The message being read: the one picked, else the last one at or above the top of the
+    /// transcript. `None` above the first.
+    current: Option<usize>,
+    previous: Option<usize>,
+    next: Option<usize>,
+}
+
+impl MessageNav {
+    /// `rows` are the rows the messages are in, in order; `top` is the top of the transcript.
+    fn new(rows: &[usize], top: ListOffset, pinned: Option<usize>) -> Self {
+        let count = rows.len();
+        if let Some(n) = pinned.filter(|n| *n < count) {
+            return Self {
+                count,
+                current: Some(n),
+                previous: n.checked_sub(1),
+                next: Some(n + 1).filter(|n| *n < count),
+            };
+        }
+        // After a jump to the end the top is the row count until the list lays out again,
+        // which still puts every message above it.
+        let current = rows.iter().rposition(|&ix| ix <= top.item_ix);
+        // Partway into a message's reply, Previous goes back to its start first.
+        let previous = match current {
+            Some(n) if rows[n] < top.item_ix || top.offset_in_item > px(0.) => Some(n),
+            Some(n) => n.checked_sub(1),
+            None => None,
+        };
+        let next = current.map_or(0, |n| n + 1);
+        Self { count, current, previous, next: (next < count).then_some(next) }
+    }
+}
+
 pub struct ThreadView {
     pub title: Option<String>,
     /// The user named the thread, so the overview's title doesn't replace it.
@@ -531,6 +614,16 @@ pub struct ThreadView {
     pub model_choice: Option<String>,
     pub effort: Option<String>,
     scroller: Entity<MessageScrollerState>,
+    /// The user's message (counted from 0) that First, Previous, Next or Last message went to;
+    /// kept until the transcript is scrolled by hand, as the last ones can't reach the top.
+    message_pin: Option<usize>,
+    /// Where the transcript was painted, so a scroll or click in it ends `message_pin`.
+    transcript_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// A 3 or 4 word label for each of the user's messages (counted from 0) that has one.
+    labels: HashMap<usize, String>,
+    /// Labels are being written; `label_again` asks for another batch when they're in.
+    labeling: bool,
+    label_again: bool,
     prompt: Entity<TextareaState>,
     /// Where attached images are saved, next to the transcript (none for demos and tests).
     files_dir: Option<PathBuf>,
@@ -647,6 +740,11 @@ impl ThreadView {
             model_choice: setup.model_choice.clone(),
             effort: setup.effort.clone(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            message_pin: None,
+            transcript_bounds: Rc::new(Cell::new(Bounds::default())),
+            labels: HashMap::new(),
+            labeling: false,
+            label_again: false,
             prompt,
             files_dir: setup.transcript.as_deref().map(crate::composer::files_dir),
             attachments: Vec::new(),
@@ -682,6 +780,8 @@ impl ThreadView {
         // The saved session id wins over one seen in the transcript (an account switch clears it).
         this.session_id = setup.session_id;
         this.log = log;
+        // Messages sent before labels existed get theirs once.
+        this.label_messages(cx);
         // Switched accounts but never sent a message: prepare that handoff again.
         if let Some((from, to)) = this.unsent_switch.take()
             && this.session_id.is_none()
@@ -716,6 +816,9 @@ impl ThreadView {
                 Record::Overview { overview, mark } => {
                     self.overview = overview;
                     self.overview_mark = mark.min(self.plain.len());
+                }
+                Record::Label { message, label } => {
+                    self.labels.insert(message, label);
                 }
             }
         }
@@ -788,9 +891,15 @@ impl ThreadView {
     /// (true). Scripted threads (demos, tests) always go word for word.
     fn start_handoff(&mut self, from: &str, to: &str, cx: &mut Context<Self>) -> bool {
         self.handoff_run += 1;
-        let options = match &self.backend {
-            Some(Backend::Claude(options)) if crate::handoff::needs_summary(&self.plain) => options.clone(),
-            _ => {
+        let helper = match &self.backend {
+            Some(backend @ Backend::Claude(_)) if crate::handoff::needs_summary(&self.plain) => {
+                backend.helper(crate::helper::Job::Handoff, cx)
+            }
+            _ => None,
+        };
+        let (target, cwd) = match helper {
+            Some(helper) => helper,
+            None => {
                 self.summarizing = None;
                 self.handoff = Some(crate::handoff::verbatim(from, to, &self.plain));
                 return false;
@@ -803,9 +912,7 @@ impl ThreadView {
         cx.spawn(async move |this, cx| {
             let summary = cx
                 .background_executor()
-                .spawn(async move {
-                    crate::handoff::summarize(&options.cwd, options.config_dir.as_deref(), &overview, &older)
-                })
+                .spawn(async move { crate::handoff::summarize(&target, &cwd, &overview, &older) })
                 .await;
             let _ = this.update(cx, |t: &mut ThreadView, cx| t.finish_handoff(run, summary, cx));
         })
@@ -988,9 +1095,113 @@ impl ThreadView {
 
     /// Scroll to the user's `n`th message (1 is the first). False if there isn't one.
     pub fn reveal_prompt(&mut self, n: usize, cx: &mut Context<Self>) -> bool {
-        let at = self.rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::User(..))).nth(n.saturating_sub(1));
-        let Some((ix, _)) = at else { return false };
+        self.go_to_message(n.saturating_sub(1), cx)
+    }
+
+    /// What the user sent, first to last.
+    fn message_texts(&self) -> Vec<SharedString> {
+        self.rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::User(_, text, _) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Ask the helper model to label the user's messages that have no label, newest first, a
+    /// batch at a time. At most one call runs at a time.
+    fn label_messages(&mut self, cx: &mut Context<Self>) {
+        if self.replaying {
+            return;
+        }
+        if self.labeling {
+            self.label_again = true;
+            return;
+        }
+        let missing: Vec<(usize, String)> = self
+            .message_texts()
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| !self.labels.contains_key(n))
+            .map(|(n, text)| (n, text.to_string()))
+            .rev()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let Some((target, cwd)) = self.backend.as_ref().and_then(|b| b.helper(crate::helper::Job::Labels, cx)) else {
+            return;
+        };
+        let more = missing.len() > crate::labels::BATCH;
+        let asked: Vec<(usize, String)> = missing.into_iter().take(crate::labels::BATCH).collect();
+        self.labeling = true;
+        cx.spawn(async move |this, cx| {
+            let result =
+                cx.background_executor().spawn(async move { crate::labels::write(&target, &cwd, &asked) }).await;
+            let _ = this.update(cx, |t: &mut ThreadView, cx| {
+                t.labeling = false;
+                let again = std::mem::take(&mut t.label_again);
+                match result {
+                    Ok(labels) => {
+                        let got_any = !labels.is_empty();
+                        for (message, label) in labels {
+                            t.write(Record::Label { message, label: label.clone() });
+                            t.labels.insert(message, label);
+                        }
+                        cx.notify();
+                        // A message the model skipped waits for the next one sent, so a
+                        // stubborn one can't keep asking.
+                        if got_any && (again || more) {
+                            t.label_messages(cx);
+                        }
+                    }
+                    // Not worth a notice: the navigator shows the message's start instead.
+                    Err(err) => eprintln!("tj: labelling messages failed: {err:#}"),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The rows the user's messages are in, first to last.
+    fn message_rows(&self) -> Vec<usize> {
+        self.rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::User(..))).map(|(ix, _)| ix).collect()
+    }
+
+    /// Which of the user's messages is being read, and where Previous and Next go.
+    fn message_nav(&self, cx: &App) -> MessageNav {
+        MessageNav::new(&self.message_rows(), self.scroller.read(cx).logical_scroll_top(), self.message_pin)
+    }
+
+    /// Scroll to the user's message `n` (0 is the first) and keep it as the one being read.
+    /// False if there isn't one.
+    fn go_to_message(&mut self, n: usize, cx: &mut Context<Self>) -> bool {
+        let Some(&ix) = self.message_rows().get(n) else { return false };
+        self.message_pin = Some(n);
+        cx.notify();
         self.scroller.update(cx, |s, cx| s.scroll_to_item(ix, cx))
+    }
+
+    /// First, Previous, Next or Last message.
+    pub fn step_message(&mut self, step: MessageStep, cx: &mut Context<Self>) {
+        let nav = self.message_nav(cx);
+        let to = match step {
+            MessageStep::First => (nav.count > 0).then_some(0),
+            MessageStep::Previous => nav.previous,
+            MessageStep::Next => nav.next,
+            MessageStep::Last => nav.count.checked_sub(1),
+        };
+        if let Some(n) = to {
+            self.go_to_message(n, cx);
+        }
+    }
+
+    /// Stop keeping a message picked by the navigator: the transcript was scrolled by hand.
+    fn unpin_message(&mut self, cx: &mut Context<Self>) {
+        if self.message_pin.take().is_some() {
+            cx.notify();
+        }
     }
 
     // ---------- commands ----------
@@ -1021,7 +1232,11 @@ impl ThreadView {
         let saved = self.save_images(&attachments);
         let (images, previews): (Vec<_>, Vec<_>) = attachments.into_iter().map(|a| (a.image, a.preview)).unzip();
         self.push_prompt_row(text, previews, cx);
+        // Sending goes back to the end, and follows the reply, even after reading back.
+        self.message_pin = None;
+        self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         self.write(Record::Prompt { text: text.to_string(), images: saved });
+        self.label_messages(cx);
         cx.emit(ThreadSent);
         if self.title.is_none() {
             self.title = Some(if text.is_empty() { "Image".into() } else { title_from(text) });
@@ -1747,9 +1962,9 @@ impl ThreadView {
         }));
     }
 
-    /// Overviews come from Claude, so only Claude-backed threads write them.
+    /// Threads that run a real agent keep an overview (scripted ones don't).
     fn writes_overview(&self) -> bool {
-        matches!(self.backend, Some(Backend::Claude(_)))
+        matches!(self.backend, Some(Backend::Claude(_) | Backend::Acp(_)))
     }
 
     /// Ask the overview writer to read what's new. At most one update runs at a time.
@@ -1761,18 +1976,17 @@ impl ThreadView {
             self.overview_again = true;
             return;
         }
-        let Some(Backend::Claude(options)) = &self.backend else { return };
-        let (cwd, config_dir) = (options.cwd.clone(), options.config_dir.clone());
+        let Some((target, cwd)) = self.backend.as_ref().and_then(|b| b.helper(crate::helper::Job::Overview, cx)) else {
+            return;
+        };
         let mark = self.plain.len();
         let delta = self.plain[self.overview_mark..].join("\n\n");
         let current = self.overview.clone();
         self.overview_busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { overview::write(&cwd, config_dir.as_deref(), &current, &delta) })
-                .await;
+            let result =
+                cx.background_executor().spawn(async move { overview::write(&target, &cwd, &current, &delta) }).await;
             let _ = this.update(cx, |t: &mut ThreadView, cx| {
                 t.overview_busy = false;
                 match result {
@@ -1804,7 +2018,7 @@ impl ThreadView {
     fn push_prompt_row(&mut self, text: &str, images: Vec<Arc<gpui_kit::Image>>, cx: &mut Context<Self>) {
         let count = images.len();
         let body = cx.new(|cx| TextViewState::markdown(text, cx).selectable(true));
-        self.push_row(Row::User(body, images), cx);
+        self.push_row(Row::User(body, text.to_string().into(), images), cx);
         self.history.push(text);
         self.plain.push(match count {
             0 => format!("User: {text}"),
@@ -2711,7 +2925,8 @@ impl ThreadView {
 
     fn push_text_row(&mut self, user: bool, text: &str, cx: &mut Context<Self>) -> usize {
         let row = if user {
-            Row::User(cx.new(|cx| TextViewState::markdown(text, cx).selectable(true)), Vec::new())
+            let body = cx.new(|cx| TextViewState::markdown(text, cx).selectable(true));
+            Row::User(body, text.to_string().into(), Vec::new())
         } else {
             Row::Assistant(AssistantRow::new(text, self.project_dir(), cx))
         };
@@ -2777,7 +2992,7 @@ impl ThreadView {
         let pad = |el: Div| el.w_full().px_4().py_1p5();
 
         match &self.rows[ix] {
-            Row::User(body, images) => h_flex()
+            Row::User(body, _, images) => h_flex()
                 .w_full()
                 .px_4()
                 .py_2()
@@ -3142,17 +3357,26 @@ impl ThreadView {
         let accent = cx.theme().primary;
         let spinner = working.map(|(_, steps, seed)| spinner_line(seed, steps, accent));
 
+        let nav = self.message_nav(cx);
+        let has_messages = nav.count > 0;
         let transcript = MessageScroller::new("transcript", self.scroller.clone(), move |ix, window, cx| {
             this.update(cx, |thread, cx| {
+                let last = ix + 1 == thread.rows.len();
                 let row =
                     if ix < thread.rows.len() { thread.render_row(ix, window, cx) } else { div().into_any_element() };
                 // Rows stay centred and no wider than a comfortable reading width.
-                h_flex().w_full().justify_center().child(div().w_full().max_w(px(MAX_CONVERSATION_WIDTH)).child(row))
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .child(div().w_full().max_w(px(MAX_CONVERSATION_WIDTH)).child(row))
+                    .when(last && has_messages, |el| el.pb(px(MESSAGE_NAV_ROOM)))
             })
         })
         .scrollbar(true)
-        .jump_button(true)
+        // The message navigator has its own way to the end.
+        .jump_button(!has_messages)
         .with_bottom_fade(bg);
+        let message_nav = has_messages.then(|| self.render_message_nav(&nav, cx));
 
         let menus = self.menus.clone();
         let (account_id, account_name, mode) = (self.account_id.clone(), self.account_name.clone(), self.mode);
@@ -3355,11 +3579,16 @@ impl ThreadView {
 
         let questions = self.render_questions(window, cx);
         v_flex()
+            .key_context(CONTEXT)
+            .on_action(cx.listener(|this, _: &FirstMessage, _, cx| this.step_message(MessageStep::First, cx)))
+            .on_action(cx.listener(|this, _: &PreviousMessage, _, cx| this.step_message(MessageStep::Previous, cx)))
+            .on_action(cx.listener(|this, _: &NextMessage, _, cx| this.step_message(MessageStep::Next, cx)))
+            .on_action(cx.listener(|this, _: &LastMessage, _, cx| this.step_message(MessageStep::Last, cx)))
             .relative()
             .size_full()
             .rounded_t(px(crate::panes::CONTENT_RADIUS))
             .bg(bg)
-            .child(div().flex_1().min_h_0().child(transcript))
+            .child(div().relative().flex_1().min_h_0().child(transcript).children(message_nav))
             .when_some(spinner, |el, spinner| {
                 el.child(
                     h_flex()
@@ -3378,6 +3607,179 @@ impl ThreadView {
                     .child(div().w_full().max_w(px(MAX_CONVERSATION_WIDTH)).px_3().child(card)),
             )
             .children(questions)
+            .into_any_element()
+    }
+
+    /// A pill over the bottom of the transcript for reading back through what the user sent:
+    /// First, Previous, which message this is (a list of them all when clicked), Next, Last,
+    /// and the end of the conversation.
+    fn render_message_nav(&self, nav: &MessageNav, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::assets::IconName;
+        let theme = cx.theme();
+        let (border, bg, radius, muted) = (theme.border, theme.background, theme.radius_full(), theme.muted_foreground);
+        let texts = self.message_texts();
+        // Its label once the helper model has written one, else how it starts.
+        let names: Vec<(Option<String>, String)> = texts
+            .iter()
+            .enumerate()
+            .map(|(n, text)| (self.labels.get(&n).cloned(), message_line(text, MESSAGE_MENU_LINE)))
+            .collect();
+        let short = |n: usize| match &names[n] {
+            (Some(label), _) => one_line(label, MESSAGE_LABEL),
+            (None, _) => message_line(&texts[n], MESSAGE_LABEL),
+        };
+        let label = match nav.current {
+            Some(n) => format!("{} of {} · {}", n + 1, nav.count, short(n)),
+            None if nav.count == 1 => "1 message".to_string(),
+            None => format!("{} messages", nav.count),
+        };
+        let scrolled_up = self.scroller.read(cx).is_scrolled_up();
+        let button = |id: &'static str, icon: IconName, tip: &str, key: &str, disabled: bool| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .tooltip(crate::keybindings::tooltip(tip, key, cx))
+                .rounded(radius)
+                .disabled(disabled)
+        };
+        let step = |step: MessageStep| cx.listener(move |this, _, _, cx| this.step_message(step, cx));
+        let first = button("message-first", IconName::ArrowUpToLine, "First message", "first_message", false)
+            .on_click(step(MessageStep::First));
+        let previous = button(
+            "message-previous",
+            IconName::ChevronUp,
+            "Previous message",
+            "previous_message",
+            nav.previous.is_none(),
+        )
+        .on_click(step(MessageStep::Previous));
+        let next = button("message-next", IconName::ChevronDown, "Next message", "next_message", nav.next.is_none())
+            .on_click(step(MessageStep::Next));
+        let last = button("message-last", IconName::ArrowDownToLine, "Last message", "last_message", false)
+            .on_click(step(MessageStep::Last));
+        let end = Button::new("message-end")
+            .ghost()
+            .small()
+            .icon(IconName::ArrowDown)
+            .tooltip("Jump to latest")
+            .rounded(radius)
+            .disabled(!scrolled_up)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.message_pin = None;
+                this.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            }));
+        let (thread, current) = (cx.entity(), nav.current);
+        let list = Button::new("message-list").ghost().small().label(label).rounded(radius).dropdown_menu_with_anchor(
+            Anchor::BottomCenter,
+            move |menu, _, _| {
+                let mut menu = menu
+                    .scrollable(true)
+                    .max_h(px(420.))
+                    .min_w(px(MESSAGE_MENU_WIDTH))
+                    .max_w(px(MESSAGE_MENU_WIDTH))
+                    .label("Your messages");
+                for (n, (label, start)) in names.iter().enumerate() {
+                    let thread = thread.clone();
+                    // A labelled message shows its label, with how it starts under it.
+                    let item = match label {
+                        Some(label) => {
+                            let (title, start) = (format!("{}. {label}", n + 1), start.clone());
+                            PopupMenuItem::element(move |_, _| {
+                                v_flex()
+                                    .w(px(MESSAGE_MENU_WIDTH - 56.0))
+                                    .py_0p5()
+                                    .child(div().text_sm().child(title.clone()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(start.clone()),
+                                    )
+                            })
+                        }
+                        None => PopupMenuItem::new(format!("{}. {start}", n + 1)),
+                    };
+                    menu = menu.item(item.checked(current == Some(n)).on_click(move |_, _, cx| {
+                        thread.update(cx, |t, cx| t.go_to_message(n, cx));
+                    }));
+                }
+                menu
+            },
+        );
+
+        // A scroll or click in the transcript ends a pick by the navigator; its own clicks don't.
+        let (frame, pill) = (self.transcript_bounds.clone(), Rc::new(Cell::new(Bounds::default())));
+        let pinned = self.message_pin.is_some();
+        let view = cx.entity().downgrade();
+        let watch = canvas(
+            {
+                let frame = frame.clone();
+                move |bounds, _, _| frame.set(bounds)
+            },
+            {
+                let pill = pill.clone();
+                move |_, _, window, _| {
+                    if !pinned {
+                        return;
+                    }
+                    let unpin = move |at: Point<Pixels>, phase: DispatchPhase, cx: &mut App| {
+                        if phase == DispatchPhase::Capture && frame.get().contains(&at) && !pill.get().contains(&at) {
+                            view.update(cx, |t, cx| t.unpin_message(cx)).ok();
+                        }
+                    };
+                    let on_press = unpin.clone();
+                    window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| unpin(e.position, phase, cx));
+                    window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| on_press(e.position, phase, cx));
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        let pill_bounds = canvas(move |bounds, _, _| pill.set(bounds), |_, _, _, _| {}).absolute().size_full();
+
+        div()
+            .absolute()
+            .inset_0()
+            .child(watch)
+            .child(
+                div().absolute().left_0().right_0().bottom_2().flex().justify_center().child(
+                    h_flex()
+                        .id("message-nav")
+                        .relative()
+                        // A fixed width, so it doesn't jump about as the label changes; in a
+                        // narrow pane the label gives way.
+                        .w(px(MESSAGE_NAV_WIDTH))
+                        .max_w(relative(0.95))
+                        .gap_0p5()
+                        .p_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .shadow_md()
+                        .child(pill_bounds)
+                        .child(first)
+                        .child(previous)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .justify_center()
+                                .text_color(muted)
+                                .child(list),
+                        )
+                        .child(next)
+                        .child(last)
+                        .child(div().w_px().h_4().mx_0p5().bg(border))
+                        .child(end),
+                ),
+            )
             .into_any_element()
     }
 
@@ -3595,7 +3997,9 @@ pub fn default_cwd() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, Row, Status, ThreadView, command_text, default_cwd, is_shell};
+    use super::{
+        Backend, MessageNav, MessageStep, Row, Status, ThreadView, command_text, default_cwd, is_shell, message_line,
+    };
 
     #[test]
     fn shell_blocks_give_the_command_as_typed() {
@@ -3609,8 +4013,8 @@ mod tests {
     use crate::agent::{AgentEvent, Decision, ScriptedAgent, ScriptedCall, claude};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AppContext as _, Entity, TestAppContext, VisualTestContext, WindowBounds, WindowOptions, bounds, point, px,
-        size,
+        AppContext as _, Entity, ListOffset, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext,
+        VisualTestContext, WindowBounds, WindowOptions, bounds, point, px, size,
     };
 
     fn fixture(name: &str) -> Vec<AgentEvent> {
@@ -5242,6 +5646,80 @@ mod tests {
         assert_eq!(prompt_text(&thread, cx), "second\nline two");
     }
 
+    #[test]
+    fn the_message_navigator_knows_which_message_is_being_read() {
+        // Messages in rows 1, 4 and 9.
+        let rows = [1, 4, 9];
+        let at = |item_ix: usize, offset: f32| ListOffset { item_ix, offset_in_item: px(offset) };
+        let nav = |count, current, previous, next| MessageNav { count, current, previous, next };
+
+        assert_eq!(MessageNav::new(&rows, at(0, 0.), None), nav(3, None, None, Some(0)), "above the first");
+        assert_eq!(MessageNav::new(&rows, at(4, 0.), None), nav(3, Some(1), Some(0), Some(2)), "at a message");
+        // Partway into the second message's reply, Previous goes back to the second message.
+        assert_eq!(MessageNav::new(&rows, at(6, 0.), None), nav(3, Some(1), Some(1), Some(2)));
+        assert_eq!(MessageNav::new(&rows, at(4, 12.), None), nav(3, Some(1), Some(1), Some(2)));
+        // Right after a jump to the end the top is the row count.
+        assert_eq!(MessageNav::new(&rows, at(12, 0.), None), nav(3, Some(2), Some(2), None), "at the end");
+        // A picked message holds, even where the top says another (the last can't reach it).
+        assert_eq!(MessageNav::new(&rows, at(6, 0.), Some(2)), nav(3, Some(2), Some(1), None));
+        assert_eq!(MessageNav::new(&rows, at(6, 0.), Some(0)), nav(3, Some(0), None, Some(1)));
+        assert_eq!(MessageNav::new(&[], at(0, 0.), None), nav(0, None, None, None));
+        assert_eq!(message_line("  look at\nthis  ", 40), "look at this");
+        assert_eq!(message_line("", 40), "Image", "a message of only images");
+    }
+
+    #[gpui_kit::test]
+    fn the_message_navigator_steps_through_what_the_user_sent(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        thread.update(cx, |t, cx| {
+            t.send("first", cx);
+            t.send("second", cx);
+            t.send("third", cx);
+        });
+        type_into_prompt(&thread, "", cx);
+        let picked = |cx: &mut VisualTestContext| thread.read_with(cx, |t, _| t.message_pin);
+
+        thread.update(cx, |t, cx| t.step_message(MessageStep::First, cx));
+        assert_eq!(picked(cx), Some(0));
+        cx.simulate_keystrokes("alt-down");
+        assert_eq!(picked(cx), Some(1));
+        cx.simulate_keystrokes("alt-down alt-down");
+        assert_eq!(picked(cx), Some(2), "Next stops at the last message");
+        cx.simulate_keystrokes("alt-up");
+        assert_eq!(picked(cx), Some(1));
+        cx.simulate_keystrokes("alt-home");
+        assert_eq!(picked(cx), Some(0));
+        cx.simulate_keystrokes("alt-end");
+        assert_eq!(picked(cx), Some(2));
+        assert!(thread.update(cx, |t, cx| t.reveal_prompt(2, cx)));
+        assert_eq!(picked(cx), Some(1), "opening a thread at a message picks it");
+
+        // A click in the transcript (not on the navigator) lets the scroll position decide again.
+        cx.update(|window, cx| window.render_frame(cx));
+        let spot = point(px(450.), px(40.));
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: spot,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: spot,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+        });
+        assert_eq!(picked(cx), None);
+
+        // Sending goes back to the end.
+        thread.update(cx, |t, cx| t.step_message(MessageStep::First, cx));
+        thread.update(cx, |t, cx| t.send("fourth", cx));
+        assert_eq!(picked(cx), None);
+        assert!(thread.read_with(cx, |t, cx| t.scroller.read(cx).is_following_tail()));
+    }
+
     #[gpui_kit::test]
     fn escape_in_the_prompt_stops_a_working_agent(cx: &mut TestAppContext) {
         let (window, thread) = open(cx);
@@ -5308,7 +5786,7 @@ mod tests {
             vec![ScriptedCall::Images(vec!["image/png".into()]), ScriptedCall::Prompt(String::new())]
         );
         let shown = |t: &ThreadView| match t.rows.last() {
-            Some(Row::User(_, images)) => images.len(),
+            Some(Row::User(_, _, images)) => images.len(),
             _ => 0,
         };
         assert_eq!(thread.read_with(cx, |t, _| (shown(t), t.attachments.len())), (1, 0));

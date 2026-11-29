@@ -29,8 +29,11 @@ pub struct Settings {
     /// Ask Claude to end finished work with an 80/20 summary (see `summary`); new sessions only.
     pub eighty_twenty: bool,
     /// Shortcuts changed from their defaults: a command's id (see `keybindings::COMMANDS`) and
-    /// its keys; an empty list leaves it without one. Last, so TOML writes it as a table.
+    /// its keys; an empty list leaves it without one. A table, so after the plain values.
     pub keybindings: BTreeMap<String, Vec<String>>,
+    /// The model each background job runs on, by job id (see `helper::Job`); a job left out
+    /// runs Haiku on the thread's own account. A table, so after the plain values.
+    pub helper_models: BTreeMap<String, crate::helper::Choice>,
 }
 
 impl Default for Settings {
@@ -44,6 +47,7 @@ impl Default for Settings {
             mono_font: None,
             eighty_twenty: true,
             keybindings: BTreeMap::new(),
+            helper_models: BTreeMap::new(),
         }
     }
 }
@@ -52,6 +56,20 @@ impl gpui_kit::Global for Settings {}
 
 impl Settings {
     pub const MIN_OPACITY: f32 = 0.3;
+
+    /// The model `job` runs on.
+    pub fn helper(&self, job: crate::helper::Job) -> crate::helper::Choice {
+        self.helper_models.get(job.id()).cloned().unwrap_or_default()
+    }
+
+    /// Run `job` on `choice`; the default is left out of the file.
+    pub fn set_helper(&mut self, job: crate::helper::Job, choice: crate::helper::Choice) {
+        if choice == crate::helper::Choice::default() {
+            self.helper_models.remove(job.id());
+        } else {
+            self.helper_models.insert(job.id().to_string(), choice);
+        }
+    }
     /// The slowest cursor animation the settings offer.
     pub const MAX_GLIDE_MS: u32 = 300;
 
