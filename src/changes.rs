@@ -84,6 +84,28 @@ fn git(root: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
     Command::new("git").arg("-C").arg(root).args(args).stdin(Stdio::null()).output().context("could not run git")
 }
 
+/// How many files in the project have uncommitted changes (new files included); `None` when
+/// it isn't a git repository. Cheap next to [`collect`], for every project in the sidebar.
+/// Blocking: run it off the UI thread.
+pub fn dirty_count(root: &Path) -> Option<usize> {
+    // No optional locks, so polling never gets in the way of the user's own git commands.
+    let out = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| count_porcelain(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The files in `git status --porcelain` output.
+fn count_porcelain(text: &str) -> usize {
+    text.lines().filter(|l| !l.is_empty() && !l.starts_with("!!")).count()
+}
+
 /// Read the project's changes. Blocking: run it off the UI thread.
 pub fn collect(root: &Path) -> anyhow::Result<Changes> {
     let inside = git(root, &["rev-parse", "--is-inside-work-tree"])?;
@@ -1017,7 +1039,7 @@ pub fn touched_relative(root: &Path, touched: &HashSet<String>) -> HashSet<Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangeKind, FileChange, SUMMARY_FILE_CHARS, collect, from_patch, git, parse_summaries, summarize,
+        ChangeKind, FileChange, SUMMARY_FILE_CHARS, collect, dirty_count, from_patch, git, parse_summaries, summarize,
         summary_prompt,
     };
     use std::{
@@ -1073,6 +1095,24 @@ mod tests {
         );
         assert!(changes.files.iter().all(|f| f.patch.starts_with("diff --git ")));
         assert_eq!(changes.diff_files.len(), changes.files.len());
+    }
+
+    #[test]
+    fn counts_uncommitted_files_including_ones_in_new_folders() {
+        let dir = repo();
+        fs::write(dir.join("keep.rs"), "a\n").unwrap();
+        commit_all(&dir);
+        assert_eq!(dirty_count(&dir), Some(0));
+
+        fs::write(dir.join("keep.rs"), "b\n").unwrap();
+        fs::create_dir_all(dir.join("new")).unwrap();
+        fs::write(dir.join("new/one.rs"), "1\n").unwrap();
+        fs::write(dir.join("new/two.rs"), "2\n").unwrap();
+        assert_eq!(dirty_count(&dir), Some(3));
+
+        let outside = std::env::temp_dir().join(format!("tj-not-a-repo-{}", crate::store::new_id()));
+        fs::create_dir_all(&outside).unwrap();
+        assert_eq!(dirty_count(&outside), None);
     }
 
     #[test]

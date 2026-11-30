@@ -91,6 +91,8 @@ const IDLE_STOP: Duration = Duration::from_secs(10 * 60);
 const IDLE_KEEP: usize = 3;
 /// How often reminders picked on a notification are checked for being due.
 const REMINDER_CHECK: Duration = Duration::from_secs(15);
+/// How often every project's folder is checked for uncommitted changes, for the sidebar.
+const DIRTY_CHECK: Duration = Duration::from_secs(5);
 
 /// How the workspace starts.
 #[derive(Default)]
@@ -151,6 +153,10 @@ pub struct Workspace {
     problem: Option<SharedString>,
     /// Per project: its uncommitted changes, kept fresh.
     changes: HashMap<String, Entity<ProjectChanges>>,
+    /// Per project: how many files have uncommitted changes, for the sidebar (missing: not a git
+    /// repository, or not checked yet).
+    dirty: HashMap<String, usize>,
+    dirty_checking: bool,
     /// Per account: the models `claude` offers it (loaded once, in the background).
     models: HashMap<String, Vec<crate::agent::ModelChoice>>,
     /// The models `agy models` lists, for the Models tab (empty without `agy`).
@@ -185,6 +191,8 @@ pub struct Workspace {
     _subscriptions: Vec<Subscription>,
     /// Checks every minute for Claude processes idle long enough to stop.
     _idle_check: Option<Task<()>>,
+    /// Checks every few seconds for uncommitted changes in each project.
+    _dirty_check: Option<Task<()>>,
     /// Shows reminders picked on notifications when they're due.
     _reminder_check: Option<Task<()>>,
     /// Periodic check for new commits on TJ's GitHub `main` branch.
@@ -249,6 +257,8 @@ impl Workspace {
             type_text: launch.type_text,
             problem,
             changes: HashMap::new(),
+            dirty: HashMap::new(),
+            dirty_checking: false,
             models: HashMap::new(),
             agy_models: None,
             agy_models_loading: false,
@@ -268,6 +278,7 @@ impl Workspace {
             window_active: window.is_window_active(),
             _subscriptions: vec![notes_observer],
             _idle_check: None,
+            _dirty_check: None,
             _reminder_check: None,
             _update_check: None,
             available_update: None,
@@ -322,6 +333,14 @@ impl Workspace {
         }
 
         this.find_icons(cx);
+        this._dirty_check = Some(cx.spawn(async move |this, cx| {
+            loop {
+                if this.update(cx, |w: &mut Workspace, cx| w.check_dirty(cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(DIRTY_CHECK).await;
+            }
+        }));
         this.watch_attention(window, cx);
         if !this.no_summaries {
             this.start_update_check(cx);
@@ -605,6 +624,7 @@ impl Workspace {
                 if let Some(changes) = this.state.thread(&id).and_then(|(p, _)| this.changes.get(&p.id)).cloned() {
                     changes.update(cx, |c, cx| c.refresh(cx));
                 }
+                this.check_dirty(cx);
                 cx.notify();
             }));
             let id = thread_id.to_string();
@@ -1133,6 +1153,7 @@ impl Workspace {
         self.prs_views.remove(project_id);
         self.pr_changes.retain(|key, _| !key.starts_with(&format!("{project_id}#")));
         self.changes.remove(project_id);
+        self.dirty.remove(project_id);
         self.show_archived.remove(project_id);
         if let Some(gone) = self.active.take_if(|id| project.threads.iter().any(|t| &t.id == id)) {
             self.pick_active(&gone, window, cx);
@@ -1236,10 +1257,51 @@ impl Workspace {
                 let project = this.state.add_project(&path).id.clone();
                 this.bring_back_notes(&project, cx);
                 this.find_icons(cx);
+                this.check_dirty(cx);
                 this.new_thread(&project, window, cx);
             });
         })
         .detach();
+    }
+
+    // ---------- uncommitted changes ----------
+
+    /// Count, in the background, each project's files with uncommitted changes. A call while a
+    /// check runs is dropped: the poll comes round again in a few seconds.
+    fn check_dirty(&mut self, cx: &mut Context<Self>) {
+        if self.dirty_checking {
+            return;
+        }
+        self.dirty_checking = true;
+        let folders: Vec<(String, PathBuf)> =
+            self.state.projects.iter().map(|p| (p.id.clone(), p.path.clone())).collect();
+        cx.spawn(async move |this, cx| {
+            let counts: HashMap<String, usize> = cx
+                .background_executor()
+                .spawn(async move {
+                    folders
+                        .into_iter()
+                        .filter_map(|(id, path)| crate::changes::dirty_count(&path).map(|n| (id, n)))
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Workspace, cx| {
+                this.dirty_checking = false;
+                if this.dirty != counts {
+                    this.dirty = counts;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Show the project with its review of every uncommitted file.
+    fn review_project(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_project().is_none_or(|p| p.id != project_id) {
+            self.open_project(project_id, window, cx);
+        }
+        self.open_review(None, window, cx);
     }
 
     // ---------- project pictures ----------
@@ -2403,6 +2465,8 @@ impl Workspace {
             let history_id = project.id.clone();
             let notes_id = project.id.clone();
             let pending_notes = self.notes.read(cx).pending(&project.id);
+            let dirty = self.dirty.get(&project.id).copied().unwrap_or(0);
+            let review_id = project.id.clone();
             projects.push(
                 v_flex()
                     .pb_2()
@@ -2426,6 +2490,22 @@ impl Workspace {
                                     .text_color(muted)
                                     .child(project.name.to_uppercase()),
                             )
+                            .when(dirty > 0, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!("project-dirty-{}", project.id)))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::FileDiff).text_color(cx.theme().danger))
+                                        .label(dirty.to_string())
+                                        .tooltip(format!(
+                                            "{dirty} file{} with uncommitted changes",
+                                            if dirty == 1 { "" } else { "s" }
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.review_project(&review_id, window, cx)
+                                        })),
+                                )
+                            })
                             .when(pending_notes > 0, |el| {
                                 el.child(
                                     Button::new(SharedString::from(format!("project-notes-{}", project.id)))
