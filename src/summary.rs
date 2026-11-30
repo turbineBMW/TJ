@@ -207,7 +207,7 @@ impl SummaryCard {
             .child("80/20");
         v_flex()
             .w_full()
-            .mt_1()
+            .debug_selector(|| "summary-card".into())
             .rounded_lg()
             .border_1()
             .border_color(border)
