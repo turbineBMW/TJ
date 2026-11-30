@@ -12,8 +12,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-tab", NoAction, Some("Root")),
     ]);
     crate::terminal::init(cx);
-    // Answering Claude's questions in their modal, and moving around the settings modal.
+    // Answering Claude's questions in their modal, permission cards in a thread, and moving around
+    // the settings modal.
     cx.bind_keys(crate::thread::question_bindings());
+    cx.bind_keys(crate::thread::permission_bindings());
     cx.bind_keys(crate::settings_view::bindings());
     // Moving through pull requests and sections in the GitHub tab.
     cx.bind_keys(crate::github_view::bindings());
