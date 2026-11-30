@@ -3,7 +3,11 @@
 //! project's GitHub page are tabs.
 //! Laid out like a GNOME app: no title bar; the headers move it.
 
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
@@ -1242,8 +1246,40 @@ impl Workspace {
         }
     }
 
+    /// The Add project dialog, starting in the folder the current project is in (home without
+    /// one), so its neighbours are listed.
     fn add_project_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_hover_overlay(cx);
+        let base = self
+            .active_project_id()
+            .and_then(|id| self.project_by_id(&id))
+            .or_else(|| self.state.projects.last())
+            .and_then(|p| p.path.parent())
+            .filter(|dir| dir.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(store::home_dir);
+        let known = self.state.projects.iter().map(|p| p.path.clone()).collect();
+        let workspace = cx.entity().downgrade();
+        let view = cx.new(|cx| crate::add_project::AddProjectView::new(workspace, base, known, window, cx));
+        let shown = view.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            // Enter is the view's: it takes a pick before it adds, and stays open on an error.
+            dialog.w(px(620.)).margin_top(px(90.)).title("Add project").on_ok(|_, _, _| false).child(shown.clone())
+        });
+        view.update(cx, |v, cx| v.focus(window, cx));
+    }
+
+    /// Add a folder as a project and start a thread in it.
+    pub(crate) fn add_project(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.state.add_project(path).id.clone();
+        self.bring_back_notes(&project, cx);
+        self.find_icons(cx);
+        self.check_dirty(cx);
+        self.new_thread(&project, window, cx);
+    }
+
+    /// Pick the project's folder in the system file picker.
+    pub(crate) fn browse_for_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -1253,13 +1289,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
-            let _ = this.update_in(cx, |this: &mut Workspace, window, cx| {
-                let project = this.state.add_project(&path).id.clone();
-                this.bring_back_notes(&project, cx);
-                this.find_icons(cx);
-                this.check_dirty(cx);
-                this.new_thread(&project, window, cx);
-            });
+            let _ = this.update_in(cx, |this: &mut Workspace, window, cx| this.add_project(&path, window, cx));
         })
         .detach();
     }
@@ -4781,5 +4811,54 @@ mod tests {
 
         workspace.update(cx, |w, cx| w.mark_update_installed(sha, cx));
         assert!(bounds_of(cx, "update-button").is_none(), "installing the update hides the button");
+    }
+
+    /// The sidebar's Add project button opens the path dialog in the current project's folder:
+    /// typing filters its neighbours, Down fills one in, `/` steps into it, Enter adds it, and a
+    /// new name is created.
+    #[gpui_kit::test]
+    fn the_add_project_dialog_lists_neighbours_and_creates_new_folders(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (window, workspace, _, project) = open(cx);
+        let root = project.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(root.join("alpha/inner")).unwrap();
+        std::fs::create_dir(root.join("beta")).unwrap();
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let added = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| w.state.projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>())
+        };
+
+        let button = cx
+            .update(|window, cx| {
+                window.render_frame(cx);
+                window.try_find(SharedString::from("add-project")).map(|el| el.bounds())
+            })
+            .expect("the Add project button");
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)), "the dialog opens, not the file picker");
+
+        // The path starts at the project's folder: `al` + Down fills in alpha, `/` steps in.
+        cx.simulate_input("al");
+        cx.simulate_keystrokes("down /");
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("down");
+        // alpha/inner is picked: the first Enter takes it, the second adds it.
+        cx.simulate_keystrokes("enter");
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)), "the first Enter only takes the pick");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(added(cx).contains(&root.join("alpha/inner")), "added: {:?}", added(cx));
+
+        // A name that isn't there yet is created, then added.
+        workspace.update_in(cx, |w, window, cx| w.add_project_dialog(window, cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_input("fresh");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(root.join("alpha/fresh").is_dir(), "created beside the current project, alpha/inner");
+        assert!(added(cx).contains(&root.join("alpha/fresh")));
+        std::fs::remove_dir_all(root).ok();
     }
 }
