@@ -153,9 +153,7 @@ impl ClaudeSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(dir) = &options.config_dir {
-            command.env("CLAUDE_CONFIG_DIR", dir);
-        }
+        apply_config_dir(&mut command, options.config_dir.as_deref());
         let mut child = command.spawn().with_context(|| format!("could not start {}", binary.display()))?;
         let stdin = child.stdin.take().context("claude stdin")?;
         let stdout = child.stdout.take().context("claude stdout")?;
@@ -299,6 +297,15 @@ pub fn list_commands(config_dir: Option<&std::path::Path>, cwd: &std::path::Path
     Ok(commands)
 }
 
+/// Point `claude` at an account's config directory, or clear any inherited `CLAUDE_CONFIG_DIR`
+/// so the default account always uses `~/.claude`.
+fn apply_config_dir(command: &mut Command, config_dir: Option<&std::path::Path>) {
+    match config_dir {
+        Some(dir) => command.env("CLAUDE_CONFIG_DIR", dir),
+        None => command.env_remove("CLAUDE_CONFIG_DIR"),
+    };
+}
+
 /// The `initialize` reply of a session in `cwd` that is stopped straight after.
 fn initialize_reply(config_dir: Option<&std::path::Path>, cwd: &std::path::Path) -> anyhow::Result<Value> {
     let mut command = Command::new("claude");
@@ -310,9 +317,7 @@ fn initialize_reply(config_dir: Option<&std::path::Path>, cwd: &std::path::Path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Some(dir) = config_dir {
-        command.env("CLAUDE_CONFIG_DIR", dir);
-    }
+    apply_config_dir(&mut command, config_dir);
     let mut child = command.spawn().context("could not start claude")?;
     let mut stdin = child.stdin.take().context("claude stdin")?;
     let stdout = child.stdout.take().context("claude stdout")?;
@@ -682,7 +687,7 @@ impl Parser {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                if windows.is_empty() { Vec::new() } else { vec![AgentEvent::Usage(windows)] }
+                if windows.is_empty() { Vec::new() } else { vec![AgentEvent::Usage { windows, complete: false }] }
             }
             Some("result") => {
                 let is_error = m.get("is_error").and_then(Value::as_bool).unwrap_or(false);
@@ -768,9 +773,8 @@ impl Parser {
                     if let Some(plan) = str_at(body, "subscription_type") {
                         events.push(AgentEvent::Plan(plan));
                     }
-                    let windows = usage_windows(&body["rate_limits"]);
-                    if !windows.is_empty() {
-                        events.push(AgentEvent::Usage(windows));
+                    if body["rate_limits"].is_object() {
+                        events.push(AgentEvent::Usage { windows: usage_windows(&body["rate_limits"]), complete: true });
                     }
                     events
                 } else {
@@ -941,9 +945,7 @@ pub fn oneshot(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(dir) = config_dir {
-        command.env("CLAUDE_CONFIG_DIR", dir);
-    }
+    apply_config_dir(&mut command, config_dir);
     let mut child = command.spawn().context("could not start claude")?;
     child.stdin.take().context("claude stdin")?.write_all(input.as_bytes())?;
     let output = child.wait_with_output()?;
@@ -1175,7 +1177,11 @@ mod tests {
             events.iter().any(|e| matches!(e, AgentEvent::ToolFinished { id, is_error: false, .. } if *id == tool_id))
         );
         assert!(text(&events).trim().ends_with("DONE"), "{}", text(&events));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::Usage(w) if w.iter().any(|w| w.id == "seven_day"))));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Usage { windows: w, .. } if w.iter().any(|w| w.id == "seven_day")))
+        );
         assert!(
             events
                 .iter()
@@ -1318,18 +1324,56 @@ mod tests {
 
     #[test]
     fn usage_from_the_stream_and_from_get_usage_agree() {
-        // The stream reports a fraction and get_usage a percent; both become a fraction.
+        // The stream reports a fraction (partial update) and get_usage a percent (full snapshot);
+        // both become a fraction.
         let events = replay("2.1.331-approve.jsonl");
-        let windows: Vec<f64> = events
+        let windows: Vec<(bool, f64)> = events
             .iter()
             .filter_map(|e| match e {
-                AgentEvent::Usage(w) => w.iter().find(|w| w.id == "seven_day").map(|w| w.utilization),
+                AgentEvent::Usage { windows: w, complete } => {
+                    w.iter().find(|w| w.id == "seven_day").map(|w| (*complete, w.utilization))
+                }
                 _ => None,
             })
             .collect();
         assert!(windows.len() >= 2, "expected stream and get_usage values, got {windows:?}");
-        assert!(windows.iter().all(|u| (0.0..=1.0).contains(u)));
-        assert!((windows[0] - windows[windows.len() - 1]).abs() < 0.02);
+        assert!(windows.iter().any(|(complete, _)| !complete), "expected partial stream update");
+        assert!(windows.iter().any(|(complete, _)| *complete), "expected complete get_usage snapshot");
+        assert!(windows.iter().all(|(_, u)| (0.0..=1.0).contains(u)));
+        assert!((windows[0].1 - windows[windows.len() - 1].1).abs() < 0.02);
+    }
+
+    #[test]
+    fn get_usage_empty_rate_limits_clears_only_when_object_present() {
+        let mut parser = Parser::default();
+        let empty = parser.parse_line(
+            &json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "tj-get_usage-1",
+                    "response": {
+                        "subscription_type": "max",
+                        "rate_limits": { "extra_usage": { "is_enabled": false } }
+                    }
+                }
+            })
+            .to_string(),
+        );
+        assert!(empty.contains(&AgentEvent::Usage { windows: Vec::new(), complete: true }));
+
+        let missing = parser.parse_line(
+            &json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "tj-get_usage-2",
+                    "response": { "subscription_type": "max" }
+                }
+            })
+            .to_string(),
+        );
+        assert!(!missing.iter().any(|e| matches!(e, AgentEvent::Usage { .. })));
     }
 
     #[test]

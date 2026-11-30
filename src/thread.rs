@@ -2469,7 +2469,7 @@ impl ThreadView {
             // Process lifecycle and live usage aren't part of the conversation.
             AgentEvent::Started { .. }
             | AgentEvent::Exited { .. }
-            | AgentEvent::Usage(_)
+            | AgentEvent::Usage { .. }
             | AgentEvent::Plan(_)
             | AgentEvent::Models(_)
             | AgentEvent::Modes(_) => {}
@@ -2799,7 +2799,13 @@ impl ThreadView {
                     crate::usage::Usage::set_context_window(cx, model, window);
                 }
             }
-            AgentEvent::Usage(windows) => crate::usage::Usage::update(cx, &self.usage_key(), |u| u.merge(windows)),
+            AgentEvent::Usage { windows, complete } => crate::usage::Usage::update(cx, &self.usage_key(), |u| {
+                if complete {
+                    u.replace(windows);
+                } else {
+                    u.merge(windows);
+                }
+            }),
             AgentEvent::Plan(plan) => crate::usage::Usage::update(cx, &self.usage_key(), |u| u.plan = Some(plan)),
             AgentEvent::CostEstimate(dollars) => self.cost_estimate += dollars,
             AgentEvent::TurnFinished { cost_usd, process_total_usd, duration_ms, is_error, error } => {

@@ -319,7 +319,12 @@ pub enum AgentEvent {
     PermissionWithdrawn {
         id: String,
     },
-    Usage(Vec<UsageWindow>),
+    /// Usage limits on the account. `complete` is true for a full snapshot (replacing what was
+    /// saved) and false for a live stream update that only updates the windows it mentions.
+    Usage {
+        windows: Vec<UsageWindow>,
+        complete: bool,
+    },
     /// The account's plan, such as `max` or `enterprise`.
     Plan(String),
     /// How full the context is: tokens in the latest request, and the model's window.

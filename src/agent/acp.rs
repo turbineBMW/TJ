@@ -551,7 +551,7 @@ impl Inner {
         let inner = self.clone();
         std::thread::spawn(move || {
             match antigravity_usage(&binary, &cwd) {
-                Ok(windows) if !windows.is_empty() => inner.emit(AgentEvent::Usage(windows)),
+                Ok(windows) if !windows.is_empty() => inner.emit(AgentEvent::Usage { windows, complete: true }),
                 Ok(_) => {}
                 // Not worth a notice: the panel keeps what it had.
                 Err(err) => eprintln!("tj: could not read Antigravity's usage: {err:#}"),
@@ -1776,7 +1776,7 @@ mod tests {
                     session.respond(&request, Decision::Approve).unwrap();
                 }
                 AgentEvent::ToolFinished { output: out, .. } => output = out,
-                AgentEvent::Usage(windows) => usage = windows,
+                AgentEvent::Usage { windows, .. } => usage = windows,
                 AgentEvent::TurnFinished { is_error, error, .. } => {
                     assert!(!is_error, "{error:?}");
                     break;
@@ -1792,7 +1792,7 @@ mod tests {
         // The quota is read after the turn, while the session runs.
         let deadline = Instant::now() + Duration::from_secs(30);
         while usage.is_empty() && Instant::now() < deadline {
-            if let Ok(AgentEvent::Usage(windows)) = events.recv_blocking() {
+            if let Ok(AgentEvent::Usage { windows, .. }) = events.recv_blocking() {
                 usage = windows;
             }
         }

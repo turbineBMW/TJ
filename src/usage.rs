@@ -25,7 +25,14 @@ pub struct AccountUsage {
 }
 
 impl AccountUsage {
-    /// Fold in what `claude` just reported. The stream's live updates carry only the
+    /// Replace the account's limits with a full snapshot (such as `get_usage` or Antigravity's
+    /// quota query), dropping windows that are no longer reported.
+    pub fn replace(&mut self, mut windows: Vec<UsageWindow>) {
+        windows.sort_by_key(|w| order(&w.id));
+        self.windows = windows;
+    }
+
+    /// Fold in a partial live update from `claude`'s stream. Those updates carry only the
     /// utilization and reset time, so what `get_usage` said about a window is kept.
     pub fn merge(&mut self, windows: Vec<UsageWindow>) {
         for window in windows {
@@ -242,7 +249,7 @@ mod tests {
     #[test]
     fn live_updates_keep_what_get_usage_said() {
         let mut usage = AccountUsage::default();
-        usage.merge(vec![
+        usage.replace(vec![
             UsageWindow { severity: Some("normal".into()), resets_at: Some(100), ..window("seven_day", 0.1) },
             window("five_hour", 0.2),
         ]);
@@ -252,6 +259,25 @@ mod tests {
         assert_eq!(usage.windows[1].utilization, 0.3);
         assert_eq!(usage.windows[1].resets_at, Some(100));
         assert_eq!(usage.windows[1].severity.as_deref(), Some("normal"));
+    }
+
+    #[test]
+    fn full_snapshot_drops_stale_windows() {
+        let spend = Spend { used: 749.29, limit: Some(1000.0), currency: "USD".into() };
+        let mut usage = AccountUsage {
+            plan: Some("max".into()),
+            windows: vec![
+                window("seven_day", 0.09),
+                UsageWindow { spend: Some(spend), ..window("spend_monthly", 0.75) },
+            ],
+        };
+        usage.replace(vec![window("seven_day", 0.11), window("five_hour", 0.2)]);
+        let ids: Vec<_> = usage.windows.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, ["five_hour", "seven_day"]);
+        assert_eq!(usage.windows[1].utilization, 0.11);
+
+        usage.replace(Vec::new());
+        assert!(usage.windows.is_empty());
     }
 
     #[test]
