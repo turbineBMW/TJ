@@ -669,6 +669,10 @@ pub enum Record {
         message: usize,
         label: String,
     },
+    /// The 80/20 summary that just appeared in Claude's text was made at `at` (Unix seconds).
+    SummaryTime {
+        at: i64,
+    },
 }
 
 /// Appends records to a transcript file.

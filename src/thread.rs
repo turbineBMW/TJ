@@ -509,7 +509,8 @@ impl AssistantRow {
         row
     }
 
-    fn push_str(&mut self, text: &str, cx: &mut App) {
+    /// Add streamed text. Returns whether an 80/20 summary card was just made.
+    fn push_str(&mut self, text: &str, cx: &mut App) -> bool {
         self.raw.push_str(text);
         let at = summary::split(&self.raw);
         let shown = match at {
@@ -525,11 +526,13 @@ impl AssistantRow {
         self.body.update(cx, |b, cx| b.set_text(&self.linked, cx));
         let Some(at) = at else {
             self.summary = None;
-            return;
+            return false;
         };
+        let made = self.summary.is_none();
         let (was, card) = self.summary.get_or_insert_with(|| (at, SummaryCard::new()));
         *was = at;
         card.sync(summary::parse(&self.raw[at..]), cx);
+        made
     }
 }
 
@@ -891,6 +894,7 @@ impl ThreadView {
                 Record::Label { message, label } => {
                     self.labels.insert(message, label);
                 }
+                Record::SummaryTime { at } => self.stamp_summary(at),
             }
         }
         // Whatever was waiting or running belonged to a process that is gone.
@@ -2817,8 +2821,15 @@ impl ThreadView {
                         ix
                     }
                 };
-                if let Some(Row::Assistant(row)) = self.rows.get_mut(ix) {
-                    row.push_str(&text, cx);
+                let made = match self.rows.get_mut(ix) {
+                    Some(Row::Assistant(row)) => row.push_str(&text, cx),
+                    _ => false,
+                };
+                // A replayed card gets its time from the record saved after it.
+                if made && !self.replaying {
+                    let at = chrono::Utc::now().timestamp();
+                    self.stamp_summary(at);
+                    self.write(Record::SummaryTime { at });
                 }
                 let plain = match self.plain_current {
                     Some(plain) => plain,
@@ -3241,6 +3252,17 @@ impl ThreadView {
             s.append(1, cx);
         });
         self.rows.len() - 1
+    }
+
+    /// Give the latest 80/20 summary card the time it was made.
+    fn stamp_summary(&mut self, at: i64) {
+        let card = self.rows.iter_mut().rev().find_map(|row| match row {
+            Row::Assistant(AssistantRow { summary: Some((_, card)), .. }) => Some(card),
+            _ => None,
+        });
+        if let Some(card) = card {
+            card.set_at(at);
+        }
     }
 
     fn push_text_row(&mut self, user: bool, text: &str, cx: &mut Context<Self>) -> usize {
@@ -6115,8 +6137,36 @@ mod tests {
             }
             let Some(Row::Assistant(row)) = t.rows.last() else { panic!("an assistant row") };
             assert_eq!(row.raw, reply, "the row keeps everything that arrived");
-            let (at, _) = row.summary.as_ref().expect("a card");
+            let (at, card) = row.summary.as_ref().expect("a card");
             assert_eq!(&row.raw[..*at], "Fixed the bug.\n\n");
+            assert!(card.at().is_some(), "a live card is stamped with the time it appeared");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_replayed_summary_keeps_the_time_it_was_made(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        thread.update(cx, |t, cx| {
+            let text = |text: &str| super::Record::Event { event: AgentEvent::TextDelta(text.into()) };
+            t.replay(
+                vec![
+                    text("Old reply.\n\n## 80/20\n✅ Result: **Done**\n"),
+                    super::Record::Event { event: AgentEvent::TextStarted },
+                    text("New reply.\n\n## 80/20\n✅ Result: **Done again**\n"),
+                    super::Record::SummaryTime { at: 1_790_000_000 },
+                ],
+                cx,
+            );
+            let cards: Vec<Option<i64>> = t
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Assistant(super::AssistantRow { summary: Some((_, card)), .. }) => Some(card.at()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cards, [None, Some(1_790_000_000)], "a card saved without a time shows none");
         });
     }
 
