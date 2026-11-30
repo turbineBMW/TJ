@@ -1,6 +1,7 @@
 //! TJ: a native GUI for coding agents.
 
 mod activity;
+mod add_project;
 mod agent;
 mod agent_icon;
 mod agent_slot;
