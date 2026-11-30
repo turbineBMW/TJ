@@ -16,7 +16,7 @@ pub fn sample_stream(fast: bool) -> Vec<(Duration, AgentEvent)> {
     let mut events = vec![
         (Duration::ZERO, AgentEvent::SessionInfo { session_id: "demo".into(), model: Some("claude-opus-5-5".into()) }),
         (Duration::ZERO, AgentEvent::Plan("max".into())),
-        (Duration::ZERO, AgentEvent::Usage(sample_usage())),
+        (Duration::ZERO, AgentEvent::Usage { windows: sample_usage(), complete: true }),
         (Duration::ZERO, AgentEvent::Context { tokens: Some(186_000), window: Some(1_000_000) }),
         (Duration::from_millis(300), AgentEvent::TextStarted),
     ];
