@@ -42,8 +42,28 @@ pub use questions::bindings as question_bindings;
 
 /// The key context of a thread, for the shortcuts that move through its messages.
 pub const CONTEXT: &str = "Thread";
+/// Added to the thread's key context while a tool permission request is waiting for an answer.
+const PERMISSION_CONTEXT: &str = "PermissionPending";
 
-gpui_kit::actions!(thread, [FirstMessage, PreviousMessage, NextMessage, LastMessage]);
+gpui_kit::actions!(
+    thread,
+    [FirstMessage, PreviousMessage, NextMessage, LastMessage, ApprovePermission, DeclinePermission, CancelPermission,]
+);
+
+/// Keys for a waiting tool permission card: Ctrl+Y approves, Ctrl+N declines, Escape cancels the
+/// turn. Bound in `PermissionPending` (and `PermissionPending > Input` so they beat Input's own
+/// Redo and Escape while a request waits, without touching them at any other time or in terminals).
+pub fn permission_bindings() -> Vec<KeyBinding> {
+    let ctx = Some(PERMISSION_CONTEXT);
+    let input_ctx = Some("PermissionPending > Input");
+    vec![
+        KeyBinding::new("ctrl-y", ApprovePermission, ctx),
+        KeyBinding::new("ctrl-y", ApprovePermission, input_ctx),
+        KeyBinding::new("ctrl-n", DeclinePermission, ctx),
+        KeyBinding::new("escape", CancelPermission, ctx),
+        KeyBinding::new("escape", CancelPermission, input_ctx),
+    ]
+}
 
 /// How long a message's label in the message navigator may be.
 const MESSAGE_LABEL: usize = 30;
@@ -2916,6 +2936,63 @@ impl ThreadView {
         self.rows.iter().any(|r| matches!(r, Row::Approval(a) if a.outcome.is_none()))
     }
 
+    /// Whether the question modal is open over this thread.
+    fn question_modal_open(&self) -> bool {
+        self.rows.iter().any(|r| {
+            matches!(
+                r,
+                Row::Approval(ApprovalRow { kind: ApprovalKind::Question(card), outcome: None, .. })
+                    if !card.dismissed
+            )
+        })
+    }
+
+    /// The pending tool permission card the keyboard acts on: the one whose feedback field has
+    /// focus, else the first still waiting.
+    fn pending_tool_approval(&self, window: &Window, cx: &App) -> Option<usize> {
+        let mut first = None;
+        for (ix, row) in self.rows.iter().enumerate() {
+            let Row::Approval(approval) = row else { continue };
+            if approval.outcome.is_some() || !matches!(approval.kind, ApprovalKind::Tool) {
+                continue;
+            }
+            if approval.feedback.as_ref().is_some_and(|f| f.focus_handle(cx).is_focused(window)) {
+                return Some(ix);
+            }
+            first.get_or_insert(ix);
+        }
+        first
+    }
+
+    /// Whether a tool permission card is waiting for the user (and not behind a question modal).
+    fn has_pending_tool_approval(&self) -> bool {
+        !self.question_modal_open()
+            && self
+                .rows
+                .iter()
+                .any(|r| matches!(r, Row::Approval(a) if a.outcome.is_none() && matches!(a.kind, ApprovalKind::Tool)))
+    }
+
+    /// Answer the waiting tool permission card from the keyboard, returning focus to the prompt
+    /// box if the user was typing in the card's feedback field.
+    fn answer_permission(&mut self, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question_modal_open() {
+            return;
+        }
+        let Some(ix) = self.pending_tool_approval(window, cx) else {
+            return;
+        };
+        let restore_prompt = match self.rows.get(ix) {
+            Some(Row::Approval(row)) => row.feedback.as_ref().is_some_and(|f| f.focus_handle(cx).is_focused(window)),
+            _ => false,
+        };
+        self.decide(ix, decision, cx);
+        if restore_prompt {
+            let prompt = self.prompt.focus_handle(cx);
+            window.focus(&prompt, cx);
+        }
+    }
+
     // ---------- rows ----------
 
     fn push_row(&mut self, row: Row, cx: &mut Context<Self>) -> usize {
@@ -2989,7 +3066,8 @@ impl ThreadView {
             row.feedback = Some(cx.new(|cx| InputState::new(window, cx).placeholder(hint)));
         }
         let theme = cx.theme();
-        let (border, muted, secondary, accent) = (theme.border, theme.muted_foreground, theme.secondary, theme.primary);
+        let (border, muted, secondary, accent, accent_fg) =
+            (theme.border, theme.muted_foreground, theme.secondary, theme.primary, theme.primary_foreground);
         let mono = theme.mono_font_family.clone();
         let (danger, warning) = (theme.danger, theme.warning);
         let pad = |el: Div| el.w_full().px_4();
@@ -3285,7 +3363,14 @@ impl ThreadView {
                                                 Button::new(SharedString::from(format!("approve-{ix}")))
                                                     .primary()
                                                     .small()
-                                                    .label("Approve")
+                                                    .child(
+                                                        h_flex().items_center().gap_1p5().child("Approve").child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(accent_fg.opacity(0.7))
+                                                                .child("Ctrl+Y"),
+                                                        ),
+                                                    )
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.decide(ix, Decision::Approve, cx)
                                                     })),
@@ -3303,7 +3388,13 @@ impl ThreadView {
                                             .child(
                                                 Button::new(SharedString::from(format!("decline-{ix}")))
                                                     .small()
-                                                    .label("Decline")
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child("Decline")
+                                                            .child(div().text_xs().text_color(muted).child("Ctrl+N")),
+                                                    )
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.decide(ix, Decision::Decline { feedback: None }, cx)
                                                     })),
@@ -3312,7 +3403,13 @@ impl ThreadView {
                                                 Button::new(SharedString::from(format!("cancel-{ix}")))
                                                     .ghost()
                                                     .small()
-                                                    .label("Cancel turn")
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child("Cancel turn")
+                                                            .child(div().text_xs().text_color(muted).child("Esc")),
+                                                    )
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.decide(ix, Decision::Cancel, cx)
                                                     })),
@@ -3585,12 +3682,30 @@ impl ThreadView {
         }
 
         let questions = self.render_questions(window, cx);
+        let mut key_context = KeyContext::default();
+        key_context.add(CONTEXT);
+        if self.has_pending_tool_approval() {
+            key_context.add(PERMISSION_CONTEXT);
+        }
         v_flex()
-            .key_context(CONTEXT)
+            .key_context(key_context)
             .on_action(cx.listener(|this, _: &FirstMessage, _, cx| this.step_message(MessageStep::First, cx)))
             .on_action(cx.listener(|this, _: &PreviousMessage, _, cx| this.step_message(MessageStep::Previous, cx)))
             .on_action(cx.listener(|this, _: &NextMessage, _, cx| this.step_message(MessageStep::Next, cx)))
             .on_action(cx.listener(|this, _: &LastMessage, _, cx| this.step_message(MessageStep::Last, cx)))
+            .on_action(cx.listener(|this, _: &ApprovePermission, window, cx| {
+                this.answer_permission(Decision::Approve, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DeclinePermission, window, cx| {
+                this.answer_permission(Decision::Decline { feedback: None }, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CancelPermission, window, cx| {
+                if this.mention.take().is_some() || this.command_picker.take().is_some() {
+                    cx.notify();
+                } else {
+                    this.answer_permission(Decision::Cancel, window, cx);
+                }
+            }))
             .relative()
             .size_full()
             .rounded_t(px(crate::panes::CONTENT_RADIUS))
@@ -4285,6 +4400,84 @@ mod tests {
             decision: Decision::Decline { feedback: Some("use mktemp instead".into()) },
         }));
         assert_eq!(thread.read_with(cx, |t, _| t.approval_outcome(ix)).as_deref(), Some("Declined"));
+    }
+
+    #[gpui_kit::test]
+    fn permission_keys_approve_decline_and_cancel_turn(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+
+        // Ctrl+Y approves while focus is in the prompt box.
+        {
+            let (window, thread) = open(cx);
+            let cx = &mut VisualTestContext::from_window(window, cx);
+            let ix = until_approval(&thread, fixture("2.1.331-approve.jsonl"), cx);
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let focus = thread.read(cx).prompt_focus(cx);
+                window.focus(&focus, cx);
+            });
+            cx.simulate_keystrokes("ctrl-y");
+            assert_eq!(responses(&thread, cx), vec![Decision::Approve]);
+            assert_eq!(thread.read_with(cx, |t, _| t.approval_outcome(ix)).as_deref(), Some("Approved"));
+            assert_eq!(thread.read_with(cx, |t, _| t.status), Status::Running);
+        }
+
+        // Ctrl+N declines from the feedback field with its text and returns focus to the prompt.
+        {
+            let (window, thread) = open(cx);
+            let cx = &mut VisualTestContext::from_window(window, cx);
+            let ix = until_approval(&thread, fixture("2.1.331-decline.jsonl"), cx);
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let feedback = thread.read(cx).feedback_input(ix).expect("feedback field after render");
+                feedback.update(cx, |f, cx| f.set_value("use mktemp instead", window, cx));
+                let focus = feedback.focus_handle(cx);
+                window.focus(&focus, cx);
+            });
+            cx.simulate_keystrokes("ctrl-n");
+            assert_eq!(responses(&thread, cx), vec![Decision::Decline { feedback: Some("use mktemp instead".into()) }]);
+            assert_eq!(thread.read_with(cx, |t, _| t.approval_outcome(ix)).as_deref(), Some("Declined"));
+            assert!(
+                cx.update(|window, cx| thread.read(cx).prompt_focus(cx).is_focused(window)),
+                "focus returns to the prompt after answering from the feedback field"
+            );
+        }
+
+        // Escape closes a mention picker first; the next Escape cancels the turn (without also
+        // sending a bare Interrupt).
+        {
+            let (window, thread) = open(cx);
+            let cx = &mut VisualTestContext::from_window(window, cx);
+            let ix = until_approval(&thread, fixture("2.1.331-approve.jsonl"), cx);
+            type_into_prompt(&thread, "@cargo", cx);
+            assert!(thread.read_with(cx, |t, _| t.mention.is_some()));
+            cx.simulate_keystrokes("escape");
+            assert!(thread.read_with(cx, |t, _| t.mention.is_none()), "first Escape closes the picker");
+            assert_eq!(thread.read_with(cx, |t, _| t.approval_outcome(ix)), None);
+
+            cx.simulate_keystrokes("escape");
+            assert_eq!(responses(&thread, cx), vec![Decision::Cancel]);
+            assert_eq!(thread.read_with(cx, |t, _| t.approval_outcome(ix)).as_deref(), Some("Cancelled the turn"));
+            assert!(
+                calls(&thread, cx).iter().all(|c| !matches!(c, ScriptedCall::Interrupt)),
+                "Escape on a pending permission answers Cancel instead of sending a separate Interrupt"
+            );
+        }
+
+        // Ctrl+Y and Ctrl+N only act on tool permission cards, not plan cards.
+        {
+            let (window, thread) = open(cx);
+            let cx = &mut VisualTestContext::from_window(window, cx);
+            let ix = until_approval(&thread, fixture("2.1.331-plan.jsonl"), cx);
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let focus = thread.read(cx).prompt_focus(cx);
+                window.focus(&focus, cx);
+            });
+            cx.simulate_keystrokes("ctrl-y ctrl-n");
+            assert!(responses(&thread, cx).is_empty(), "plan cards are not answered by tool permission keys");
+            assert_eq!(thread.read_with(cx, |t, _| t.approval_outcome(ix)), None);
+        }
     }
 
     fn request_id(thread: &Entity<ThreadView>, ix: usize, cx: &mut VisualTestContext) -> String {
