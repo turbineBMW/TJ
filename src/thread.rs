@@ -44,11 +44,32 @@ pub use questions::bindings as question_bindings;
 pub const CONTEXT: &str = "Thread";
 /// Added to the thread's key context while a tool permission request is waiting for an answer.
 const PERMISSION_CONTEXT: &str = "PermissionPending";
+/// Added to the thread's key context while a message sent during a turn waits for the agent.
+const WAITING_CONTEXT: &str = "MessageWaiting";
 
 gpui_kit::actions!(
     thread,
-    [FirstMessage, PreviousMessage, NextMessage, LastMessage, ApprovePermission, DeclinePermission, CancelPermission,]
+    [
+        FirstMessage,
+        PreviousMessage,
+        NextMessage,
+        LastMessage,
+        ApprovePermission,
+        DeclinePermission,
+        CancelPermission,
+        SendWaitingNow,
+    ]
 );
+
+/// Ctrl+Enter sends the oldest waiting message now. Bound in `MessageWaiting` (and
+/// `MessageWaiting > Input`, so it works from the prompt box) only while one waits. Up in an
+/// empty prompt box takes the newest back to edit; the prompt box's own handler does that.
+pub fn waiting_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("ctrl-enter", SendWaitingNow, Some(WAITING_CONTEXT)),
+        KeyBinding::new("ctrl-enter", SendWaitingNow, Some("MessageWaiting > Input")),
+    ]
+}
 
 /// Keys for a waiting tool permission card: Ctrl+Y approves, Ctrl+N declines, Escape cancels the
 /// turn. Bound in `PermissionPending` (and `PermissionPending > Input` so they beat Input's own
@@ -518,6 +539,23 @@ struct Attachment {
     preview: Arc<gpui_kit::Image>,
 }
 
+/// A message sent while the agent was busy. It waits under the conversation until the agent
+/// takes it in, and joins the conversation there, so the transcript shows what the agent read
+/// in the order it read it.
+struct Waiting {
+    /// What the agent reports it by.
+    id: String,
+    text: String,
+    attachments: Vec<Attachment>,
+    /// The agent has it (Claude Code queues it itself); otherwise the thread sends it when the
+    /// turn ends.
+    handed: bool,
+    /// Send now was pressed.
+    sending_now: bool,
+    /// Edit or Stop asked the agent to give it back.
+    withdrawing: bool,
+}
+
 /// Something added to the prompt box for the next message to carry: a tool call to ask
 /// about, or comments from the review.
 struct Quote {
@@ -617,6 +655,13 @@ pub struct ThreadView {
     handoff_run: u64,
     /// A message sent while the summary was still being written; it goes out when it's ready.
     queued: Option<(String, Vec<crate::agent::PromptImage>)>,
+    /// Messages sent while the agent was busy, oldest first, until it takes them in.
+    waiting: Vec<Waiting>,
+    /// Waiting messages given back, for the prompt box at the next frame (setting its text
+    /// needs the window).
+    given_back: Vec<String>,
+    /// Send now stopped the turn under way to make room: its end is no failure to report.
+    making_way: bool,
     /// Set by replay when the last account switch was never followed by a message.
     unsent_switch: Option<(String, String)>,
     /// Files the agent wrote or edited in this thread (paths as the tools gave them).
@@ -750,6 +795,9 @@ impl ThreadView {
             summarizing: None,
             handoff_run: 0,
             queued: None,
+            waiting: Vec::new(),
+            given_back: Vec::new(),
+            making_way: false,
             unsent_switch: None,
             touched: HashSet::new(),
             overview: Overview::default(),
@@ -1252,19 +1300,128 @@ impl ThreadView {
     }
 
     fn send_with(&mut self, text: &str, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
-        let saved = self.save_images(&attachments);
-        let (images, previews): (Vec<_>, Vec<_>) = attachments.into_iter().map(|a| (a.image, a.preview)).unzip();
-        self.push_prompt_row(text, previews, cx);
+        cx.emit(ThreadSent);
+        if self.title.is_none() {
+            self.title = Some(if text.is_empty() { "Image".into() } else { title_from(text) });
+        }
+        // The agent is busy: the message waits until it takes it in.
+        if self.status != Status::Idle && self.agent.is_some() && self.summarizing.is_none() {
+            self.wait(text, attachments, cx);
+            return;
+        }
+        self.take_in(text, &attachments, cx);
+        self.dispatch(text, attachments.into_iter().map(|a| a.image).collect(), cx);
+    }
+
+    /// Put a message the agent is now answering into the conversation, and save it.
+    fn take_in(&mut self, text: &str, attachments: &[Attachment], cx: &mut Context<Self>) {
+        let saved = self.save_images(attachments);
+        self.push_prompt_row(text, attachments.iter().map(|a| a.preview.clone()).collect(), cx);
         // Sending goes back to the end, and follows the reply, even after reading back.
         self.message_pin = None;
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         self.write(Record::Prompt { text: text.to_string(), images: saved });
         self.label_messages(cx);
-        cx.emit(ThreadSent);
-        if self.title.is_none() {
-            self.title = Some(if text.is_empty() { "Image".into() } else { title_from(text) });
+    }
+
+    /// Hold a message sent during a turn: the agent queues it if it can, and the thread shows
+    /// it under the conversation until the agent takes it in.
+    fn wait(&mut self, text: &str, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let images: Vec<_> = attachments.iter().map(|a| a.image.clone()).collect();
+        let handed = match self.agent.as_ref().map(|agent| agent.queue_message(&id, text, &images)) {
+            Some(Ok(handed)) => handed,
+            Some(Err(err)) => {
+                self.notice(NoticeKind::Error, format!("Could not send: {err:#}"), cx);
+                self.given_back.push(text.to_string());
+                self.attachments.extend(attachments);
+                cx.notify();
+                return;
+            }
+            None => false,
+        };
+        let text = text.to_string();
+        self.waiting.push(Waiting { id, text, attachments, handed, sending_now: false, withdrawing: false });
+        self.last_active = std::time::Instant::now();
+        cx.notify();
+    }
+
+    /// Have the agent read the waiting message `id` now. Claude Code makes room in the turn
+    /// itself; an agent that can't is stopped, and the message goes out when its turn ends.
+    fn send_now(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(message) = self.waiting.iter_mut().find(|w| w.id == id && !w.sending_now && !w.withdrawing) else {
+            return;
+        };
+        message.sending_now = true;
+        let handed = message.handed;
+        let Some(agent) = &self.agent else { return };
+        let made_room = if handed { agent.send_now(id) } else { Ok(false) };
+        let result = match made_room {
+            Ok(true) => Ok(()),
+            Ok(false) => agent.interrupt(),
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(()) => self.making_way = true,
+            Err(err) => self.notice(NoticeKind::Error, format!("Could not send it now: {err:#}"), cx),
         }
-        self.dispatch(text, images, cx);
+        cx.notify();
+    }
+
+    /// The waiting message Ctrl+Enter sends now: the oldest that isn't already going.
+    fn next_to_send_now(&self) -> Option<&Waiting> {
+        self.waiting.iter().find(|w| !w.sending_now && !w.withdrawing)
+    }
+
+    /// The waiting message Up takes back to edit: the newest that isn't already going.
+    fn next_to_edit(&self) -> Option<&Waiting> {
+        self.waiting.iter().rev().find(|w| !w.sending_now && !w.withdrawing)
+    }
+
+    /// Up in an empty prompt box takes the newest waiting message back, as in Claude Code.
+    fn edit_waiting_from_prompt(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.prompt.read(cx).value().is_empty() {
+            return false;
+        }
+        let Some(id) = self.next_to_edit().map(|w| w.id.clone()) else { return false };
+        self.edit_waiting(&id, cx);
+        true
+    }
+
+    /// Take the waiting message `id` back into the prompt box to change it. One the agent holds
+    /// comes back when it lets go of it (or joins the conversation, if it was already read).
+    fn edit_waiting(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(ix) = self.waiting.iter().position(|w| w.id == id && !w.withdrawing) else { return };
+        if !self.waiting[ix].handed {
+            let message = self.waiting.remove(ix);
+            self.give_back(message);
+            cx.notify();
+            return;
+        }
+        self.waiting[ix].withdrawing = true;
+        if let Some(Err(err)) = self.agent.as_ref().map(|agent| agent.withdraw_message(id)) {
+            self.waiting[ix].withdrawing = false;
+            self.notice(NoticeKind::Error, format!("Could not take it back: {err:#}"), cx);
+        }
+        cx.notify();
+    }
+
+    /// Put a waiting message back in the prompt box, ahead of anything typed since.
+    fn give_back(&mut self, message: Waiting) {
+        self.given_back.push(message.text);
+        self.attachments.extend(message.attachments);
+    }
+
+    /// Fill the prompt box with the messages given back since the last frame.
+    fn restore_given_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.given_back.is_empty() {
+            return;
+        }
+        let typed = self.prompt.read(cx).value().trim().to_string();
+        let mut parts: Vec<String> =
+            std::mem::take(&mut self.given_back).into_iter().filter(|text| !text.trim().is_empty()).collect();
+        parts.extend((!typed.is_empty()).then_some(typed));
+        self.prompt.update(cx, |p, cx| p.set_value(parts.join("\n\n"), window, cx));
     }
 
     /// Hand the message to the agent, after the handoff context if there is one. While the
@@ -1688,7 +1845,7 @@ impl ThreadView {
         v_flex()
             .relative()
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                if this.move_mention(-1, cx) || this.move_command(-1, cx) {
+                if this.move_mention(-1, cx) || this.move_command(-1, cx) || this.edit_waiting_from_prompt(cx) {
                     cx.stop_propagation();
                 } else {
                     this.recall_when_stuck(true, window, cx);
@@ -2059,6 +2216,20 @@ impl ThreadView {
             cx.emit(ThreadChanged);
             return;
         }
+        // Messages waiting for the turn come back to the prompt box, as in Claude Code.
+        for message in std::mem::take(&mut self.waiting) {
+            match &self.agent {
+                Some(agent) if message.handed => {
+                    if message.withdrawing || agent.withdraw_message(&message.id).is_ok() {
+                        self.waiting.push(Waiting { withdrawing: true, ..message });
+                    } else {
+                        self.give_back(message);
+                    }
+                }
+                _ => self.give_back(message),
+            }
+        }
+        cx.notify();
         if let Some(agent) = &self.agent {
             match agent.interrupt() {
                 Ok(()) => self.interrupted = self.status != Status::Idle,
@@ -2419,6 +2590,7 @@ impl ThreadView {
             && self.status == Status::Idle
             && self.background.is_empty()
             && self.queued.is_none()
+            && self.waiting.is_empty()
             && self.summarizing.is_none()
             && !self.has_pending_approval();
         stoppable.then(|| self.last_active.elapsed())
@@ -2473,6 +2645,8 @@ impl ThreadView {
             | AgentEvent::Plan(_)
             | AgentEvent::Models(_)
             | AgentEvent::Modes(_) => {}
+            // The prompt is saved when it's taken in, where it falls in the conversation.
+            AgentEvent::MessageTaken { .. } | AgentEvent::MessageDropped { .. } => {}
             AgentEvent::TextDelta(text) if !self.replaying => self.pending_text.push_str(text),
             _ => self.write(Record::Event { event: event.clone() }),
         }
@@ -2830,16 +3004,21 @@ impl ThreadView {
                     self.cost_usd += cost;
                     self.cost_estimate = 0.0;
                 }
-                // A turn the user stopped themselves needs no telling.
-                if !self.replaying && !std::mem::take(&mut self.interrupted) {
+                // A turn the user stopped themselves needs no telling, nor one that made way for a
+                // message sent now; one with messages still to answer isn't finished.
+                let stopped = std::mem::take(&mut self.interrupted);
+                let made_way = std::mem::take(&mut self.making_way);
+                if !self.replaying && !stopped && !made_way {
                     let (kind, detail) = match (is_error, &error) {
                         (true, Some(error)) => (AttentionKind::Stopped, format!("The turn failed: {error}")),
                         (true, None) => (AttentionKind::Stopped, "The turn failed.".into()),
                         (false, _) => (AttentionKind::Finished, self.last_reply().unwrap_or_default()),
                     };
-                    cx.emit(ThreadNeedsYou { kind, detail: one_line(&detail, NEEDS_YOU_DETAIL) });
+                    if kind != AttentionKind::Finished || self.waiting.is_empty() {
+                        cx.emit(ThreadNeedsYou { kind, detail: one_line(&detail, NEEDS_YOU_DETAIL) });
+                    }
                 }
-                if is_error {
+                if is_error && !made_way {
                     self.notice(NoticeKind::Error, error.unwrap_or_else(|| "The turn failed.".into()), cx);
                 }
                 let mut parts = Vec::new();
@@ -2855,6 +3034,35 @@ impl ThreadView {
                 }
                 if !parts.is_empty() {
                     self.push_row(Row::Footer(parts.join(" · ").into()), cx);
+                }
+                self.release_waiting(cx);
+            }
+            AgentEvent::MessageTaken { id } => {
+                if let Some(ix) = self.waiting.iter().position(|w| w.id == id) {
+                    let message = self.waiting.remove(ix);
+                    // Taken in without stopping the turn: its end is a real one again.
+                    if message.sending_now && self.status != Status::Idle {
+                        self.making_way = false;
+                    }
+                    self.take_in(&message.text, &message.attachments, cx);
+                    // Send now can end the turn before this message starts the next.
+                    self.status = Status::Running;
+                    self.start_overview_ticker(cx);
+                }
+            }
+            AgentEvent::MessageDropped { id } => {
+                if let Some(ix) = self.waiting.iter().position(|w| w.id == id) {
+                    let message = self.waiting.remove(ix);
+                    if !message.withdrawing {
+                        let agent = self.agent_kind.label();
+                        self.notice(
+                            NoticeKind::Warning,
+                            format!("{agent} didn't take a message in. It's back in the prompt box."),
+                            cx,
+                        );
+                    }
+                    self.give_back(message);
+                    cx.notify();
                 }
             }
             AgentEvent::Error(message) => self.notice(NoticeKind::Error, message, cx),
@@ -2885,9 +3093,35 @@ impl ThreadView {
                     );
                 }
                 self.status = Status::Idle;
+                self.making_way = false;
+                // Messages it hadn't read yet went with it; they're kept for sending again.
+                for message in std::mem::take(&mut self.waiting) {
+                    self.give_back(message);
+                }
             }
         }
         cx.notify();
+    }
+
+    /// The turn is over. Claude Code goes on to the messages it holds by itself; for an agent
+    /// that can't hold them, the oldest goes out now and the rest wait for its turn.
+    fn release_waiting(&mut self, cx: &mut Context<Self>) {
+        if self.replaying {
+            return;
+        }
+        if self.waiting.iter().any(|w| w.handed && !w.withdrawing) {
+            self.status = Status::Running;
+            return;
+        }
+        let held = |w: &&Waiting| !w.handed;
+        let Some(ix) = (self.waiting.iter().position(|w| held(&w) && w.sending_now))
+            .or_else(|| self.waiting.iter().position(|w| held(&w)))
+        else {
+            return;
+        };
+        let message = self.waiting.remove(ix);
+        self.take_in(&message.text, &message.attachments, cx);
+        self.dispatch(&message.text, message.attachments.into_iter().map(|a| a.image).collect(), cx);
     }
 
     /// What a permission request asks of the user, for the notification.
@@ -3446,6 +3680,7 @@ impl Render for ThreadView {
 
 impl ThreadView {
     fn render_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.restore_given_back(window, cx);
         let bg = cx.theme().background;
         let this = cx.entity();
         // While the agent works (not while it waits on the user), a spinner verb waves under the
@@ -3693,6 +3928,9 @@ impl ThreadView {
         if self.has_pending_tool_approval() {
             key_context.add(PERMISSION_CONTEXT);
         }
+        if self.next_to_send_now().is_some() {
+            key_context.add(WAITING_CONTEXT);
+        }
         v_flex()
             .key_context(key_context)
             .on_action(cx.listener(|this, _: &FirstMessage, _, cx| this.step_message(MessageStep::First, cx)))
@@ -3704,6 +3942,11 @@ impl ThreadView {
             }))
             .on_action(cx.listener(|this, _: &DeclinePermission, window, cx| {
                 this.answer_permission(Decision::Decline { feedback: None }, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SendWaitingNow, _, cx| {
+                if let Some(id) = this.next_to_send_now().map(|w| w.id.clone()) {
+                    this.send_now(&id, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CancelPermission, window, cx| {
                 if this.mention.take().is_some() || this.command_picker.take().is_some() {
@@ -3724,6 +3967,12 @@ impl ThreadView {
                     .child(transcript)
                     .when(has_messages, |el| el.child(self.render_transcript_watch(cx))),
             )
+            .children(self.render_waiting(cx).map(|waiting| {
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .child(div().w_full().max_w(px(MAX_CONVERSATION_WIDTH)).px_3().child(waiting))
+            }))
             .child(
                 h_flex()
                     .w_full()
@@ -3734,6 +3983,99 @@ impl ThreadView {
             )
             .children(questions)
             .into_any_element()
+    }
+
+    /// Messages sent while the agent was busy, kept above the composer until the agent reads
+    /// them: each says what it waits for, with Edit (back into the prompt box) and Send now.
+    fn render_waiting(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use gpui_kit::{assets::IconName, component::Icon};
+        if self.waiting.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (muted, secondary, border) = (theme.muted_foreground, theme.secondary, theme.border);
+        let accent_fg = theme.primary_foreground;
+        let agent = self.agent_kind.label();
+        // The keys act on one message each; their hints go on that message's buttons.
+        let send_now_key = self.next_to_send_now().map(|w| w.id.clone());
+        let edit_key = self.next_to_edit().map(|w| w.id.clone());
+        let labelled = |label: &'static str, key: Option<&'static str>, hint: Hsla| {
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(label)
+                .children(key.map(|key| div().text_xs().text_color(hint).child(key)))
+        };
+        let cards = self.waiting.iter().map(|message| {
+            let (icon, status) = if message.withdrawing {
+                (IconName::LoaderCircle, "Taking it back…".to_string())
+            } else if message.sending_now {
+                (IconName::LoaderCircle, "Sending now…".to_string())
+            } else if message.handed {
+                (IconName::CircleDashed, format!("Waiting · {agent} reads it after its current step"))
+            } else {
+                (IconName::CircleDashed, format!("Waiting · sent when {agent} finishes this turn"))
+            };
+            let images = message.attachments.len();
+            let text = match (message.text.trim().is_empty(), images) {
+                (true, n) => format!("{n} image{}", if n == 1 { "" } else { "s" }),
+                (false, 0) => message_line(&message.text, 280),
+                (false, n) => {
+                    format!("{} · {n} image{}", message_line(&message.text, 240), if n == 1 { "" } else { "s" })
+                }
+            };
+            let busy = message.withdrawing || message.sending_now;
+            let (edit_id, now_id) = (message.id.clone(), message.id.clone());
+            h_flex().w_full().justify_end().child(
+                v_flex()
+                    .debug_selector(|| "waiting-message".into())
+                    .max_w(relative(0.8))
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(secondary.opacity(0.5))
+                    .child(div().text_sm().opacity(0.75).child(text))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(Icon::new(icon).xsmall())
+                            .child(div().flex_1().min_w_0().child(status))
+                            .when(!busy, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!("waiting-edit-{}", message.id)))
+                                        .ghost()
+                                        .xsmall()
+                                        .child(labelled(
+                                            "Edit",
+                                            (edit_key.as_ref() == Some(&message.id)).then_some("↑"),
+                                            muted.opacity(0.8),
+                                        ))
+                                        .tooltip("Take it back into the prompt box")
+                                        .on_click(cx.listener(move |this, _, _, cx| this.edit_waiting(&edit_id, cx))),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("waiting-now-{}", message.id)))
+                                        .primary()
+                                        .xsmall()
+                                        .child(labelled(
+                                            "Send now",
+                                            (send_now_key.as_ref() == Some(&message.id)).then_some("Ctrl+Enter"),
+                                            accent_fg.opacity(0.7),
+                                        ))
+                                        .tooltip(format!("Have {agent} read it now, interrupting what it's doing"))
+                                        .on_click(cx.listener(move |this, _, _, cx| this.send_now(&now_id, cx))),
+                                )
+                            }),
+                    ),
+            )
+        });
+        Some(v_flex().w_full().gap_2().pb_2().children(cards).into_any_element())
     }
 
     /// Watches the transcript bounds so a scroll or click in the conversation ends a message pick
@@ -5097,6 +5439,7 @@ mod tests {
         assert_eq!(labels(cx), ["Bash · Say short"]);
 
         // The message names the call before what was typed.
+        thread.update(cx, |t, cx| t.handle(turn_finished(None), cx));
         thread.update_in(cx, |t, window, cx| {
             t.prompt.update(cx, |p, cx| p.set_value("Why did it print that?", window, cx));
             t.submit(window, cx);
@@ -5164,6 +5507,7 @@ mod tests {
         thread.update(cx, |t, cx| {
             for prompt in ["one", "two", "three", "four"] {
                 t.send(prompt, cx);
+                t.handle(turn_finished(None), cx);
             }
             for (id, name, input) in [
                 ("1", "Edit", serde_json::json!({ "file_path": "/p/src/a.rs" })),
@@ -5849,8 +6193,10 @@ mod tests {
         let (window, thread) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         thread.update(cx, |t, cx| {
-            t.send("first", cx);
-            t.send("second\nline two", cx);
+            for prompt in ["first", "second\nline two"] {
+                t.send(prompt, cx);
+                t.handle(turn_finished(None), cx);
+            }
         });
         type_into_prompt(&thread, "draft", cx);
         let caret = |cx: &mut VisualTestContext| thread.read_with(cx, |t, cx| t.prompt.read(cx).cursor());
@@ -5904,9 +6250,10 @@ mod tests {
         let (window, thread) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         thread.update(cx, |t, cx| {
-            t.send("first", cx);
-            t.send("second", cx);
-            t.send("third", cx);
+            for prompt in ["first", "second", "third"] {
+                t.send(prompt, cx);
+                t.handle(turn_finished(None), cx);
+            }
         });
         type_into_prompt(&thread, "", cx);
         let picked = |cx: &mut VisualTestContext| thread.read_with(cx, |t, _| t.message_pin);
@@ -6158,5 +6505,248 @@ mod tests {
         assert_eq!(reopened.read_with(cx, |t, _| shown(t)), 1, "the saved image is shown again");
         let _ = std::fs::remove_dir_all(crate::composer::files_dir(&path));
         let _ = std::fs::remove_file(path);
+    }
+
+    /// The rows as short labels, to check what came in which order.
+    fn row_labels(t: &ThreadView, _: &gpui_kit::App) -> Vec<String> {
+        t.rows
+            .iter()
+            .map(|row| match row {
+                Row::User(_, text, _) => format!("user: {text}"),
+                Row::Assistant(_) => "assistant".into(),
+                Row::Tool(tool) => format!("tool: {}", tool.name),
+                Row::Approval(_) => "approval".into(),
+                Row::Notice(_, text) => format!("notice: {text}"),
+                Row::Footer(_) => "footer".into(),
+            })
+            .filter(|label| label != "footer")
+            .collect()
+    }
+
+    fn queueing_agent() -> ScriptedAgent {
+        let mut agent = ScriptedAgent::start(Vec::new()).0;
+        agent.queues = true;
+        agent
+    }
+
+    fn bash(id: &str) -> AgentEvent {
+        AgentEvent::ToolStarted {
+            id: id.into(),
+            name: "Bash".into(),
+            input: serde_json::json!({ "command": "cargo test" }),
+        }
+    }
+
+    fn finished(id: &str) -> AgentEvent {
+        AgentEvent::ToolFinished {
+            id: id.into(),
+            output: "ok".into(),
+            is_error: false,
+            images: Vec::new(),
+            took_ms: None,
+        }
+    }
+
+    fn turn_finished(error: Option<&str>) -> AgentEvent {
+        AgentEvent::TurnFinished {
+            cost_usd: Some(0.01),
+            process_total_usd: None,
+            duration_ms: Some(1000),
+            is_error: error.is_some(),
+            error: error.map(str::to_owned),
+        }
+    }
+
+    fn waiting_ids(thread: &Entity<ThreadView>, cx: &mut VisualTestContext) -> Vec<String> {
+        thread.read_with(cx, |t, _| t.waiting.iter().map(|w| w.id.clone()).collect())
+    }
+
+    #[gpui_kit::test]
+    fn a_message_sent_during_a_turn_waits_and_joins_where_the_agent_read_it(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join(format!("tj-waiting-{}.jsonl", crate::store::new_id()));
+        let setup = super::ThreadSetup { transcript: Some(path.clone()), ..Default::default() };
+        let (window, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let thread = cx.update(|window, cx| {
+            cx.new(|cx| ThreadView::open(setup.clone(), Backend::Scripted(Vec::new()), window, cx))
+        });
+        thread.update(cx, |t, cx| {
+            t.attach_scripted(queueing_agent());
+            t.send("Run the tests", cx);
+            t.handle(bash("t1"), cx);
+            t.send("Also run clippy", cx);
+        });
+        let ids = waiting_ids(&thread, cx);
+        assert_eq!(ids.len(), 1, "it waits");
+        assert!(calls(&thread, cx).contains(&ScriptedCall::Queued(ids[0].clone(), "Also run clippy".into())));
+        assert_eq!(
+            thread.read_with(cx, row_labels),
+            ["user: Run the tests", "tool: Bash"],
+            "and isn't in the conversation yet"
+        );
+
+        thread.update(cx, |t, cx| {
+            t.handle(finished("t1"), cx);
+            t.handle(AgentEvent::MessageTaken { id: ids[0].clone() }, cx);
+            t.handle(AgentEvent::TextStarted, cx);
+            t.handle(AgentEvent::TextDelta("Both pass.".into()), cx);
+            t.handle(turn_finished(None), cx);
+        });
+        let expected = ["user: Run the tests", "tool: Bash", "user: Also run clippy", "assistant"];
+        assert_eq!(thread.read_with(cx, row_labels), expected, "it joins where the agent read it");
+        assert!(waiting_ids(&thread, cx).is_empty());
+        assert_eq!(thread.read_with(cx, |t, _| t.status), Status::Idle);
+
+        let reopened =
+            cx.update(|window, cx| cx.new(|cx| ThreadView::open(setup, Backend::Scripted(Vec::new()), window, cx)));
+        assert_eq!(reopened.read_with(cx, row_labels), expected, "and is saved in that order");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui_kit::test]
+    fn send_now_makes_way_and_the_turn_it_stops_is_no_failure(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let heard: std::rc::Rc<std::cell::RefCell<Vec<crate::attention::AttentionKind>>> = Default::default();
+        let sink = heard.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&thread, move |_, event: &super::ThreadNeedsYou, _| sink.borrow_mut().push(event.kind))
+                .detach()
+        });
+        thread.update(cx, |t, cx| {
+            t.attach_scripted(queueing_agent());
+            t.send("Refactor the parser", cx);
+            t.handle(bash("t1"), cx);
+            t.send("Stop, use the other branch", cx);
+        });
+        let id = waiting_ids(&thread, cx).remove(0);
+        thread.update(cx, |t, cx| t.send_now(&id, cx));
+        assert!(calls(&thread, cx).contains(&ScriptedCall::SendNow(id.clone())));
+        assert!(thread.read_with(cx, |t, _| t.waiting[0].sending_now));
+
+        // Claude Code stops the turn, then starts one for the message.
+        thread.update(cx, |t, cx| {
+            t.handle(finished("t1"), cx);
+            t.handle(turn_finished(Some("error_during_execution")), cx);
+        });
+        assert!(heard.borrow().is_empty(), "a turn that made way isn't reported");
+        assert!(
+            thread.read_with(cx, |t, _| !t.rows.iter().any(|r| matches!(r, Row::Notice(..)))),
+            "nor shown as failed"
+        );
+        assert_eq!(thread.read_with(cx, |t, _| t.status), Status::Running, "the message is still to be answered");
+
+        thread.update(cx, |t, cx| {
+            t.handle(AgentEvent::MessageTaken { id: id.clone() }, cx);
+            t.handle(AgentEvent::TextStarted, cx);
+            t.handle(AgentEvent::TextDelta("Switching.".into()), cx);
+            t.handle(turn_finished(None), cx);
+        });
+        let expected = ["user: Refactor the parser", "tool: Bash", "user: Stop, use the other branch", "assistant"];
+        assert_eq!(thread.read_with(cx, row_labels), expected);
+        assert_eq!(*heard.borrow(), [crate::attention::AttentionKind::Finished], "the next turn's end is");
+    }
+
+    #[gpui_kit::test]
+    fn edit_and_stop_give_waiting_messages_back_to_the_prompt_box(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        thread.update(cx, |t, cx| {
+            t.attach_scripted(queueing_agent());
+            t.send("Write the docs", cx);
+            t.send("Mention the flag", cx);
+            t.send("And the config file", cx);
+        });
+        let ids = waiting_ids(&thread, cx);
+        assert_eq!(ids.len(), 2);
+        // They're drawn above the composer.
+        let shown = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.render_frame(cx));
+            cx.debug_bounds("waiting-message").is_some()
+        };
+        assert!(shown(cx));
+
+        // Edit asks Claude Code to let go of it; it comes back when it has.
+        thread.update(cx, |t, cx| t.edit_waiting(&ids[0], cx));
+        assert!(calls(&thread, cx).contains(&ScriptedCall::Withdraw(ids[0].clone())));
+        thread.update(cx, |t, cx| t.handle(AgentEvent::MessageDropped { id: ids[0].clone() }, cx));
+        type_into_prompt(&thread, "", cx);
+        assert_eq!(prompt_text(&thread, cx), "Mention the flag");
+
+        // Stop takes back the rest, ahead of what's being typed.
+        thread.update(cx, |t, cx| t.interrupt(cx));
+        let log = calls(&thread, cx);
+        let withdraw = log.iter().position(|c| *c == ScriptedCall::Withdraw(ids[1].clone())).expect("withdrawn");
+        assert!(withdraw < log.iter().position(|c| *c == ScriptedCall::Interrupt).unwrap(), "before the stop");
+        thread.update(cx, |t, cx| {
+            t.handle(AgentEvent::MessageDropped { id: ids[1].clone() }, cx);
+            t.handle(turn_finished(Some("Interrupted")), cx);
+        });
+        type_into_prompt(&thread, "", cx);
+        assert_eq!(prompt_text(&thread, cx), "And the config file\n\nMention the flag");
+        assert!(waiting_ids(&thread, cx).is_empty());
+        assert!(!shown(cx));
+        assert_eq!(thread.read_with(cx, row_labels)[..1], ["user: Write the docs".to_string()]);
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_that_cant_hold_messages_gets_them_when_its_turn_ends(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        thread.update(cx, |t, cx| {
+            t.send("First", cx);
+            t.handle(bash("t1"), cx);
+            t.send("Second", cx);
+            t.send("Third", cx);
+        });
+        let prompts = |cx: &mut VisualTestContext| {
+            calls(&thread, cx)
+                .into_iter()
+                .filter_map(|c| match c {
+                    ScriptedCall::Prompt(text) => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(prompts(cx), ["First"], "the others wait in TJ");
+        thread.update(cx, |t, cx| {
+            t.handle(finished("t1"), cx);
+            t.handle(turn_finished(None), cx);
+        });
+        assert_eq!(prompts(cx), ["First", "Second"], "one goes out per turn");
+        assert_eq!(thread.read_with(cx, |t, _| t.status), Status::Running);
+        thread.update(cx, |t, cx| t.handle(turn_finished(None), cx));
+        assert_eq!(prompts(cx), ["First", "Second", "Third"]);
+        let expected = ["user: First", "tool: Bash", "user: Second", "user: Third"];
+        assert_eq!(thread.read_with(cx, row_labels), expected);
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_sends_the_oldest_waiting_message_now_and_up_edits_the_newest(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        thread.update(cx, |t, cx| {
+            t.attach_scripted(queueing_agent());
+            t.send("Work", cx);
+            t.send("First", cx);
+            t.send("Second", cx);
+        });
+        let ids = waiting_ids(&thread, cx);
+        type_into_prompt(&thread, "", cx);
+
+        cx.simulate_keystrokes("ctrl-enter");
+        assert!(calls(&thread, cx).contains(&ScriptedCall::SendNow(ids[0].clone())), "the oldest goes now");
+        assert_eq!(prompt_text(&thread, cx), "", "and the prompt box is left alone");
+
+        cx.simulate_keystrokes("up");
+        assert!(calls(&thread, cx).contains(&ScriptedCall::Withdraw(ids[1].clone())), "Up takes back the newest");
+        thread.update(cx, |t, cx| t.handle(AgentEvent::MessageDropped { id: ids[1].clone() }, cx));
+        type_into_prompt(&thread, "", cx);
+        assert_eq!(prompt_text(&thread, cx), "Second");
+
+        // Nothing is left to send now or edit: the keys go back to their usual jobs.
+        cx.simulate_keystrokes("ctrl-enter");
+        let sent_now = calls(&thread, cx).iter().filter(|c| matches!(c, ScriptedCall::SendNow(_))).count();
+        assert_eq!(sent_now, 1);
     }
 }

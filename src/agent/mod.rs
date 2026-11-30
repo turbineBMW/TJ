@@ -381,6 +381,16 @@ pub enum AgentEvent {
         is_error: bool,
         error: Option<String>,
     },
+    /// The agent took in a message sent with [`AgentSession::queue_message`]: from here on
+    /// the conversation answers it. Only sent live, never saved.
+    MessageTaken {
+        id: String,
+    },
+    /// The agent let go of a message sent with [`AgentSession::queue_message`] without taking
+    /// it in (it was withdrawn, or refused). Only sent live, never saved.
+    MessageDropped {
+        id: String,
+    },
     /// Something went wrong that the user should see; the session may continue.
     Error(String),
     /// The process ended. `stderr` holds its last lines.
@@ -465,6 +475,23 @@ pub trait AgentSession {
     fn send_prompt(&self, text: &str) -> anyhow::Result<()> {
         self.send_message(text, &[])
     }
+    /// Send a message while a turn runs, for the agent to take in when it's ready (Claude
+    /// Code takes it in after the tool calls under way). The agent reports
+    /// [`AgentEvent::MessageTaken`] or [`AgentEvent::MessageDropped`] with `id`. `false`: this
+    /// agent can't hold messages, so the thread keeps it until the turn ends.
+    fn queue_message(&self, _id: &str, _text: &str, _images: &[PromptImage]) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Have the agent take in the queued message `id` now, making way in the running turn
+    /// (the terminal's "send now"). `false`: this agent can't, so the thread stops the turn.
+    fn send_now(&self, _id: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Withdraw the queued message `id`. [`AgentEvent::MessageDropped`] says it worked; if the
+    /// agent had already taken it in, [`AgentEvent::MessageTaken`] comes instead.
+    fn withdraw_message(&self, _id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn respond(&self, request: &PermissionRequest, decision: Decision) -> anyhow::Result<()>;
     fn interrupt(&self) -> anyhow::Result<()>;
     fn set_permission_mode(&self, mode: PermissionMode) -> anyhow::Result<()>;
@@ -482,11 +509,18 @@ pub trait AgentSession {
 /// Used by `--demo` and by UI tests; it never runs a model.
 pub struct ScriptedAgent {
     pub log: Arc<Mutex<Vec<ScriptedCall>>>,
+    /// Holds messages sent during a turn as Claude Code does, instead of leaving them to the
+    /// thread. The test then plays [`AgentEvent::MessageTaken`] itself.
+    pub queues: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptedCall {
     Prompt(String),
+    /// A message sent during a turn, with its id.
+    Queued(String, String),
+    SendNow(String),
+    Withdraw(String),
     /// The media types of images sent with the next prompt.
     Images(Vec<String>),
     Respond {
@@ -513,7 +547,7 @@ impl ScriptedAgent {
                 }
             }
         });
-        (Self { log: Arc::default() }, rx)
+        (Self { log: Arc::default(), queues: false }, rx)
     }
 
     fn record(&self, call: ScriptedCall) -> anyhow::Result<()> {
@@ -528,6 +562,21 @@ impl AgentSession for ScriptedAgent {
             self.record(ScriptedCall::Images(images.iter().map(|i| i.media_type.clone()).collect()))?;
         }
         self.record(ScriptedCall::Prompt(text.to_string()))
+    }
+    fn queue_message(&self, id: &str, text: &str, _images: &[PromptImage]) -> anyhow::Result<bool> {
+        if self.queues {
+            self.record(ScriptedCall::Queued(id.to_string(), text.to_string()))?;
+        }
+        Ok(self.queues)
+    }
+    fn send_now(&self, id: &str) -> anyhow::Result<bool> {
+        if self.queues {
+            self.record(ScriptedCall::SendNow(id.to_string()))?;
+        }
+        Ok(self.queues)
+    }
+    fn withdraw_message(&self, id: &str) -> anyhow::Result<()> {
+        self.record(ScriptedCall::Withdraw(id.to_string()))
     }
     fn respond(&self, request: &PermissionRequest, decision: Decision) -> anyhow::Result<()> {
         self.record(ScriptedCall::Respond { request_id: request.id.clone(), decision })

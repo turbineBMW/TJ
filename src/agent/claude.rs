@@ -111,6 +111,9 @@ impl SessionOptions {
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+            // Each message from stdin is echoed when the model takes it in, so one sent during a
+            // turn shows in the conversation where Claude read it.
+            "--replay-user-messages",
             // Permission prompts come to us as `can_use_tool` control requests.
             "--permission-prompt-tool=stdio",
         ]
@@ -225,6 +228,27 @@ impl AgentSession for ClaudeSession {
             "parent_tool_use_id": null,
             "message": { "role": "user", "content": message_content(text, images) },
         }))
+    }
+
+    /// Claude Code queues it and takes it in after the tool calls under way; its echo carries
+    /// `id` back as the message's uuid.
+    fn queue_message(&self, id: &str, text: &str, images: &[super::PromptImage]) -> anyhow::Result<bool> {
+        self.write(&json!({
+            "type": "user",
+            "uuid": id,
+            "parent_tool_use_id": null,
+            "message": { "role": "user", "content": message_content(text, images) },
+        }))?;
+        Ok(true)
+    }
+
+    fn send_now(&self, id: &str) -> anyhow::Result<bool> {
+        self.control("interrupt", json!({ "send_now": true, "message_uuid": id }))?;
+        Ok(true)
+    }
+
+    fn withdraw_message(&self, id: &str) -> anyhow::Result<()> {
+        self.control("cancel_async_message", json!({ "message_uuid": id }))
     }
 
     fn respond(&self, request: &PermissionRequest, decision: Decision) -> anyhow::Result<()> {
@@ -653,6 +677,11 @@ impl Parser {
                 }
                 events
             }
+            // The echo of a message from stdin: the model has taken it in.
+            Some("user") if m.get("isReplay").and_then(Value::as_bool) == Some(true) => match str_at(m, "uuid") {
+                Some(id) => vec![AgentEvent::MessageTaken { id }],
+                None => Vec::new(),
+            },
             Some("user") if !from_subagent => blocks(m)
                 .filter(|b| b["type"] == "tool_result")
                 .filter_map(|b| {
@@ -665,6 +694,13 @@ impl Parser {
                     })
                 })
                 .collect(),
+            // A queued message that will never reach the model. Messages already taken in end
+            // `cancelled` too when their turn is stopped; the thread only listens for waiting ones.
+            Some("command_lifecycle")
+                if matches!(str_at(m, "state").as_deref(), Some("cancelled" | "discarded" | "refused")) =>
+            {
+                str_at(m, "command_uuid").map(|id| AgentEvent::MessageDropped { id }).into_iter().collect()
+            }
             Some("rate_limit_event") => {
                 let windows = m["rate_limit_info"]["unifiedWindows"]
                     .as_object()
@@ -1601,6 +1637,32 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_message_is_reported_when_taken_in_or_let_go() {
+        let mut parser = Parser::default();
+        // As 2.1.332 echoes a message from stdin (with --replay-user-messages) when the model reads it.
+        let echo = r#"{"type":"user","message":{"role":"user","content":"Also: what is 2+2?"},"parent_tool_use_id":null,"uuid":"u2","timestamp":"2026-11-30T14:01:11.370Z","isReplay":true}"#;
+        assert_eq!(parser.parse_line(echo), [AgentEvent::MessageTaken { id: "u2".into() }]);
+        let lifecycle = |state: &str| {
+            format!(
+                r#"{{"type":"command_lifecycle","command_uuid":"u2","state":"{state}","uuid":"x","session_id":"s"}}"#
+            )
+        };
+        for state in ["queued", "started", "completed"] {
+            assert!(parser.parse_line(&lifecycle(state)).is_empty(), "{state}");
+        }
+        for state in ["cancelled", "discarded", "refused"] {
+            assert_eq!(
+                parser.parse_line(&lifecycle(state)),
+                [AgentEvent::MessageDropped { id: "u2".into() }],
+                "{state}"
+            );
+        }
+        // Claude Code's own note on a stopped turn is no echo.
+        let note = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]},"parent_tool_use_id":null,"uuid":"n"}"#;
+        assert!(parser.parse_line(note).is_empty());
+    }
+
+    #[test]
     fn ansi_is_stripped_from_reasons() {
         assert_eq!(strip_ansi("\x1b[1mbold\x1b[0m path"), "bold path");
     }
@@ -1622,6 +1684,81 @@ mod tests {
             }
         }
         (session, text)
+    }
+
+    /// A message sent during a turn is taken in after the tool call under way (its echo comes
+    /// between the call's result and the next reply), and Send now on another stops the turn
+    /// and starts one for it.
+    #[test]
+    #[ignore]
+    fn live_queued_messages_are_taken_in_and_sent_now() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("tj-live-queue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = SessionOptions {
+            cwd: dir.clone(),
+            model: Some("haiku".into()),
+            permission_mode: PermissionMode::FullAccess,
+            ..Default::default()
+        };
+        let (session, events) = ClaudeSession::spawn(&options).unwrap();
+        let next = |until: Instant| {
+            let wait = until.saturating_duration_since(Instant::now());
+            smol::block_on(async {
+                smol::future::or(async { events.recv().await.ok() }, async {
+                    smol::Timer::after(wait).await;
+                    None
+                })
+                .await
+            })
+        };
+        session.send_prompt("Run `sleep 5; echo one` with the Bash tool, then reply with only the word done.").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut seen = Vec::new();
+        let mut queued = false;
+        while let Some(event) = next(deadline) {
+            match event {
+                AgentEvent::ToolStarted { .. } if !queued => {
+                    queued = true;
+                    assert!(session.queue_message("first", "Also: what is 2+2? One word.", &[]).unwrap());
+                    seen.push("tool");
+                }
+                AgentEvent::ToolFinished { .. } => seen.push("result"),
+                AgentEvent::MessageTaken { id } if id == "first" => seen.push("taken"),
+                AgentEvent::TurnFinished { .. } => break,
+                AgentEvent::Exited { stderr, .. } => panic!("claude exited: {stderr}"),
+                _ => {}
+            }
+        }
+        assert_eq!(seen, ["tool", "result", "taken"], "taken in after the call it was sent during");
+
+        session
+            .send_prompt("Run `sleep 20; echo two` with the Bash tool, then reply with only the word done.")
+            .unwrap();
+        let mut sent_now = false;
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while let Some(event) = next(deadline) {
+            match event {
+                AgentEvent::ToolStarted { .. } if !sent_now => {
+                    sent_now = true;
+                    session.queue_message("second", "Never mind. Reply with only the word pear.", &[]).unwrap();
+                    std::thread::sleep(Duration::from_millis(500));
+                    assert!(session.send_now("second").unwrap());
+                }
+                AgentEvent::TurnFinished { is_error, .. } => {
+                    seen.push(if is_error { "stopped" } else { "finished" });
+                    if !is_error {
+                        break;
+                    }
+                }
+                AgentEvent::MessageTaken { id } if id == "second" => seen.push("taken"),
+                AgentEvent::Exited { stderr, .. } => panic!("claude exited: {stderr}"),
+                _ => {}
+            }
+        }
+        assert!(seen.ends_with(&["taken", "finished"]), "{seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A real AskUserQuestion, answered through TJ's own answer format.
