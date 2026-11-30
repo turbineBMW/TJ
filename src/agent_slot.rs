@@ -20,6 +20,11 @@ use crate::thread::ThreadView;
 /// How wide the status column is: as wide as the sidebar, so the two sides match.
 pub const STATUS_WIDTH: f32 = crate::workspace::SIDEBAR_WIDTH;
 
+/// How many changed files show at once; the list scrolls through the rest.
+const CHANGES_SHOWN: f32 = 10.;
+/// A changed file's row height, in rems: room for a line of small text and a little air.
+const CHANGE_ROW: f32 = 1.75;
+
 pub enum AgentSlotEvent {
     /// Open the review, scrolled to this file if given.
     OpenReview(Option<String>),
@@ -462,7 +467,8 @@ impl AgentSlot {
                 .test_support()
                 .gap_2()
                 .px_3()
-                .py_0p5()
+                .h(rems(CHANGE_ROW))
+                .flex_none()
                 .cursor_pointer()
                 // One more layer of the card's colour.
                 .hover(|el| el.bg(card))
@@ -503,7 +509,17 @@ impl AgentSlot {
                             .child(div().text_color(deleted).child(format!("−{}", model.changes.deletions()))),
                     ),
                 )
-                .child(div().id("changes-list").pb_1().overflow_y_scroll().children(rows))
+                // Ten files show; the rest are a scroll away.
+                .child(
+                    div()
+                        .id("changes-list")
+                        .test_support()
+                        .pb_1()
+                        .min_h_0()
+                        .max_h(rems(CHANGE_ROW * CHANGES_SHOWN + 0.25))
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
                 .when(model.changes.files.len() > 1, |el| {
                     el.child(
                         h_flex().px_3().pb_1().child(

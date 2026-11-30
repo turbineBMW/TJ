@@ -4247,6 +4247,40 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_changed_files_list_shows_ten_and_scrolls_through_the_rest(cx: &mut TestAppContext) {
+        let (window, workspace, _, project) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        assert!(
+            std::process::Command::new("git").arg("-C").arg(&project).args(["init", "-q"]).status().unwrap().success()
+        );
+        for ix in 0..12 {
+            std::fs::write(project.join(format!("file-{ix:02}.md")), "new\n").unwrap();
+        }
+        let changes = workspace.update(cx, |w, cx| w.project_changes(cx).unwrap());
+        cx.run_until_parked();
+        for _ in 0..200 {
+            if changes.read_with(cx, |c, _| c.changes.files.len() == 12) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        assert_eq!(changes.read_with(cx, |c, _| c.changes.files.len()), 12);
+        let bounds_of = |cx: &mut VisualTestContext, id: &'static str| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.try_find(SharedString::from(id)).map(|el| el.bounds())
+            })
+        };
+        let row = bounds_of(cx, "change-0").expect("the first file shows").size.height;
+        let list = bounds_of(cx, "changes-list").expect("the list shows").size.height;
+        // Ten rows and the list's bottom padding: the other two are a scroll away.
+        assert!(list > row * 10.0 && list < row * 10.5, "list {list:?} is ten rows of {row:?}");
+        let last = bounds_of(cx, "change-11").expect("every file is in the list");
+        assert!(last.origin.y > bounds_of(cx, "changes-list").unwrap().bottom(), "the last file is below the fold");
+    }
+
+    #[gpui_kit::test]
     fn line_comments_on_the_review_go_to_the_agents_prompt_box(cx: &mut TestAppContext) {
         use gpui_kit::component::diff::{DiffLineRange, DiffSide};
         let (window, workspace, _, project) = open(cx);
