@@ -5,6 +5,7 @@
 //! drawn for any reply that ends with the section, so one written because of a CLAUDE.md rule
 //! gets it too.
 
+use chrono::{DateTime, Datelike as _, Local};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
@@ -167,11 +168,23 @@ fn labelled(line: &str) -> Option<(Kind, &str)> {
 /// A reply's summary, drawn as a card under the rest of the reply.
 pub struct SummaryCard {
     items: Vec<(Kind, Entity<TextViewState>)>,
+    /// When the card first appeared, in Unix seconds. Transcripts saved before TJ kept this
+    /// have none, and their cards show no time.
+    at: Option<i64>,
 }
 
 impl SummaryCard {
     pub fn new() -> Self {
-        Self { items: Vec::new() }
+        Self { items: Vec::new(), at: None }
+    }
+
+    pub fn set_at(&mut self, at: i64) {
+        self.at = Some(at);
+    }
+
+    #[cfg(test)]
+    pub fn at(&self) -> Option<i64> {
+        self.at
     }
 
     /// Show these items, reusing the text views already made (the card is filled while the
@@ -204,7 +217,16 @@ impl SummaryCard {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(muted)
             .child(Icon::new(IconName::Target).xsmall())
-            .child("80/20");
+            .child("80/20")
+            .when_some(self.at.and_then(|at| DateTime::from_timestamp(at, 0)), |el, at| {
+                let at = at.with_timezone(&Local);
+                el.child(div().flex_1()).child(
+                    div()
+                        .font_weight(FontWeight::NORMAL)
+                        .child(stamp(at, Local::now()))
+                        .debug_selector(|| "summary-time".into()),
+                )
+            });
         v_flex()
             .w_full()
             .debug_selector(|| "summary-card".into())
@@ -239,9 +261,22 @@ impl SummaryCard {
     }
 }
 
+/// A card's time: the time alone today, with the date on other days, and the year too in other
+/// years.
+fn stamp(at: DateTime<Local>, now: DateTime<Local>) -> String {
+    let format = if at.date_naive() == now.date_naive() {
+        "%-I:%M %p"
+    } else if at.year() == now.year() {
+        "%b %-d, %-I:%M %p"
+    } else {
+        "%b %-d, %Y, %-I:%M %p"
+    };
+    at.format(format).to_string()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Item, Kind, labelled, parse, split};
+    use super::{Item, Kind, labelled, parse, split, stamp};
 
     const REPLY: &str = "Plan below.\n\nMore detail.\n\n---\n\n## 80/20\n\n✅ Result: **Plan ready**; no code \
 changed yet.\n❓ Decide:\n1. **Go ahead with the plan?**\n2. **Copy entries always?**\n⚠️ **Watch out:** the \
@@ -278,5 +313,14 @@ migration is slow.\n🔀 Git: nothing changed.\n";
         assert_eq!(items[1], Item { kind: Kind::Result, text: "built".into() });
         assert_eq!(items[2], Item { kind: Kind::Next, text: "**run it**".into() });
         assert!(labelled("Results are in: fine").is_none(), "a word that only starts with a label");
+    }
+
+    #[test]
+    fn the_time_gains_a_date_once_it_is_not_today() {
+        use chrono::{Local, TimeZone as _};
+        let at = Local.with_ymd_and_hms(2026, 11, 30, 15, 4, 0).unwrap();
+        assert_eq!(stamp(at, at + chrono::Duration::hours(2)), "3:04 PM");
+        assert_eq!(stamp(at, Local.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap()), "Nov 30, 3:04 PM");
+        assert_eq!(stamp(at, Local.with_ymd_and_hms(2027, 1, 2, 9, 0, 0).unwrap()), "Nov 30, 2026, 3:04 PM");
     }
 }
