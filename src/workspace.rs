@@ -2576,14 +2576,13 @@ impl Workspace {
             (theme.sidebar_foreground.opacity(0.6), theme.sidebar_accent, theme.sidebar_foreground);
         let (waiting, done, stopped) = (theme.primary, theme.success, theme.danger);
         // Floating over the content, the sidebar paints opaque so text behind it doesn't bleed through.
-        let alpha = if overlay { 1.0 } else { cx.try_global::<Settings>().map(Settings::sidebar_alpha).unwrap_or(1.0) };
+        let alpha = if overlay { 1.0 } else { crate::settings::sidebar_alpha(cx) };
         let sidebar_bg = theme.sidebar.opacity(alpha);
         // The selected thread is tinted like selected text, with the theme's accent. A hovered row
         // is a faint card like the status column's sections; on a light theme a card reads
         // lighter than a see-through frame, so it is shaded with the ink instead.
         let selected_bg = theme.selection;
-        let card_alpha =
-            if overlay { 0.5 } else { cx.try_global::<Settings>().map(Settings::card_alpha).unwrap_or(0.5) };
+        let card_alpha = if overlay { 0.5 } else { crate::settings::card_alpha(cx) };
         let hover_bg = if theme.is_dark() { accent_bg.opacity(card_alpha * 0.6) } else { fg.opacity(0.06) };
         let active = self.active.clone();
 
@@ -3313,9 +3312,9 @@ impl Render for Workspace {
         // Around the content is the window's frame, like a browser's: the sidebar's colour,
         // see-through with it. The top bar is part of it, with the tabs floating on it, and the
         // content below is the theme's own background.
-        let alpha = cx.try_global::<Settings>().map(Settings::sidebar_alpha).unwrap_or(1.0);
+        let alpha = crate::settings::sidebar_alpha(cx);
         let frame = theme.sidebar.opacity(alpha);
-        let card_alpha = cx.try_global::<Settings>().map(Settings::card_alpha).unwrap_or(0.5);
+        let card_alpha = crate::settings::card_alpha(cx);
         let card = theme.sidebar_accent.opacity(card_alpha);
         let overlay_card = theme.sidebar_accent.opacity(0.5);
 
@@ -4629,7 +4628,7 @@ mod tests {
         });
         let settings = cx.update(|_, cx| cx.global::<crate::settings::Settings>().clone());
         assert!(settings.transparent_sidebar);
-        assert_eq!(settings.sidebar_alpha(), 0.8);
+        assert_eq!(settings.sidebar_alpha(false), 0.8);
         assert_eq!(crate::settings::Settings::load(&paths), settings, "the change was saved");
     }
 

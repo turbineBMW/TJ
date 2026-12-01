@@ -32,6 +32,7 @@ mod notes_view;
 mod omarchy;
 mod overview;
 mod panes;
+mod power_profile;
 mod project_image;
 mod prs_view;
 mod sample;
@@ -156,6 +157,8 @@ fn main() {
         cx.set_global(settings);
         omarchy::apply(cx, follow);
         omarchy::watch(cx);
+        // Draw the sidebar opaque while the system is in power-saver.
+        power_profile::watch(cx);
         // After the settings: the app shortcuts take their keys from them.
         keymap::init(cx);
 
