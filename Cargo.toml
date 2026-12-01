@@ -17,6 +17,8 @@ material-colors = "0.5"
 # Both already built for alacritty_terminal and image: the PTY wrapper's poll types, and
 # zlib for compressed kitty images.
 miniz_oxide = "0.8"
+# Already built for gpui (same features); TJ uses it to watch notes and theme files without polling.
+notify = "8"
 polling = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

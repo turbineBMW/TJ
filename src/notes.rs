@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use gpui_kit::{Context, Task};
+use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
 use serde::{Deserialize, Serialize};
 
 use crate::tracked::TrackedPr;
@@ -441,8 +441,71 @@ pub fn prompts_in(transcript: &Path) -> Option<usize> {
     (count > 0).then_some(count)
 }
 
-/// How often the notes folder is checked for changes made outside this window.
-const POLL: Duration = Duration::from_millis(1500);
+/// Brief settle delay after a filesystem notification so atomic write+rename finishes before reading.
+const WATCH_COALESCE: Duration = Duration::from_millis(50);
+/// Fallback poll interval if OS file watching (`inotify`) cannot be initialized.
+const FALLBACK_POLL: Duration = Duration::from_secs(10);
+
+struct ScanResult {
+    seen: HashMap<String, SystemTime>,
+    updated: Vec<(String, Notebook)>,
+}
+
+/// Read only the notes files in `dir` whose modification time differs from `prev_stamps`.
+fn scan_changes(dir: &Path, prev_stamps: &HashMap<String, SystemTime>) -> ScanResult {
+    let mut seen: HashMap<String, SystemTime> = HashMap::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+            let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
+            seen.insert(id, modified);
+        }
+    }
+    let mut updated = Vec::new();
+    for (id, modified) in &seen {
+        if prev_stamps.get(id) != Some(modified)
+            && let Some(book) = load(&dir.join(format!("{id}.json")))
+        {
+            updated.push((id.clone(), book));
+        }
+    }
+    ScanResult { seen, updated }
+}
+
+/// Watch `dir` for external file changes with OS notifications (`inotify` on Linux).
+fn watch_dir(dir: &Path) -> notify::Result<(notify::RecommendedWatcher, smol::channel::Receiver<()>)> {
+    use notify::{EventKind, RecursiveMode, Watcher as _};
+    let (tx, rx) = smol::channel::bounded(1);
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(event) = res
+            && !matches!(event.kind, EventKind::Access(_))
+        {
+            let _ = tx.try_send(());
+        }
+    })?;
+    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    Ok((watcher, rx))
+}
+
+/// Run [`scan_changes`] off the UI thread and apply any diff to `NotesStore`.
+/// Returns `false` if the store has been dropped.
+async fn rescan_in_background(this: &WeakEntity<NotesStore>, dir: &Path, cx: &mut AsyncApp) -> bool {
+    let Ok(stamps) = this.read_with(cx, |s: &NotesStore, _| s.stamps.clone()) else {
+        return false;
+    };
+    let dir = dir.to_path_buf();
+    let scan = cx.background_executor().spawn(async move { scan_changes(&dir, &stamps) }).await;
+    this.update(cx, |s: &mut NotesStore, cx| {
+        if s.apply_scan(scan) {
+            cx.notify();
+        }
+    })
+    .is_ok()
+}
 
 /// Every project's notes, kept in step with the files.
 pub struct NotesStore {
@@ -451,59 +514,72 @@ pub struct NotesStore {
     stamps: HashMap<String, SystemTime>,
     /// The last problem reading or writing a notes file.
     pub error: Option<String>,
+    _watcher: Option<notify::RecommendedWatcher>,
     _poll: Option<Task<()>>,
 }
 
 impl NotesStore {
     pub fn new(data_dir: &Path, cx: &mut Context<Self>) -> Self {
-        let mut this =
-            Self { dir: notes_dir(data_dir), books: HashMap::new(), stamps: HashMap::new(), error: None, _poll: None };
+        let dir = notes_dir(data_dir);
+        let mut this = Self {
+            dir: dir.clone(),
+            books: HashMap::new(),
+            stamps: HashMap::new(),
+            error: None,
+            _watcher: None,
+            _poll: None,
+        };
         this.rescan();
-        this._poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(POLL).await;
-                let rescanned = this.update(cx, |s: &mut NotesStore, cx| {
-                    if s.rescan() {
-                        cx.notify();
-                    }
-                });
-                if rescanned.is_err() {
-                    break;
+        // OS watcher threads wake tasks from outside GPUI's test scheduler, so skip them in tests.
+        if !cfg!(test) {
+            let _ = fs::create_dir_all(&dir);
+            match watch_dir(&dir) {
+                Ok((watcher, rx)) => {
+                    this._watcher = Some(watcher);
+                    this._poll = Some(cx.spawn(async move |this, cx| {
+                        while rx.recv().await.is_ok() {
+                            cx.background_executor().timer(WATCH_COALESCE).await;
+                            while rx.try_recv().is_ok() {}
+                            if !rescan_in_background(&this, &dir, cx).await {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(err) => {
+                    eprintln!("tj: could not watch {}: {err}; falling back to polling", dir.display());
+                    this._poll = Some(cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor().timer(FALLBACK_POLL).await;
+                            if !rescan_in_background(&this, &dir, cx).await {
+                                break;
+                            }
+                        }
+                    }));
                 }
             }
-        }));
+        }
         this
     }
 
     /// Read the files that changed since the last look. True if anything did.
     fn rescan(&mut self) -> bool {
-        let mut seen: HashMap<String, SystemTime> = HashMap::new();
-        if let Ok(entries) = fs::read_dir(&self.dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
-                let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
-                seen.insert(id, modified);
-            }
-        }
+        let scan = scan_changes(&self.dir, &self.stamps);
+        self.apply_scan(scan)
+    }
+
+    fn apply_scan(&mut self, scan: ScanResult) -> bool {
         let mut changed = false;
-        for (id, modified) in &seen {
-            if self.stamps.get(id) != Some(modified) {
-                if let Some(book) = load(&self.dir.join(format!("{id}.json"))) {
-                    self.books.insert(id.clone(), book);
-                }
-                changed = true;
-            }
+        for (id, book) in scan.updated {
+            self.books.insert(id, book);
+            changed = true;
         }
-        let gone: Vec<String> = self.books.keys().filter(|id| !seen.contains_key(*id)).cloned().collect();
+        let gone: Vec<String> = self.books.keys().filter(|id| !scan.seen.contains_key(*id)).cloned().collect();
         for id in gone {
             self.books.remove(&id);
             changed = true;
         }
-        self.stamps = seen;
+        self.stamps = scan.seen;
         changed
     }
 
@@ -676,5 +752,26 @@ mod tests {
         let md = book.to_markdown();
         assert!(md.find("#2 New").unwrap() < md.find("#1 Old").unwrap());
         assert!(md.contains("(bug)") && md.contains("Details"));
+    }
+
+    #[test]
+    fn watch_dir_notifies_on_external_writes_and_scan_reloads_only_changed_files() {
+        let dir = temp_dir("watch");
+        let (_watcher, rx) = watch_dir(&dir).expect("inotify watcher");
+        let path = dir.join("p1.json");
+        update(&path, "proj", Path::new("/p"), |b| b.add(NewNote { title: "First".into(), ..Default::default() }))
+            .unwrap();
+        smol::block_on(async {
+            let received = smol::future::race(async { rx.recv().await.is_ok() }, async {
+                smol::Timer::after(Duration::from_secs(2)).await;
+                false
+            })
+            .await;
+            assert!(received, "watcher should signal when a notes file is written");
+        });
+        let first = scan_changes(&dir, &HashMap::new());
+        assert_eq!(first.updated.len(), 1);
+        let second = scan_changes(&dir, &first.seen);
+        assert!(second.updated.is_empty(), "unchanged files should not be reloaded");
     }
 }

@@ -7222,6 +7222,7 @@ dependencies = [
  "image",
  "material-colors",
  "miniz_oxide 0.8.9",
+ "notify",
  "polling",
  "resvg 0.46.0",
  "serde",

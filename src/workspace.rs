@@ -231,6 +231,8 @@ pub struct Workspace {
     sidebar_menu: Option<Subscription>,
     /// The window has the keyboard, so a thread on screen is being looked at.
     window_active: bool,
+    /// Whether the platform window is currently set to transparent (tracks `Settings::draws_transparent`, so power-saver turns it opaque).
+    window_transparent: bool,
     _subscriptions: Vec<Subscription>,
     /// Checks every minute for Claude processes idle long enough to stop.
     _idle_check: Option<Task<()>>,
@@ -325,6 +327,9 @@ impl Workspace {
             hover_close_task: None,
             sidebar_menu: None,
             window_active: window.is_window_active(),
+            window_transparent: cx
+                .try_global::<Settings>()
+                .is_some_and(|s| s.draws_transparent(crate::power_profile::power_saver(cx))),
             _subscriptions: vec![notes_observer],
             _idle_check: None,
             _dirty_check: None,
@@ -907,6 +912,7 @@ impl Workspace {
             panes.update(cx, |p, cx| p.show_thread(&id, view, window, cx));
         }
         self.save();
+        self.sync_github_polling(cx);
         self.maybe_refresh_active_usage(cx);
         cx.notify();
     }
@@ -951,6 +957,7 @@ impl Workspace {
             this.mark_shown_seen(cx);
             // Back in focus, the project on screen is lively again: bring its count up to date.
             this.check_dirty(cx);
+            this.sync_github_polling(cx);
             if this.window_active {
                 this.maybe_refresh_active_usage(cx);
             }
@@ -1255,7 +1262,10 @@ impl Workspace {
         let next = candidates(true).or_else(|| candidates(false));
         match next {
             Some(id) => self.open_thread(&id, window, cx),
-            None => self.state.selected_thread = None,
+            None => {
+                self.state.selected_thread = None;
+                self.sync_github_polling(cx);
+            }
         }
     }
 
@@ -2235,7 +2245,26 @@ impl Workspace {
         if let Some(panes) = self.project_panes(&project_id, None, window, cx) {
             panes.update(cx, |p, cx| p.show_github(window, cx));
         }
+        self.sync_github_polling(cx);
         cx.notify();
+    }
+
+    /// Keep only the GitHub tab currently on screen in a focused window polling git and GitHub.
+    fn sync_github_polling(&self, cx: &mut App) {
+        let shown = self
+            .window_active
+            .then(|| {
+                let project = self.active_project_id()?;
+                let panes = self.panes.get(&project)?;
+                panes.read(cx).shows_github().then_some(project)
+            })
+            .flatten();
+        for (id, github) in &self.githubs {
+            let visible = shown.as_deref() == Some(id.as_str());
+            if github.read(cx).is_visible() != visible {
+                github.update(cx, |g, cx| g.set_visible(visible, cx));
+            }
+        }
     }
 
     /// Show the project's notes tab.
@@ -2512,6 +2541,7 @@ impl Workspace {
                     this.active = Some(thread.clone());
                     this.state.selected_thread = this.active.clone();
                     this.mark_shown_seen(cx);
+                    this.sync_github_polling(cx);
                     this.save();
                     cx.notify();
                 }
@@ -2531,7 +2561,10 @@ impl Workspace {
             }
         }));
         self._subscriptions.push(cx.observe(&changes, |_, _, cx| cx.notify()));
-        self._subscriptions.push(cx.observe(&panes, |_, _, cx| cx.notify()));
+        self._subscriptions.push(cx.observe(&panes, |this, _, cx| {
+            this.sync_github_polling(cx);
+            cx.notify();
+        }));
         if let (Some(text), Some(term)) = (self.type_text.take(), panes.read(cx).any_terminal()) {
             term.update(cx, |t, _| t.type_text(&text.replace("\\r", "\r")));
         }
@@ -3305,6 +3338,16 @@ fn clear_stale_client_inset(window: &mut Window) {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         clear_stale_client_inset(window);
+        let transparent =
+            cx.try_global::<Settings>().is_some_and(|s| s.draws_transparent(crate::power_profile::power_saver(cx)));
+        if transparent != self.window_transparent {
+            self.window_transparent = transparent;
+            window.set_background_appearance(if transparent {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            });
+        }
         crate::caret::begin_frame(cx);
         let panes = self.active_project().and_then(|p| self.panes.get(&p.id)).cloned();
         let theme = cx.theme();
@@ -4157,6 +4200,39 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn github_polling_runs_only_while_visible_in_an_active_window(cx: &mut TestAppContext) {
+        let (window, workspace, _, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            w.window_active = true;
+            w.open_github(window, cx);
+        });
+        let github = workspace.read_with(cx, |w, _| w.githubs.values().next().cloned().unwrap());
+        github.update(cx, |g, cx| {
+            g.pretend_ready(cx);
+            g.set_visible(false, cx);
+        });
+        workspace.update(cx, |w, cx| w.sync_github_polling(cx));
+        assert!(github.read_with(cx, |g, _| g.is_polling()), "polls while visible in an active window");
+
+        workspace.update(cx, |w, cx| {
+            w.window_active = false;
+            w.sync_github_polling(cx);
+        });
+        assert!(!github.read_with(cx, |g, _| g.is_polling()), "stops when window is unfocused");
+
+        workspace.update(cx, |w, cx| {
+            w.window_active = true;
+            w.sync_github_polling(cx);
+        });
+        assert!(github.read_with(cx, |g, _| g.is_polling()), "resumes when window regains focus");
+
+        let thread_id = workspace.read_with(cx, |w, _| w.active.clone().unwrap());
+        workspace.update_in(cx, |w, window, cx| w.open_thread(&thread_id, window, cx));
+        assert!(!github.read_with(cx, |g, _| g.is_polling()), "stops when another tab is active");
+    }
+
+    #[gpui_kit::test]
     fn other_repos_waits_under_the_github_menu_until_something_is_tracked(cx: &mut TestAppContext) {
         let (window, workspace, _paths, _project) = open_quiet(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
@@ -4611,9 +4687,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn the_settings_modal_turns_on_the_transparent_sidebar_and_saves_it(cx: &mut TestAppContext) {
-        let (window, _workspace, paths, _) = open(cx);
+        let (window, workspace, paths, _) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         cx.update(|_, cx| cx.set_global(crate::settings::Settings::default()));
+        assert!(!workspace.read_with(cx, |w, _| w.window_transparent), "starts opaque by default");
         cx.update(|window, cx| {
             window.render_frame(cx);
             window.click(SharedString::from("settings-button"), cx);
@@ -4626,8 +4703,10 @@ mod tests {
             window.render_frame(cx);
             window.click(SharedString::from("transparent-sidebar"), cx);
         });
+        cx.update(|window, cx| window.render_frame(cx));
         let settings = cx.update(|_, cx| cx.global::<crate::settings::Settings>().clone());
         assert!(settings.transparent_sidebar);
+        assert!(workspace.read_with(cx, |w, _| w.window_transparent), "switches window surface to transparent");
         assert_eq!(settings.sidebar_alpha(false), 0.8);
         assert_eq!(crate::settings::Settings::load(&paths), settings, "the change was saved");
     }

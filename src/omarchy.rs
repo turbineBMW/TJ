@@ -652,27 +652,114 @@ pub fn apply(cx: &mut gpui_kit::App, follow: bool) {
     cx.refresh_windows();
 }
 
-/// Re-apply the theme whenever Omarchy switches it (checked every two seconds).
+/// Brief settle delay after a theme directory notification before reading the new theme.
+const WATCH_COALESCE: std::time::Duration = std::time::Duration::from_millis(100);
+/// Fallback poll interval if OS file watching (`inotify`) cannot be initialized.
+const FALLBACK_POLL: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn resolved_theme_dir(home: &Path) -> Option<PathBuf> {
+    let target = fs::canonicalize(theme_dir(home)).ok()?;
+    target.is_dir().then_some(target)
+}
+
+/// Re-apply the theme whenever Omarchy switches it, watched via OS file notifications (`inotify`)
+/// so TJ wakes zero times while idle.
 pub fn watch(cx: &mut gpui_kit::App) {
+    use notify::{EventKind, RecursiveMode, Watcher as _};
+    if cfg!(test) {
+        return;
+    }
     let home = crate::store::home_dir();
+    let state = state_dir(&home);
+    if !state.is_dir() {
+        return;
+    }
     let mut last = stamp(&home);
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
-            let now = stamp(&home);
-            if now == last {
-                continue;
-            }
-            last = now;
-            cx.update(|cx| {
-                let follow = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.follow_omarchy_theme);
-                if follow {
-                    apply(cx, true);
-                }
-            });
+    let (tx, rx) = smol::channel::bounded::<()>(1);
+    let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(event) = res
+            && !matches!(event.kind, EventKind::Access(_))
+        {
+            let _ = tx.try_send(());
         }
     })
-    .detach();
+    .and_then(|mut watcher| {
+        watcher.watch(&state, RecursiveMode::NonRecursive)?;
+        let watched_theme = resolved_theme_dir(&home)
+            .filter(|dir| dir != &state && watcher.watch(dir, RecursiveMode::NonRecursive).is_ok());
+        Ok((watcher, watched_theme))
+    });
+
+    match watcher {
+        Ok((mut watcher, mut watched_theme)) => {
+            cx.spawn(async move |cx| {
+                while rx.recv().await.is_ok() {
+                    cx.background_executor().timer(WATCH_COALESCE).await;
+                    while rx.try_recv().is_ok() {}
+                    let follow = cx.update(|cx| {
+                        cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.follow_omarchy_theme)
+                    });
+                    if !follow {
+                        continue;
+                    }
+                    let check_home = home.clone();
+                    let now = cx.background_executor().spawn(async move { stamp(&check_home) }).await;
+                    if now == last {
+                        continue;
+                    }
+                    last = now;
+                    // Follow symlink swaps if the active theme directory moved to a new target.
+                    let next_theme = resolved_theme_dir(&home).filter(|dir| dir != &state);
+                    if next_theme != watched_theme {
+                        if let Some(old) = watched_theme.take() {
+                            let _ = watcher.unwatch(&old);
+                        }
+                        if let Some(dir) = next_theme
+                            && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+                        {
+                            watched_theme = Some(dir);
+                        }
+                    }
+                    cx.update(|cx| {
+                        let follow =
+                            cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.follow_omarchy_theme);
+                        if follow {
+                            apply(cx, true);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+        Err(err) => {
+            eprintln!("tj: could not watch {}: {err}; falling back to polling", state.display());
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(FALLBACK_POLL).await;
+                    let follow = cx.update(|cx| {
+                        cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.follow_omarchy_theme)
+                    });
+                    if !follow {
+                        continue;
+                    }
+                    let check_home = home.clone();
+                    let now = cx.background_executor().spawn(async move { stamp(&check_home) }).await;
+                    if now == last {
+                        continue;
+                    }
+                    last = now;
+                    cx.update(|cx| {
+                        let follow =
+                            cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.follow_omarchy_theme);
+                        if follow {
+                            apply(cx, true);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    }
 }
 
 #[cfg(test)]

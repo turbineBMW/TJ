@@ -891,6 +891,11 @@ impl Panes {
         matches!(self.active_view(), Some(View::Notes(_)))
     }
 
+    /// Whether the active tab has the GitHub page on screen (in any split).
+    pub fn shows_github(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|tab| tab.root.find(&|v| matches!(v, View::GitHub(_))).is_some())
+    }
+
     #[cfg(test)]
     pub fn github_is_showing(&self) -> bool {
         matches!(self.active_view(), Some(View::GitHub(_)))
