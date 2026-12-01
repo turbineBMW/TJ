@@ -95,7 +95,7 @@ impl SettingsTab {
     /// The tab's rows, top to bottom.
     fn rows(self) -> Vec<RowKind> {
         match self {
-            SettingsTab::General => vec![RowKind::DefaultAccount, RowKind::EightyTwenty],
+            SettingsTab::General => vec![RowKind::DefaultAccount, RowKind::EightyTwenty, RowKind::UsageRefresh],
             SettingsTab::Models => (0..Job::ALL.len()).map(RowKind::Helper).collect(),
             SettingsTab::Appearance => {
                 vec![
@@ -122,6 +122,7 @@ impl SettingsTab {
 enum RowKind {
     DefaultAccount,
     EightyTwenty,
+    UsageRefresh,
     FollowTheme,
     UiFont,
     MonoFont,
@@ -382,6 +383,7 @@ impl SettingsView {
         match self.current() {
             Some(RowKind::DefaultAccount) => self.step_account(1, cx),
             Some(RowKind::EightyTwenty) => self.change(cx, |s| s.eighty_twenty = !s.eighty_twenty),
+            Some(RowKind::UsageRefresh) => self.step_usage_refresh(1, true, cx),
             Some(RowKind::FollowTheme) => self.change(cx, |s| s.follow_omarchy_theme = !s.follow_omarchy_theme),
             Some(RowKind::TransparentSidebar) => self.change(cx, |s| s.transparent_sidebar = !s.transparent_sidebar),
             Some(RowKind::UiFont) => self.open_fonts(FontKind::Ui, window, cx),
@@ -399,6 +401,7 @@ impl SettingsView {
         match self.current() {
             Some(RowKind::DefaultAccount) => self.step_account(step as isize, cx),
             Some(RowKind::EightyTwenty) => self.change(cx, |s| s.eighty_twenty = on),
+            Some(RowKind::UsageRefresh) => self.step_usage_refresh(step as isize, false, cx),
             Some(RowKind::FollowTheme) => self.change(cx, |s| s.follow_omarchy_theme = on),
             Some(RowKind::TransparentSidebar) => self.change(cx, |s| s.transparent_sidebar = on),
             Some(RowKind::UiFont) => self.step_font(FontKind::Ui, step as isize, cx),
@@ -441,6 +444,22 @@ impl SettingsView {
         let next = ids[(at + step).rem_euclid(ids.len() as isize) as usize].clone();
         workspace.update(cx, |w, cx| w.set_default_account(&next, cx));
         cx.notify();
+    }
+
+    fn step_usage_refresh(&mut self, step: isize, wrap: bool, cx: &mut Context<Self>) {
+        let current =
+            cx.try_global::<Settings>().map_or(Settings::DEFAULT_USAGE_REFRESH_MINUTES, |s| s.usage_refresh_minutes);
+        let choices = usage_refresh_choices(current);
+        let at = choices.iter().position(|&m| m == current).unwrap_or(0) as isize;
+        let next = if wrap {
+            (at + step).rem_euclid(choices.len() as isize) as usize
+        } else {
+            (at + step).clamp(0, choices.len() as isize - 1) as usize
+        };
+        let minutes = choices[next];
+        if minutes != current {
+            self.change(cx, |s| s.usage_refresh_minutes = minutes);
+        }
     }
 
     /// Move `job` to the previous or next model its menu offers.
@@ -717,6 +736,21 @@ impl SettingsView {
                 this.change(cx, |s| s.eighty_twenty = checked);
             }))
             .into_any_element();
+        let current_refresh =
+            cx.try_global::<Settings>().map_or(Settings::DEFAULT_USAGE_REFRESH_MINUTES, |s| s.usage_refresh_minutes);
+        let usage_refresh =
+            h_flex().gap_1().flex_wrap().children(usage_refresh_choices(current_refresh).into_iter().map(|minutes| {
+                let chosen = minutes == current_refresh;
+                Button::new(SharedString::from(format!("usage-refresh-{minutes}")))
+                    .small()
+                    .label(usage_refresh_label(minutes))
+                    .when(chosen, |b| b.primary())
+                    .when(!chosen, |b| b.ghost())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick(RowKind::UsageRefresh, cx);
+                        this.change(cx, |s| s.usage_refresh_minutes = minutes);
+                    }))
+            }));
         vec![
             self.row(
                 RowKind::DefaultAccount,
@@ -739,6 +773,14 @@ impl SettingsView {
                 "80/20 summaries",
                 Some("Claude ends finished work with its result, your next steps and any decision, shown as a card. New threads pick up a change.".into()),
                 eighty_twenty,
+                cx,
+            ),
+            self.row(
+                RowKind::UsageRefresh,
+                picked,
+                "Refresh usage",
+                Some("Automatically check an account's usage in the background once the saved reading is older than this. Off only refreshes during live turns or when you click ↻.".into()),
+                usage_refresh.into_any_element(),
                 cx,
             ),
         ]
@@ -1126,6 +1168,24 @@ impl SettingsView {
             )
             .child(div().flex_none().child(control))
             .into_any_element()
+    }
+}
+
+/// The preset refresh thresholds, plus `current` in sorted order if hand-edited in `settings.toml`.
+fn usage_refresh_choices(current: u32) -> Vec<u32> {
+    let mut choices = Settings::USAGE_REFRESH_CHOICES.to_vec();
+    if !choices.contains(&current) {
+        choices.push(current);
+        choices.sort_unstable();
+    }
+    choices
+}
+
+fn usage_refresh_label(minutes: u32) -> String {
+    match minutes {
+        0 => "Off".into(),
+        m if m % 60 == 0 => format!("{}h", m / 60),
+        m => format!("{m}m"),
     }
 }
 

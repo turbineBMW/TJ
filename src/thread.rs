@@ -2613,6 +2613,11 @@ impl ThreadView {
         self.current_text = None;
     }
 
+    /// Ask the thread's running agent process for a fresh usage snapshot, if one is live.
+    pub fn request_live_usage(&self) -> bool {
+        self.agent.as_ref().is_some_and(|agent| agent.request_usage().is_ok())
+    }
+
     #[cfg(test)]
     pub fn has_agent(&self) -> bool {
         self.agent.is_some()
@@ -2984,14 +2989,28 @@ impl ThreadView {
                     crate::usage::Usage::set_context_window(cx, model, window);
                 }
             }
-            AgentEvent::Usage { windows, complete } => crate::usage::Usage::update(cx, &self.usage_key(), |u| {
-                if complete {
-                    u.replace(windows);
-                } else {
-                    u.merge(windows);
+            AgentEvent::Usage { windows, complete } => {
+                if !self.replaying {
+                    let key = self.usage_key();
+                    let now = chrono::Utc::now().timestamp();
+                    crate::usage::Usage::update(cx, &key, |u| {
+                        if complete {
+                            u.replace(windows);
+                        } else {
+                            u.merge(windows);
+                        }
+                        u.updated_at = Some(now);
+                    });
+                    crate::usage::Usage::finish_refresh(cx, &key);
                 }
-            }),
-            AgentEvent::Plan(plan) => crate::usage::Usage::update(cx, &self.usage_key(), |u| u.plan = Some(plan)),
+            }
+            AgentEvent::Plan(plan) => {
+                if !self.replaying {
+                    let key = self.usage_key();
+                    crate::usage::Usage::update(cx, &key, |u| u.plan = Some(plan));
+                    crate::usage::Usage::finish_refresh(cx, &key);
+                }
+            }
             AgentEvent::CostEstimate(dollars) => self.cost_estimate += dollars,
             AgentEvent::TurnFinished { cost_usd, process_total_usd, duration_ms, is_error, error } => {
                 // Older transcripts kept the process's running total; a smaller one is a new
@@ -3080,6 +3099,7 @@ impl ThreadView {
             AgentEvent::Exited { code, stderr } => {
                 self.agent = None;
                 self._pump = None;
+                crate::usage::Usage::finish_refresh(cx, &self.usage_key());
                 self.end_orphaned_shells();
                 self.current_text = None;
                 // The turn it was on won't report its cost now; keep what it was estimated at.
