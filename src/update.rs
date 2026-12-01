@@ -20,13 +20,13 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::Dialog,
-    spinner::Spinner,
 };
 use gpui_kit::{TestSupportExt as _, *};
 use serde_json::Value;
 
 use crate::github::{self, Remote};
 use crate::terminal::{self, TerminalExited, TerminalView};
+use crate::working::Spinner;
 use crate::workspace::Workspace;
 
 /// Delay after startup before the first background update check.

@@ -14,7 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{App, Global, Task, Window, WindowId};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, Sizable, Size};
+use gpui_kit::{
+    App, Global, Hsla, IntoElement, RenderOnce, Styled as _, Task, Transformation, Window, WindowId, percentage,
+};
 
 /// How often the window is drawn again while something works.
 const STEPS_PER_SECOND: u32 = 12;
@@ -26,6 +30,8 @@ pub const SMALLEST: f32 = 0.7;
 const VERB_STEPS: u64 = 3 * STEPS_PER_SECOND as u64;
 /// Steps of rest between one wave through a verb and the next.
 const WAVE_REST: u64 = 6;
+/// How many steps a [`Spinner`] takes to turn once (one second).
+const SPIN_STEPS: u64 = STEPS_PER_SECOND as u64;
 
 /// Claude Code's spinner verbs (its built-in list, as of 2.1.331).
 pub const VERBS: &[&str] = &[
@@ -267,6 +273,51 @@ pub fn breath(step: u64) -> f32 {
     1.0 - (1.0 - SMALLEST) * depth
 }
 
+/// How far round a [`Spinner`] is at `step`, as a share of a turn.
+fn spin(step: u64) -> f32 {
+    (step % SPIN_STEPS) as f32 / SPIN_STEPS as f32
+}
+
+/// A loading spinner that turns a step at a time on the shared clock. Use it instead of
+/// gpui-component's `Spinner`, whose animation asks for a frame on every draw: one of those
+/// on screen had the whole window drawn at the display's rate for as long as it showed.
+#[derive(IntoElement)]
+pub struct Spinner {
+    size: Size,
+    color: Option<Hsla>,
+}
+
+impl Spinner {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self { size: Size::Medium, color: None }
+    }
+
+    pub fn color(mut self, color: Hsla) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+impl Sizable for Spinner {
+    fn with_size(mut self, size: impl Into<Size>) -> Self {
+        self.size = size.into();
+        self
+    }
+}
+
+impl RenderOnce for Spinner {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let turn = spin(tick(window, cx));
+        let icon = Icon::new(IconName::LoaderCircle).with_size(self.size);
+        let icon = match self.color {
+            Some(color) => icon.text_color(color),
+            None => icon,
+        };
+        icon.transform(Transformation::rotate(percentage(turn)))
+    }
+}
+
 /// A random seed for a turn's verbs.
 pub fn seed() -> u64 {
     std::collections::hash_map::RandomState::new().hash_one(Instant::now())
@@ -306,6 +357,14 @@ pub fn wave(steps: u64, letters: usize) -> impl Iterator<Item = f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spinner_turns_once_a_second_in_even_steps() {
+        assert_eq!(spin(0), 0.0);
+        assert_eq!(spin(3), 0.25);
+        assert_eq!(spin(SPIN_STEPS), 0.0);
+        assert_eq!(spin(SPIN_STEPS + 6), 0.5);
+    }
 
     #[test]
     fn a_breath_shrinks_for_a_second_and_grows_back() {

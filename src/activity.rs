@@ -16,13 +16,13 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     dialog::Dialog,
-    spinner::Spinner,
     text::{TextView, TextViewState},
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use crate::thread::ThreadView;
 use crate::tool_card::{self, ShellText};
+use crate::working::Spinner;
 
 /// The most of a background shell's output the dialog reads: the end of it.
 const TAIL_BYTES: u64 = 256 * 1024;

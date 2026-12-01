@@ -19,13 +19,13 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{Escape, Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
-    spinner::Spinner,
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use crate::notes::{Author, Notebook, NotesStore};
 use crate::notes_view::{ago, ago_long, pill_icon};
 use crate::tracked::{self, Checks, Forge, PrStatus, Review, TrackedPr};
+use crate::working::Spinner;
 use crate::workspace::Workspace;
 
 pub const CONTEXT: &str = "Prs";

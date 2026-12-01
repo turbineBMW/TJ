@@ -35,7 +35,6 @@ use gpui_kit::component::{
     diff::{Diff, DiffAnnotation, DiffFileStatus, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState},
     input::{InputEvent, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
-    spinner::Spinner,
     switch::Switch,
     text::TextView,
 };
@@ -46,6 +45,7 @@ use crate::github::{
     PullRequest, Remote, RepoInfo, ReviewEvent, RunFilter, RunState, WorkflowRun,
 };
 use crate::prs_view::PrsView;
+use crate::working::Spinner;
 
 pub const CONTEXT: &str = "GitHub";
 const LIST_WIDTH: f32 = 340.0;
