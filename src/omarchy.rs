@@ -342,6 +342,8 @@ impl Palette {
 /// `background` as its theme colour; Chrome takes its hue and builds Material "tonal spot"
 /// palettes from it (primary chroma 40, secondary 16, neutral 6), then picks tones from them
 /// for a themed window (`ui/color/sys_color_mixer.cc`, `AddThemedSysColorOverrides`).
+/// Achromatic seeds (`r == g == b`, such as `#000000` or `#121212`) carry no hue, so they
+/// keep chroma at 0 rather than tinting the chrome with HCT's degenerate 0° (red) hue.
 #[derive(Debug, PartialEq)]
 struct ChromeColors {
     /// The frame behind the tabs, and the tabs not on show (`kColorSysHeader`).
@@ -359,12 +361,13 @@ struct ChromeColors {
 fn chrome_colors(seed: &str, light: bool) -> Option<ChromeColors> {
     use material_colors::{color::Rgb, hct::Hct};
     let (r, g, b) = rgb(seed)?;
-    let hue = Hct::new(Rgb::new(r, g, b)).get_hue();
+    let achromatic = r == g && g == b;
+    let hue = if achromatic { 0.0 } else { Hct::new(Rgb::new(r, g, b)).get_hue() };
     let tone = |chroma: f64, tone: f64| {
         let c: Rgb = Hct::from(hue, chroma, tone).into();
         format!("#{:02x}{:02x}{:02x}", c.red, c.green, c.blue)
     };
-    let (primary, secondary, neutral) = (40.0, 16.0, 6.0);
+    let (primary, secondary, neutral) = if achromatic { (0.0, 0.0, 0.0) } else { (40.0, 16.0, 6.0) };
     Some(if light {
         // Surface4: the primary colour (tone 40) at 0x1E over the surface (neutral 99).
         let omnibox = mix(&tone(neutral, 99.0), &tone(primary, 40.0), f64::from(0x1E) / 255.0)?;
@@ -672,7 +675,7 @@ pub fn watch(cx: &mut gpui_kit::App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Palette, chrome_colors, contrast, hsl, luminance, terminal_from_alacritty};
+    use super::{Palette, chrome_colors, contrast, hsl, luminance, rgb, terminal_from_alacritty};
 
     const OSAKA_JADE: &str = r##"
 mode = "dark"
@@ -718,6 +721,27 @@ blue = "#509475"
         assert!(l(&light.base) > 0.9 && l(&light.header) < l(&light.base), "{light:?}");
         assert!(contrast(&light.on_surface, &light.base).unwrap() > 12.0, "{light:?}");
         assert!(chrome_colors("not a colour", false).is_none());
+    }
+
+    #[test]
+    fn achromatic_seeds_stay_neutral_in_chrome_colors() {
+        let assert_neutral = |hex: &str| {
+            let (r, g, b) = rgb(hex).unwrap();
+            assert_eq!((r, g), (g, b), "expected neutral grey, got {hex}");
+        };
+        let l = |c: &str| luminance(c).unwrap();
+
+        for (seed, light) in [("#000000", false), ("#121212", false), ("#282828", false), ("#ffffff", true)] {
+            let c = chrome_colors(seed, light).unwrap();
+            for colour in [&c.header, &c.base, &c.omnibox, &c.on_surface, &c.on_surface_secondary] {
+                assert_neutral(colour);
+            }
+            if light {
+                assert!(l(&c.header) < l(&c.base), "{c:?}");
+            } else {
+                assert!(l(&c.header) < l(&c.omnibox) && l(&c.omnibox) < l(&c.base), "{c:?}");
+            }
+        }
     }
 
     #[test]
