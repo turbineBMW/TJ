@@ -235,11 +235,12 @@ impl Palette {
     }
 
     /// The palette as a gpui-kit theme. The content is the theme's own background, as in its
-    /// terminal; around it the surfaces are Chrome's for the theme, as Omarchy themes Chromium
-    /// ([`chrome_colors`]): the frame (sidebar, top bar, tabs not on show), the tab on show,
-    /// and the address bar's colour for fields and cards. The rest follows Bubo's libadwaita
-    /// mapping: hairlines at the lowest opacity that still reads, and a light theme's
-    /// foreground turned into ink.
+    /// terminal, and the see-through frame (sidebar, top bar, status column) uses the theme's
+    /// `dark_background`, as in Bubo and Rustle, without Chrome's tonal-spot tint. Chrome's
+    /// surfaces ([`chrome_colors`]) colour the solid tabs, chips and fields: the tabs not on
+    /// show, the tab on show, and the address bar's colour for fields and cards. The rest follows
+    /// Bubo's libadwaita mapping: hairlines at the lowest opacity that still reads, and a light
+    /// theme's foreground turned into ink.
     fn theme_config(&self, name: &str, font_family: Option<&str>) -> ThemeConfig {
         let c = |key: &str, fallback: &str| self.get(key, fallback);
         let seed = c("background", "#1d1d20");
@@ -250,11 +251,12 @@ impl Palette {
         let fg = if self.light { ink(&fg, &bg) } else { fg };
         let accent = c("accent", "blue");
         let accent = if rgb(&accent).is_some() { accent } else { c("blue", "#3584e4") };
-        let chrome = window.as_ref().map_or_else(|| c("dark_background", "background"), |w| w.header.clone());
+        let sidebar = c("dark_background", "background");
+        let chrome = window.as_ref().map_or_else(|| sidebar.clone(), |w| w.header.clone());
         let raised = c("lighter_background", "background");
         let selection = c("selection", "background");
         let muted = c("muted", "dark_foreground");
-        let opacity = border_opacity(&fg, &[&bg, &chrome]);
+        let opacity = border_opacity(&fg, &[&bg, &sidebar, &chrome]);
         let tint = |base: &str, amount: f64| mix(base, &fg, amount).unwrap_or_else(|| base.to_string());
         let border = tint(&bg, opacity as f64 / 100.0);
         let field = window.as_ref().map_or_else(|| tint(&bg, 0.06), |w| w.omnibox.clone());
@@ -286,10 +288,10 @@ impl Palette {
         set("secondary.hover.background", tint(&field, 0.05));
         set("secondary.active.background", tint(&field, 0.09));
         set("secondary.foreground", fg.clone());
-        set("sidebar.background", chrome.clone());
+        set("sidebar.background", sidebar.clone());
         set("sidebar.foreground", fg.clone());
         set("sidebar.border", border.clone());
-        set("sidebar.accent.background", tint(&chrome, 0.10));
+        set("sidebar.accent.background", tint(&sidebar, 0.10));
         set("sidebar.accent.foreground", fg.clone());
         set("sidebar.primary.background", accent.clone());
         set("sidebar.primary.foreground", readable_on(&accent).into());
@@ -697,13 +699,28 @@ blue = "#509475"
         assert_eq!(config["font.family"], "Noto Sans");
         assert_eq!(colors["primary.background"], "#509475");
         assert_eq!(colors["selection.background"], "#5094754c");
-        // The content is the theme's background; the surfaces around it are Chrome's for it.
+        // The content is the theme's background and the see-through frame is its dark_background
+        // (derived a quarter of the way to black when omitted, as in Bubo and Rustle); the solid
+        // tabs and fields use Chrome's surfaces for the theme.
         let chrome = chrome_colors("#111c18", false).unwrap();
         assert_eq!(colors["background"], "#111c18");
+        assert_eq!(colors["sidebar.background"], "#0d1512");
         assert_eq!(colors["tab.active.background"], chrome.base.as_str());
-        assert_eq!(colors["sidebar.background"], chrome.header.as_str());
         assert_eq!(colors["tab.background"], chrome.header.as_str());
         assert_eq!(colors["secondary.background"], chrome.omnibox.as_str());
+    }
+
+    #[test]
+    fn transparent_frame_uses_dark_background_without_chrome_tint() {
+        let ethereal =
+            "mode = \"dark\"\nbackground = \"#060B1E\"\ndark_background = \"#040816\"\nforeground = \"#ffcead\"\n";
+        let palette = Palette::resolve(ethereal, false);
+        let config = serde_json::to_value(palette.theme_config("Ethereal", None)).unwrap();
+        let colors = &config["colors"];
+        let chrome = chrome_colors("#060B1E", false).unwrap();
+        assert_ne!(chrome.header, "#040816");
+        assert_eq!(colors["sidebar.background"], "#040816");
+        assert_eq!(colors["sidebar.accent.background"], super::mix("#040816", "#ffcead", 0.10).unwrap().as_str());
     }
 
     #[test]
