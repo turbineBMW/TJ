@@ -10,11 +10,12 @@ use std::{cell::Cell, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, spinner::Spinner};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 use serde_json::Value;
 
 use crate::highlight::{Highlighted, Palette};
+use crate::working::Spinner;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ToolStatus {
