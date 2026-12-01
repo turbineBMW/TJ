@@ -903,7 +903,7 @@ pub struct LocalStatus {
 }
 
 pub fn local_status(root: &Path) -> anyhow::Result<LocalStatus> {
-    Ok(parse_status(&git(root, None, &["status", "--porcelain=v2", "--branch"])?))
+    Ok(parse_status(&git(root, None, &["--no-optional-locks", "status", "--porcelain=v2", "--branch"])?))
 }
 
 pub fn parse_status(text: &str) -> LocalStatus {

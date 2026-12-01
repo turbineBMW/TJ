@@ -7222,6 +7222,7 @@ dependencies = [
  "image",
  "material-colors",
  "miniz_oxide 0.8.9",
+ "notify",
  "polling",
  "resvg 0.46.0",
  "serde",
@@ -7229,6 +7230,7 @@ dependencies = [
  "smol",
  "toml 0.9.12+spec-1.1.0",
  "uuid",
+ "zbus 5.19.0",
 ]
 
 [[package]]

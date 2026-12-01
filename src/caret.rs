@@ -9,7 +9,8 @@
 //! - **A click moves it:** no glide; it is drawn at its new place.
 //! - **Anything else moves it** (a terminal program, text set by the app): no glide, no fade.
 //! - **The blink is a fade:** on, then off, each change fading over the glide time. A key or a
-//!   click turns the caret on, fading in from however visible it was.
+//!   click turns the caret on, fading in from however visible it was. After ten seconds without
+//!   input, blinking pauses with the caret lit so an idle window stops waking.
 //!
 //! What never glides: a caret that moved because its view changed (the field moved, grew or
 //! scrolled; the terminal resized or scrolled back), one that wasn't drawn the frame before,
@@ -19,8 +20,8 @@
 //! To tell a key's move from the rest, the window's root reports keys and mouse buttons
 //! ([`watch`]) and each draw ([`begin_frame`]); every caret drawn in a frame reads the same time.
 //!
-//! Text fields keep gpui-kit's own caret but draw it invisible ([`hide_native_caret`]); an
-//! [`overlay`] paints this one where theirs would be.
+//! Text fields keep gpui-kit's own caret but draw it invisible and steady ([`hide_native_caret`]);
+//! an [`overlay`] paints this one where theirs would be.
 
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -29,6 +30,8 @@ use gpui_kit::*;
 
 /// The caret is on for this long, then off for this long.
 const BLINK: Duration = Duration::from_millis(530);
+/// Stop blinking (staying lit) after this long without input, so an idle window stops waking.
+const BLINK_IDLE: Duration = Duration::from_secs(10);
 /// Moves shorter than this (pixels) aren't worth a glide.
 const MIN_MOVE: f32 = 0.5;
 /// How far outside its viewport a glide may start or end (pixels).
@@ -236,6 +239,9 @@ impl Caret {
     /// Step the caret for this frame: where and how strongly to draw it.
     pub fn frame(&mut self, aim: Aim, motion: Motion, clock: &Clock) -> Look {
         let now = clock.now.unwrap_or_else(Instant::now);
+        if self.target.is_none() {
+            self.blink_from = now;
+        }
         let continuous = clock.frame.wrapping_sub(self.frame) <= 1;
         let was = self.target.filter(|_| continuous);
         let was_opacity = if was.is_some() { self.opacity } else { 0.0 };
@@ -295,13 +301,13 @@ impl Caret {
                 Some(s) => (fade.from + (1.0 - fade.from) * s, Some(Duration::ZERO)),
                 None => {
                     self.fade = None;
-                    (1.0, aim.blinking.then_some(blink_next))
+                    (1.0, if aim.blinking { blink_next } else { None })
                 }
             },
             None if !aim.blinking => (1.0, None),
             // A gliding caret stays lit; a resting one blinks.
             None if self.glide.is_some() => (1.0, Some(Duration::ZERO)),
-            None => (blink_opacity, Some(blink_next)),
+            None => (blink_opacity, blink_next),
         };
         let next = if self.glide.is_some() { Some(Duration::ZERO) } else { next };
         self.target = Some(aim.target);
@@ -315,7 +321,10 @@ impl Caret {
         let clock = cx.try_global::<Clock>().copied().unwrap_or_default();
         let look = self.frame(aim, Motion::from_settings(cx), &clock);
         match look.next {
-            Some(wait) if wait.is_zero() => window.request_animation_frame(),
+            Some(wait) if wait.is_zero() => {
+                self.wake = None;
+                window.request_animation_frame();
+            }
             Some(wait) => {
                 let at = clock.now.unwrap_or_else(Instant::now) + wait;
                 if self.wake.as_ref().is_none_or(|(when, _)| *when != at) {
@@ -352,10 +361,15 @@ pub fn ease(s: f32) -> f32 {
 }
 
 /// A resting caret's opacity `since` its blink restarted: on for [`BLINK`], off for as long,
-/// each change taking `fade`. Also how long until it next changes (zero while fading).
-pub fn blink(since: Duration, fade: Duration) -> (f32, Duration) {
+/// each change taking `fade`, then staying lit once [`BLINK_IDLE`] has passed. Also how long
+/// until it next changes: zero while fading, or `None` once blinking has paused.
+pub fn blink(since: Duration, fade: Duration) -> (f32, Option<Duration>) {
+    if since >= BLINK_IDLE {
+        return (1.0, None);
+    }
     if since < BLINK {
-        return (1.0, BLINK - since);
+        let wait = BLINK - since;
+        return (1.0, (since + wait < BLINK_IDLE).then_some(wait));
     }
     let phase = since.as_nanos() % (2 * BLINK.as_nanos());
     let (into, turning_on) = if phase < BLINK.as_nanos() {
@@ -363,8 +377,13 @@ pub fn blink(since: Duration, fade: Duration) -> (f32, Duration) {
     } else {
         (Duration::from_nanos((phase - BLINK.as_nanos()) as u64), false)
     };
-    let (done, next) =
-        if into < fade { (into.as_secs_f32() / fade.as_secs_f32(), Duration::ZERO) } else { (1.0, BLINK - into) };
+    let (done, next) = if into < fade {
+        (into.as_secs_f32() / fade.as_secs_f32(), Some(Duration::ZERO))
+    } else {
+        let wait = BLINK - into;
+        let next = if since + wait >= BLINK_IDLE { (!turning_on).then_some(BLINK_IDLE - since) } else { Some(wait) };
+        (1.0, next)
+    };
     (if turning_on { done } else { 1.0 - done }, next)
 }
 
@@ -396,8 +415,13 @@ pub fn paint(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
 
 /// gpui-kit's inputs paint their caret in the theme's caret colour, which can't be fully
 /// transparent (that reads as "unset"), so it gets an invisible sliver of alpha instead.
+/// Also turn off gpui-kit's own blink timer so it doesn't keep waking the window for a hidden
+/// caret.
 pub fn hide_native_caret(cx: &mut App) {
-    gpui_kit::component::Theme::global_mut(cx).caret = hsla(0.0, 0.0, 0.5, 0.002);
+    gpui_kit::component::Theme::update(cx, |theme| {
+        theme.caret = hsla(0.0, 0.0, 0.5, 0.002);
+        theme.cursor_blink = gpui_kit::base::input::CursorBlink::steady();
+    });
 }
 
 /// Each focused text field's caret and growing letters, by the field's entity (a few at most;
@@ -496,7 +520,8 @@ fn overlay_with<M: gpui_kit::base::input::InputModeKind + 'static>(
                         window.request_animation_frame();
                     }
                 }
-                let aim = Aim { target, view, viewport: field, echo: Duration::ZERO, blinking: true };
+                let aim =
+                    Aim { target, view, viewport: field, echo: Duration::ZERO, blinking: window.is_window_active() };
                 let look = caret.look(aim, window, cx);
                 if look.opacity > 0.0 {
                     paint(look.bounds, ink.opacity(look.opacity), window);
@@ -676,12 +701,36 @@ mod tests {
     #[test]
     fn it_blinks_with_fades() {
         let fade = ms(100);
-        assert_eq!(blink(ms(0), fade), (1.0, BLINK));
+        assert_eq!(blink(ms(0), fade), (1.0, Some(BLINK)));
         let (alpha, next) = blink(BLINK + ms(50), fade);
-        assert!((alpha - 0.5).abs() < 0.01 && next.is_zero(), "half faded out: {alpha}");
-        assert_eq!(blink(BLINK + ms(200), fade), (0.0, BLINK - ms(200)));
-        assert_eq!(blink(BLINK * 2 + ms(300), fade), (1.0, BLINK - ms(300)), "back on");
+        assert!((alpha - 0.5).abs() < 0.01 && next == Some(Duration::ZERO), "half faded out: {alpha}");
+        assert_eq!(blink(BLINK + ms(200), fade), (0.0, Some(BLINK - ms(200))));
+        assert_eq!(blink(BLINK * 2 + ms(300), fade), (1.0, Some(BLINK - ms(300))), "back on");
         assert_eq!(blink(BLINK * 4 + ms(10), fade), blink(BLINK * 2 + ms(10), fade), "and repeats");
+    }
+
+    #[test]
+    fn blinking_pauses_lit_after_ten_seconds_and_resumes_on_input() {
+        let fade = ms(100);
+        // Once the last fade-in before the ten-second idle cutoff finishes, it stays lit with no
+        // further wake-ups instead of scheduling another fade-out after ten seconds.
+        assert_eq!(blink(BLINK * 18 + fade, fade), (1.0, None), "settled lit before cutoff");
+        assert_eq!(blink(super::BLINK_IDLE, fade), (1.0, None), "stays lit at ten seconds");
+        assert_eq!(blink(Duration::from_secs(60), fade), (1.0, None), "stays lit long after");
+
+        let (mut w, mut caret) = (Window::new(), Caret::default());
+        w.draw(&mut caret, aim(0.), ms(0));
+        let paused = w.draw(&mut caret, aim(0.), Duration::from_secs(12));
+        assert_eq!((paused.opacity, paused.next), (1.0, None), "idle caret stops waking");
+
+        w.key(Duration::from_secs(12) + ms(5));
+        let awake = w.draw(&mut caret, aim(10.), Duration::from_secs(12) + ms(16));
+        assert!(awake.gliding && awake.next == Some(Duration::ZERO), "input wakes it again");
+        let lit = w.draw(&mut caret, aim(10.), Duration::from_secs(12) + ms(200));
+        assert_eq!(lit.opacity, 1.0);
+        assert!(lit.next.is_some_and(|wait| !wait.is_zero()), "blinking resumed: {lit:?}");
+        let off = w.draw(&mut caret, aim(10.), Duration::from_secs(12) + ms(800));
+        assert_eq!(off.opacity, 0.0, "blinks off again after input");
     }
 
     #[test]
@@ -692,6 +741,7 @@ mod tests {
     }
 
     /// An alpha of 0 would read as "unset" and bring the native caret back in the text colour.
+    /// The native blink policy must also be steady so gpui-kit doesn't run a hidden 500ms timer.
     #[gpui_kit::test]
     fn the_native_caret_is_hidden_but_not_unset(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
@@ -700,6 +750,11 @@ mod tests {
             use gpui_kit::component::ActiveTheme as _;
             let caret = cx.theme().caret;
             assert!(caret.a > 0.0 && caret.a < 0.01, "{caret:?}");
+            assert!(cx.theme().cursor_blink.is_steady(), "component theme cursor_blink must be steady");
+            assert!(
+                gpui_kit::base::Theme::global(cx).cursor_blink.is_steady(),
+                "base theme cursor_blink must be steady"
+            );
         });
     }
 }

@@ -105,6 +105,98 @@ const NEEDS_YOU_DETAIL: usize = 180;
 
 /// How often a long turn's overview is refreshed while it runs.
 const OVERVIEW_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// Coalesce streamed text deltas at the 12/second animation cadence so rapid token chunks don't
+/// re-linkify Markdown and redraw the view dozens of times a second.
+const STREAM_FLUSH: std::time::Duration = std::time::Duration::from_millis(83);
+
+/// Drain events from an agent process into `ThreadView`, batching queued bursts and pacing
+/// consecutive [`AgentEvent::TextDelta`] chunks at [`STREAM_FLUSH`]. Any non-text event flushes
+/// buffered text immediately so ordering is preserved.
+async fn pump_events(this: WeakEntity<ThreadView>, events: smol::channel::Receiver<AgentEvent>, cx: &mut AsyncApp) {
+    let mut pending_text = String::new();
+    let mut last_flush: Option<std::time::Instant> = None;
+
+    let flush = |pending: &mut String,
+                 last_flush: &mut Option<std::time::Instant>,
+                 this: &WeakEntity<ThreadView>,
+                 cx: &mut AsyncApp|
+     -> bool {
+        if pending.is_empty() {
+            return true;
+        }
+        let text = std::mem::take(pending);
+        *last_flush = Some(cx.background_executor().now());
+        this.update(cx, |t: &mut ThreadView, cx| t.handle(AgentEvent::TextDelta(text), cx)).is_ok()
+    };
+
+    loop {
+        let first = if pending_text.is_empty() {
+            match events.recv().await {
+                Ok(event) => Some(event),
+                Err(_) => break,
+            }
+        } else {
+            let elapsed = last_flush
+                .map(|at| cx.background_executor().now().saturating_duration_since(at))
+                .unwrap_or(STREAM_FLUSH);
+            let wait = STREAM_FLUSH.saturating_sub(elapsed);
+            if wait.is_zero() {
+                if !flush(&mut pending_text, &mut last_flush, &this, cx) {
+                    break;
+                }
+                continue;
+            }
+            let next_event = async { Some(events.recv().await) };
+            let timer = async {
+                cx.background_executor().timer(wait).await;
+                None
+            };
+            match smol::future::race(next_event, timer).await {
+                Some(Ok(event)) => Some(event),
+                Some(Err(_)) => {
+                    let _ = flush(&mut pending_text, &mut last_flush, &this, cx);
+                    break;
+                }
+                None => {
+                    if !flush(&mut pending_text, &mut last_flush, &this, cx) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let Some(first) = first else { continue };
+        let mut batch = vec![first];
+        while let Ok(more) = events.try_recv() {
+            batch.push(more);
+        }
+        let mut closed = false;
+        for event in batch {
+            match event {
+                AgentEvent::TextDelta(text) => pending_text.push_str(&text),
+                other => {
+                    if !flush(&mut pending_text, &mut last_flush, &this, cx) {
+                        closed = true;
+                        break;
+                    }
+                    if this.update(cx, |t: &mut ThreadView, cx| t.handle(other, cx)).is_err() {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if closed {
+            break;
+        }
+        let due =
+            last_flush.is_none_or(|at| cx.background_executor().now().saturating_duration_since(at) >= STREAM_FLUSH);
+        if !pending_text.is_empty() && due && !flush(&mut pending_text, &mut last_flush, &this, cx) {
+            break;
+        }
+    }
+}
 
 /// Tells the workspace something it saves or shows has changed (title, session, status, ...).
 pub struct ThreadChanged;
@@ -2543,16 +2635,53 @@ impl ThreadView {
                 }
                 None => anyhow::bail!("no agent backend"),
             };
-            self._pump = Some(cx.spawn(async move |this, cx| {
-                while let Ok(event) = events.recv().await {
-                    if this.update(cx, |this: &mut ThreadView, cx| this.handle(event, cx)).is_err() {
-                        break;
-                    }
-                }
-            }));
+            self._pump = Some(cx.spawn(async move |this, cx| pump_events(this, events, cx).await));
             self.agent = Some(agent);
         }
         Ok(self.agent.as_deref().expect("agent was just set"))
+    }
+
+    /// A fingerprint of everything [`crate::agent_slot::AgentSlot::status_column`] reads from this
+    /// thread (overview, running background activity, touched files, model/account/usage metrics).
+    /// Text-only streaming deltas leave this unchanged so they don't cascade full-window redraws.
+    pub fn status_signature(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.overview.goal.hash(&mut h);
+        self.overview.now.hash(&mut h);
+        self.overview.next.hash(&mut h);
+        self.overview.tasks.len().hash(&mut h);
+        for task in &self.overview.tasks {
+            task.done.hash(&mut h);
+            task.text.hash(&mut h);
+        }
+        self.overview_busy.hash(&mut h);
+        std::mem::discriminant(&self.agent_kind).hash(&mut h);
+        self.account_id.hash(&mut h);
+        self.account_name.hash(&mut h);
+        self.context_window.hash(&mut h);
+        self.model_name().hash(&mut h);
+        self.context_tokens.hash(&mut h);
+        self.cost().to_bits().hash(&mut h);
+        self.cost_estimate.to_bits().hash(&mut h);
+        // Order-independent hash of touched paths.
+        self.touched.len().hash(&mut h);
+        let mut touched_xor = 0u64;
+        for path in &self.touched {
+            let mut ph = std::collections::hash_map::DefaultHasher::new();
+            path.hash(&mut ph);
+            touched_xor ^= ph.finish();
+        }
+        touched_xor.hash(&mut h);
+        for item in self.activity(true) {
+            if item.state == activity::State::Running {
+                item.id.hash(&mut h);
+                std::mem::discriminant(&item.kind).hash(&mut h);
+                item.title.hash(&mut h);
+                item.note.hash(&mut h);
+            }
+        }
+        h.finish()
     }
 
     /// Note work the process keeps doing after its turn ends.
@@ -6818,5 +6947,69 @@ mod tests {
         cx.simulate_keystrokes("ctrl-enter");
         let sent_now = calls(&thread, cx).iter().filter(|c| matches!(c, ScriptedCall::SendNow(_))).count();
         assert_eq!(sent_now, 1);
+    }
+
+    #[gpui_kit::test]
+    fn streamed_text_deltas_coalesce_and_flush_before_other_events(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let notifications = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let count = notifications.clone();
+        let _sub = cx.update(|_, cx| cx.observe(&thread, move |_, _| count.set(count.get() + 1)));
+
+        let (tx, rx) = smol::channel::unbounded();
+        let weak = thread.downgrade();
+        let _pump = cx.spawn(async move |mut cx| super::pump_events(weak, rx, &mut cx).await);
+
+        // First delta flushes immediately; rapid follow-ups coalesce into one flush after STREAM_FLUSH.
+        tx.send_blocking(AgentEvent::TextDelta("Hello".into())).unwrap();
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), 1, "first token arrives with zero delay");
+
+        tx.send_blocking(AgentEvent::TextDelta(" ".into())).unwrap();
+        tx.send_blocking(AgentEvent::TextDelta("world".into())).unwrap();
+        tx.send_blocking(AgentEvent::TextDelta("!".into())).unwrap();
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), 1, "burst stays buffered until STREAM_FLUSH");
+
+        cx.executor().advance_clock(super::STREAM_FLUSH);
+        cx.run_until_parked();
+        assert_eq!(notifications.get(), 2, "entire burst flushed in one update");
+        assert_eq!(thread.read_with(cx, |t, _| t.plain.last().cloned().unwrap_or_default()), "Claude: Hello world!");
+
+        // A non-text event flushes buffered text immediately in order without waiting for the timer.
+        tx.send_blocking(AgentEvent::TextDelta(" More.".into())).unwrap();
+        tx.send_blocking(turn_finished(None)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            thread.read_with(cx, |t, _| t.plain.last().cloned().unwrap_or_default()),
+            "Claude: Hello world! More."
+        );
+        assert_eq!(thread.read_with(cx, |t, _| t.status), Status::Idle);
+    }
+
+    #[gpui_kit::test]
+    fn status_signature_ignores_text_deltas_and_tracks_status_changes(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let before = thread.read_with(cx, |t, _| t.status_signature());
+        thread.update(cx, |t, cx| t.handle(AgentEvent::TextDelta("Streaming words".into()), cx));
+        assert_eq!(
+            thread.read_with(cx, |t, _| t.status_signature()),
+            before,
+            "text-only deltas leave status unchanged"
+        );
+
+        thread.update(cx, |t, cx| {
+            t.handle(
+                AgentEvent::ToolStarted {
+                    id: "e1".into(),
+                    name: "Edit".into(),
+                    input: serde_json::json!({"file_path": "/tmp/a.rs"}),
+                },
+                cx,
+            );
+        });
+        assert_ne!(thread.read_with(cx, |t, _| t.status_signature()), before, "edited files update status signature");
     }
 }

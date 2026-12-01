@@ -927,7 +927,7 @@ impl TerminalView {
             view: crate::caret::fingerprint(&[cell.width.into(), cell.height.into(), rows, cols, offset as f32]),
             viewport: Bounds::new(point(px(0.), px(0.)), size(cell.width * cols, cell.height * rows)),
             echo: crate::caret::TERMINAL_ECHO,
-            blinking,
+            blinking: blinking && window.is_window_active(),
         };
         let look = self.caret.look(aim, window, cx);
         let alpha = look.opacity;

@@ -243,6 +243,10 @@ pub struct GitHubView {
     /// header is drawn over the top of the diff.
     sticky_file: Option<usize>,
     focus: FocusHandle,
+    /// Whether this tab is currently on screen in a focused window; polling only runs while true.
+    visible: bool,
+    /// When the periodic poll last ran, so returning to the tab refreshes if it's due.
+    last_polled: Option<Instant>,
     _poll: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -334,6 +338,8 @@ impl GitHubView {
             file_pinned: false,
             sticky_file: None,
             focus: cx.focus_handle(),
+            visible: false,
+            last_polled: None,
             _poll: None,
             _subscriptions: subscriptions,
         }
@@ -445,6 +451,34 @@ impl GitHubView {
         cx.notify();
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    #[cfg(test)]
+    pub fn is_polling(&self) -> bool {
+        self._poll.is_some()
+    }
+
+    /// Keep the 15-second git/GitHub poll running only while this tab is visible in a focused
+    /// window. Returning to the tab restarts it and runs a catch-up poll if one is due.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if !visible {
+            self._poll = None;
+            return;
+        }
+        if self.phase == Phase::Ready {
+            self.start_polling(cx);
+            if self.last_polled.is_none_or(|at| at.elapsed() >= LOCAL_POLL) {
+                self.poll_once(cx);
+            }
+        }
+    }
+
     /// The tab came to the front: focus it and bring stale data up to date.
     pub fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.showing_tracked(cx) {
@@ -516,7 +550,10 @@ impl GitHubView {
                         }
                         if this.phase == Phase::Ready {
                             this.refresh(true, cx);
-                            this.start_polling(cx);
+                            this.last_polled = Some(Instant::now());
+                            if this.visible {
+                                this.start_polling(cx);
+                            }
                         }
                     }
                     Err(err) => this.phase = Phase::Failed(format!("{err:#}")),
@@ -528,16 +565,29 @@ impl GitHubView {
         cx.notify();
     }
 
+    fn poll_once(&mut self, cx: &mut Context<Self>) {
+        self.last_polled = Some(Instant::now());
+        self.load_local(cx);
+        self.poll_runs(cx);
+        self.poll_detail(cx);
+    }
+
     fn start_polling(&mut self, cx: &mut Context<Self>) {
+        if self._poll.is_some() {
+            return;
+        }
         self._poll = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(LOCAL_POLL).await;
                 let polled = this.update(cx, |this: &mut Self, cx| {
-                    this.load_local(cx);
-                    this.poll_runs(cx);
-                    this.poll_detail(cx);
+                    if !this.visible {
+                        this._poll = None;
+                        return false;
+                    }
+                    this.poll_once(cx);
+                    true
                 });
-                if polled.is_err() {
+                if !matches!(polled, Ok(true)) {
                     break;
                 }
             }

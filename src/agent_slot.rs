@@ -38,6 +38,9 @@ impl EventEmitter<AgentSlotEvent> for AgentSlot {}
 
 pub struct AgentSlot {
     thread: Option<(String, Entity<ThreadView>)>,
+    /// Last [`ThreadView::status_signature`] seen; skips notifying the workspace on text-only
+    /// deltas and transcript scrolls that don't change the status column.
+    last_status_sig: u64,
     project_dir: PathBuf,
     changes: Entity<ProjectChanges>,
     _thread_subscription: Option<Subscription>,
@@ -48,7 +51,14 @@ impl AgentSlot {
     pub fn new(project_dir: PathBuf, changes: Entity<ProjectChanges>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&changes, |_, _, cx| cx.notify());
         let usage = cx.observe_global::<crate::usage::Usage>(|_, cx| cx.notify());
-        Self { thread: None, project_dir, changes, _thread_subscription: None, _subscriptions: vec![observe, usage] }
+        Self {
+            thread: None,
+            last_status_sig: 0,
+            project_dir,
+            changes,
+            _thread_subscription: None,
+            _subscriptions: vec![observe, usage],
+        }
     }
 
     pub fn thread_id(&self) -> Option<&str> {
@@ -65,7 +75,14 @@ impl AgentSlot {
         if self.thread.as_ref().is_some_and(|(shown, old)| shown == id && *old == view) {
             return;
         }
-        self._thread_subscription = Some(cx.observe(&view, |_, _, cx| cx.notify()));
+        self.last_status_sig = view.read(cx).status_signature();
+        self._thread_subscription = Some(cx.observe(&view, |this, view, cx| {
+            let sig = view.read(cx).status_signature();
+            if sig != this.last_status_sig {
+                this.last_status_sig = sig;
+                cx.notify();
+            }
+        }));
         self.thread = Some((id.to_string(), view));
         cx.notify();
     }
@@ -73,6 +90,7 @@ impl AgentSlot {
     /// Show nothing (the thread shown was archived or deleted).
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.thread = None;
+        self.last_status_sig = 0;
         self._thread_subscription = None;
         cx.notify();
     }
@@ -602,5 +620,47 @@ mod tests {
         assert_eq!(compact(12_345), "12k");
         assert_eq!(compact(1_000_000), "1M");
         assert_eq!(compact(1_250_000), "1.3M");
+    }
+
+    #[gpui_kit::test]
+    fn text_only_thread_updates_do_not_notify_the_slot(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        use std::cell::Cell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+
+        cx.update(gpui_kit::init);
+        let dir = PathBuf::from("/tmp");
+        let changes = cx.new(|cx| crate::changes::ProjectChanges::new(dir.clone(), cx));
+        let slot = cx.new(|cx| super::AgentSlot::new(dir.clone(), changes, cx));
+        let thread = cx
+            .add_window(|window, cx| {
+                crate::thread::ThreadView::new(crate::thread::Backend::Scripted(Vec::new()), window, cx)
+            })
+            .root(cx)
+            .unwrap();
+        slot.update(cx, |s, cx| s.set_thread("t1", thread.clone(), cx));
+
+        let notifies = Rc::new(Cell::new(0usize));
+        let counter = notifies.clone();
+        let _sub = cx.update(|cx| cx.observe(&slot, move |_, _| counter.set(counter.get() + 1)));
+
+        thread.update(cx, |t, cx| {
+            t.handle(crate::agent::AgentEvent::TextDelta("Hello".into()), cx);
+            t.handle(crate::agent::AgentEvent::TextDelta(" world".into()), cx);
+        });
+        assert_eq!(notifies.get(), 0, "streaming text deltas must not cascade to AgentSlot/Workspace");
+
+        thread.update(cx, |t, cx| {
+            t.handle(
+                crate::agent::AgentEvent::ToolStarted {
+                    id: "e1".into(),
+                    name: "Edit".into(),
+                    input: serde_json::json!({"file_path": "/tmp/foo.rs"}),
+                },
+                cx,
+            );
+        });
+        assert_eq!(notifies.get(), 1, "status-column changes still notify AgentSlot");
     }
 }

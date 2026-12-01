@@ -32,6 +32,7 @@ mod notes_view;
 mod omarchy;
 mod overview;
 mod panes;
+mod power_profile;
 mod project_image;
 mod prs_view;
 mod sample;
@@ -152,10 +153,13 @@ fn main() {
         let paths = launch.paths.clone().unwrap_or_else(store::Paths::from_env);
         let settings = settings::Settings::load(&paths);
         let follow = settings.follow_omarchy_theme;
+        let transparent = settings.transparent_sidebar;
         fonts::init(cx);
         cx.set_global(settings);
         omarchy::apply(cx, follow);
         omarchy::watch(cx);
+        // Draw the sidebar opaque while the system is in power-saver.
+        power_profile::watch(cx);
         // After the settings: the app shortcuts take their keys from them.
         keymap::init(cx);
 
@@ -167,8 +171,13 @@ fn main() {
             app_id: Some("dev.turbinebmw.TJ".into()),
             titlebar: None,
             window_decorations: Some(WindowDecorations::Client),
-            // Transparent so the sidebar can be see-through; everything else paints opaque.
-            window_background: WindowBackgroundAppearance::Transparent,
+            // Stay opaque unless sidebar transparency is on, so the compositor can skip alpha
+            // blending and blur behind the window.
+            window_background: if transparent {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
             ..Default::default()
         };
         let (window, _) =
