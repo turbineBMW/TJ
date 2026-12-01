@@ -7,7 +7,7 @@
 //! each model reported, so a restarted TJ shows numbers before any thread has run. A window that
 //! has reset since is shown empty.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui_kit::{App, Global};
@@ -22,9 +22,21 @@ pub struct AccountUsage {
     pub plan: Option<String>,
     #[serde(default)]
     pub windows: Vec<UsageWindow>,
+    /// Unix seconds when usage was last read from the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
 }
 
 impl AccountUsage {
+    /// Whether this snapshot is older than `max_age_secs` (or has never been checked).
+    /// A non-positive `max_age_secs` disables staleness checks.
+    pub fn is_stale(&self, now: i64, max_age_secs: i64) -> bool {
+        if max_age_secs <= 0 {
+            return false;
+        }
+        self.updated_at.is_none_or(|at| now.saturating_sub(at) >= max_age_secs)
+    }
+
     /// Replace the account's limits with a full snapshot (such as `get_usage` or Antigravity's
     /// quota query), dropping windows that are no longer reported.
     pub fn replace(&mut self, mut windows: Vec<UsageWindow>) {
@@ -77,6 +89,8 @@ pub struct Usage {
     saved: Saved,
     /// Where it's saved; nothing is saved when `None`.
     file: Option<PathBuf>,
+    /// Accounts whose usage is currently being refreshed in the background.
+    refreshing: HashSet<String>,
 }
 
 impl Global for Usage {}
@@ -91,11 +105,37 @@ impl Usage {
                 serde_json::from_str(&text).inspect_err(|err| eprintln!("tj: ignoring {}: {err}", file.display())).ok()
             })
             .unwrap_or_default();
-        cx.set_global(Usage { saved, file: Some(file) });
+        cx.set_global(Usage { saved, file: Some(file), refreshing: HashSet::new() });
     }
 
     pub fn get<'a>(cx: &'a App, account: &str) -> Option<&'a AccountUsage> {
         cx.try_global::<Usage>()?.saved.accounts.get(account)
+    }
+
+    /// Whether `account`'s saved usage is missing or older than `max_age_secs`.
+    pub fn is_stale(cx: &App, account: &str, now: i64, max_age_secs: i64) -> bool {
+        if max_age_secs <= 0 {
+            return false;
+        }
+        Self::get(cx, account).is_none_or(|u| u.is_stale(now, max_age_secs))
+    }
+
+    pub fn is_refreshing(cx: &App, account: &str) -> bool {
+        cx.try_global::<Usage>().is_some_and(|u| u.refreshing.contains(account))
+    }
+
+    /// Mark `account` as refreshing; returns `false` if a refresh is already in flight.
+    pub fn start_refresh(cx: &mut App, account: &str) -> bool {
+        if Self::is_refreshing(cx, account) {
+            return false;
+        }
+        cx.default_global::<Usage>().refreshing.insert(account.to_string())
+    }
+
+    pub fn finish_refresh(cx: &mut App, account: &str) {
+        if Self::is_refreshing(cx, account) {
+            cx.default_global::<Usage>().refreshing.remove(account);
+        }
     }
 
     pub fn update(cx: &mut App, account: &str, f: impl FnOnce(&mut AccountUsage)) {
@@ -209,6 +249,17 @@ pub fn resets_in(resets_at: i64, now: i64) -> Option<String> {
     })
 }
 
+/// How long ago a usage snapshot was read: "just now", "12m ago", "2h ago", or "3d ago".
+pub fn checked_ago(updated_at: i64, now: i64) -> String {
+    let elapsed = now.saturating_sub(updated_at);
+    match elapsed {
+        ..60 => "just now".into(),
+        60..3600 => format!("{}m ago", elapsed / 60),
+        3600..86400 => format!("{}h ago", elapsed / 3600),
+        _ => format!("{}d ago", elapsed / 86400),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +321,7 @@ mod tests {
                 window("seven_day", 0.09),
                 UsageWindow { spend: Some(spend), ..window("spend_monthly", 0.75) },
             ],
+            ..Default::default()
         };
         usage.replace(vec![window("seven_day", 0.11), window("five_hour", 0.2)]);
         let ids: Vec<_> = usage.windows.iter().map(|w| w.id.as_str()).collect();
@@ -286,9 +338,10 @@ mod tests {
         let usage = AccountUsage {
             plan: Some("enterprise".into()),
             windows: vec![UsageWindow { spend: Some(spend), ..window("spend_monthly", 0.54) }],
+            ..Default::default()
         };
         assert!(!usage.is_subscription());
-        assert!(AccountUsage { plan: Some("max".into()), windows: vec![] }.is_subscription());
+        assert!(AccountUsage { plan: Some("max".into()), ..Default::default() }.is_subscription());
     }
 
     #[test]
@@ -304,5 +357,43 @@ mod tests {
         assert_eq!(resets_in(10_000, 10_000), None);
         assert_eq!(resets_in(10_000 + 2 * 3600 + 14 * 60, 10_000).as_deref(), Some("in 2h 14m"));
         assert_eq!(resets_in(10_030, 10_000).as_deref(), Some("in 1m"));
+        assert_eq!(checked_ago(10_000, 10_045), "just now");
+        assert_eq!(checked_ago(10_000, 10_000 + 12 * 60), "12m ago");
+        assert_eq!(checked_ago(10_000, 10_000 + 3 * 3600), "3h ago");
+        assert_eq!(checked_ago(10_000, 10_000 + 2 * 86400), "2d ago");
+    }
+
+    #[gpui_kit::test]
+    fn staleness_and_refresh_state(cx: &mut gpui_kit::TestAppContext) {
+        let file = std::env::temp_dir().join(format!("tj-usage-stale-{}", crate::store::new_id())).join("usage.json");
+        cx.update(|cx| {
+            Usage::load(cx, file.clone());
+            assert!(Usage::is_stale(cx, "personal", 1_000, 900), "missing account is stale");
+            assert!(!Usage::is_stale(cx, "personal", 1_000, 0), "0 disables staleness checks");
+            Usage::update(cx, "personal", |u| {
+                u.updated_at = Some(1_000);
+                u.replace(vec![window("five_hour", 0.1)]);
+            });
+            assert!(!Usage::is_stale(cx, "personal", 1_899, 900));
+            assert!(Usage::is_stale(cx, "personal", 1_900, 900));
+            assert!(Usage::start_refresh(cx, "personal"));
+            assert!(!Usage::start_refresh(cx, "personal"), "deduplicates in-flight refreshes");
+            assert!(Usage::is_refreshing(cx, "personal"));
+            Usage::finish_refresh(cx, "personal");
+            assert!(!Usage::is_refreshing(cx, "personal"));
+        });
+        // `updated_at` survives reload; files saved without it load as `None` (stale).
+        let restarted = gpui_kit::TestAppContext::single();
+        restarted.update(|cx| {
+            Usage::load(cx, file.clone());
+            assert_eq!(Usage::get(cx, "personal").unwrap().updated_at, Some(1_000));
+            assert!(!Usage::is_stale(cx, "personal", 1_500, 900));
+        });
+        std::fs::write(&file, r#"{"accounts":{"personal":{"plan":"max","windows":[]}}}"#).unwrap();
+        restarted.update(|cx| {
+            Usage::load(cx, file.clone());
+            assert_eq!(Usage::get(cx, "personal").unwrap().updated_at, None);
+            assert!(Usage::is_stale(cx, "personal", 1_500, 900));
+        });
     }
 }

@@ -46,6 +46,14 @@ const HEADER_HEIGHT: f32 = 46.0;
 /// Brief grace period after leaving a hover trigger button before closing its overlay, so a
 /// diagonal move down into the overlay panel doesn't flicker closed across the header gap.
 const HOVER_TRIGGER_GRACE: Duration = Duration::from_millis(120);
+/// Wait this long before automatically retrying a failed background usage check.
+const USAGE_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+/// Clear the refreshing indicator if a live session doesn't answer `get_usage` within this time.
+const LIVE_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[cfg(test)]
+type UsageFetcher =
+    std::sync::Arc<dyn Fn(AgentKind, &str) -> anyhow::Result<crate::agent::claude::UsageSnapshot> + Send + Sync>;
 
 /// Which width-hidden sidebar is currently shown as a floating overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +208,8 @@ pub struct Workspace {
     /// in the background; a project's own commands and skills are part of it).
     commands: HashMap<(String, PathBuf), Vec<crate::agent::SlashCommand>>,
     commands_loading: std::collections::HashSet<(String, PathBuf)>,
+    /// When an automatic background usage probe last failed, by usage key, for backoff.
+    usage_failed: HashMap<String, Instant>,
     no_summaries: bool,
     /// The thread whose title is being edited in the sidebar, and the editor.
     renaming: Option<(String, Entity<InputState>)>,
@@ -238,6 +248,9 @@ pub struct Workspace {
     /// Override the command the update modal runs (tests).
     #[cfg(test)]
     update_shell_override: Option<alacritty_terminal::tty::Shell>,
+    /// Override background usage fetching (tests).
+    #[cfg(test)]
+    usage_fetcher: Option<UsageFetcher>,
 }
 
 impl Workspace {
@@ -300,6 +313,7 @@ impl Workspace {
             models_loading: Default::default(),
             commands: Default::default(),
             commands_loading: Default::default(),
+            usage_failed: HashMap::new(),
             renaming: None,
             show_archived: Default::default(),
             found_icons: HashMap::new(),
@@ -320,11 +334,21 @@ impl Workspace {
             installed_update_sha: None,
             #[cfg(test)]
             update_shell_override: None,
+            #[cfg(test)]
+            usage_fetcher: None,
         };
         this._idle_check = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(60)).await;
-                if this.update(cx, |w: &mut Workspace, cx| w.stop_idle_processes(cx)).is_err() {
+                if this
+                    .update(cx, |w: &mut Workspace, cx| {
+                        w.stop_idle_processes(cx);
+                        if w.window_active {
+                            w.maybe_refresh_active_usage(cx);
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -883,6 +907,7 @@ impl Workspace {
             panes.update(cx, |p, cx| p.show_thread(&id, view, window, cx));
         }
         self.save();
+        self.maybe_refresh_active_usage(cx);
         cx.notify();
     }
 
@@ -926,6 +951,9 @@ impl Workspace {
             this.mark_shown_seen(cx);
             // Back in focus, the project on screen is lively again: bring its count up to date.
             this.check_dirty(cx);
+            if this.window_active {
+                this.maybe_refresh_active_usage(cx);
+            }
         }));
         let (workspace, handle) = (cx.entity().downgrade(), window.window_handle());
         cx.on_system_notification_response(move |response, cx| {
@@ -1569,6 +1597,138 @@ impl Workspace {
             self.load_commands(&account.id, &path, cx);
         }
         self.refresh_menus(cx);
+        self.maybe_refresh_active_usage(cx);
+    }
+
+    /// Refresh the active thread's account usage in the background if the saved reading is older
+    /// than the configured staleness threshold.
+    fn maybe_refresh_active_usage(&mut self, cx: &mut Context<Self>) {
+        self.refresh_active_usage(false, cx);
+    }
+
+    /// Refresh the active thread's account usage. When `force` is false, skips if automatic
+    /// refresh is off, the saved reading is still fresh, or a recent probe failed.
+    fn refresh_active_usage(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(thread) = self.active_thread() else { return };
+        let (agent, account_id, usage_key) = {
+            let t = thread.read(cx);
+            (t.agent_kind, t.account_id.clone(), t.usage_key())
+        };
+        if !matches!(agent, AgentKind::Claude | AgentKind::Antigravity) {
+            return;
+        }
+        if !force {
+            let max_age_secs = cx
+                .try_global::<Settings>()
+                .map_or(i64::from(Settings::DEFAULT_USAGE_REFRESH_MINUTES) * 60, Settings::usage_refresh_secs);
+            if max_age_secs <= 0
+                || !crate::usage::Usage::is_stale(cx, &usage_key, chrono::Utc::now().timestamp(), max_age_secs)
+            {
+                return;
+            }
+            if self.usage_failed.get(&usage_key).is_some_and(|at| at.elapsed() < USAGE_FAILURE_COOLDOWN) {
+                return;
+            }
+        }
+        #[cfg(test)]
+        if let Some(fetcher) = self.usage_fetcher.clone() {
+            if !crate::usage::Usage::start_refresh(cx, &usage_key) {
+                return;
+            }
+            let key = usage_key.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx.background_executor().spawn(async move { fetcher(agent, &key) }).await;
+                let _ = this.update(cx, |this: &mut Workspace, cx| {
+                    this.apply_usage_probe(&usage_key, agent, result, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        if self.no_summaries {
+            return;
+        }
+        if !crate::usage::Usage::start_refresh(cx, &usage_key) {
+            return;
+        }
+        match agent {
+            AgentKind::Claude => {
+                // Reuse a live Claude session on this account rather than spawning another process.
+                let reused = self.threads.values().any(|t| {
+                    let t = t.read(cx);
+                    t.agent_kind == AgentKind::Claude && t.account_id == account_id && t.request_live_usage()
+                });
+                if reused {
+                    let key = usage_key.clone();
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(LIVE_USAGE_TIMEOUT).await;
+                        cx.update(|cx| crate::usage::Usage::finish_refresh(cx, &key));
+                    })
+                    .detach();
+                    return;
+                }
+                let config_dir = self.accounts.get(&account_id).and_then(|a| a.config_path(&self.home));
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { crate::agent::claude::fetch_usage(config_dir.as_deref()) })
+                        .await;
+                    let _ = this.update(cx, |this: &mut Workspace, cx| {
+                        this.apply_usage_probe(&usage_key, agent, result, cx);
+                    });
+                })
+                .detach();
+            }
+            AgentKind::Antigravity => {
+                let cwd = self.active_project().map(|p| p.path.clone()).unwrap_or_else(std::env::temp_dir);
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let windows = crate::agent::acp::antigravity_usage(Path::new("agy"), &cwd)?;
+                            Ok(crate::agent::claude::UsageSnapshot {
+                                plan: None,
+                                windows: (!windows.is_empty()).then_some(windows),
+                            })
+                        })
+                        .await;
+                    let _ = this.update(cx, |this: &mut Workspace, cx| {
+                        this.apply_usage_probe(&usage_key, agent, result, cx);
+                    });
+                })
+                .detach();
+            }
+            _ => crate::usage::Usage::finish_refresh(cx, &usage_key),
+        }
+    }
+
+    fn apply_usage_probe(
+        &mut self,
+        usage_key: &str,
+        agent: AgentKind,
+        result: anyhow::Result<crate::agent::claude::UsageSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(snapshot) => {
+                let now = chrono::Utc::now().timestamp();
+                self.usage_failed.remove(usage_key);
+                crate::usage::Usage::update(cx, usage_key, |u| {
+                    if let Some(plan) = snapshot.plan {
+                        u.plan = Some(plan);
+                    }
+                    if let Some(windows) = snapshot.windows {
+                        u.replace(windows);
+                    }
+                    u.updated_at = Some(now);
+                });
+            }
+            Err(err) => {
+                self.usage_failed.insert(usage_key.to_string(), Instant::now());
+                eprintln!("tj: could not read {}'s usage: {err:#}", agent.label());
+            }
+        }
+        crate::usage::Usage::finish_refresh(cx, usage_key);
     }
 
     /// Run a thread that hasn't started with another agent. Its view is made again for the
@@ -1713,6 +1873,9 @@ impl Workspace {
         }
         if after.keybindings != before.keybindings {
             crate::keybindings::apply(cx);
+        }
+        if after.usage_refresh_minutes != before.usage_refresh_minutes && after.usage_refresh_minutes > 0 {
+            self.maybe_refresh_active_usage(cx);
         }
         cx.notify();
     }
@@ -1896,6 +2059,7 @@ impl Workspace {
             panes.update(cx, |p, cx| p.focus_active(window, cx));
             // Coming back to it by keyboard is looking at it, as a click on its row is.
             self.mark_shown_seen(cx);
+            self.maybe_refresh_active_usage(cx);
             cx.notify();
             return;
         }
@@ -2307,13 +2471,12 @@ impl Workspace {
         }));
         self.notes_views.insert(project.id.clone(), notes.clone());
         let agent = cx.new(|cx| AgentSlot::new(project.path.clone(), changes.clone(), cx));
-        self._subscriptions.push(cx.subscribe_in(
-            &agent,
-            window,
-            |this, _, AgentSlotEvent::OpenReview(path): &AgentSlotEvent, window, cx| {
-                this.open_review(path.clone(), window, cx)
-            },
-        ));
+        self._subscriptions.push(cx.subscribe_in(&agent, window, |this, _, event: &AgentSlotEvent, window, cx| {
+            match event {
+                AgentSlotEvent::OpenReview(path) => this.open_review(path.clone(), window, cx),
+                AgentSlotEvent::RefreshUsage => this.refresh_active_usage(true, cx),
+            }
+        }));
         self._subscriptions.push(cx.observe(&agent, |_, _, cx| cx.notify()));
         self.agents.insert(project.id.clone(), agent.clone());
         let shell = self.shell.clone();
@@ -4997,5 +5160,124 @@ mod tests {
         assert!(root.join("alpha/fresh").is_dir(), "created beside the current project, alpha/inner");
         assert!(added(cx).contains(&root.join("alpha/fresh")));
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[gpui_kit::test]
+    fn usage_auto_refreshes_when_stale_and_on_manual_button_click(cx: &mut TestAppContext) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let (window, workspace, _, _) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls_for_fetch = calls.clone();
+        let fail_for_fetch = fail_next.clone();
+        workspace.update(cx, |w, _| {
+            w.usage_fetcher = Some(Arc::new(move |_agent, _key| {
+                let n = calls_for_fetch.fetch_add(1, Ordering::SeqCst) + 1;
+                if fail_for_fetch.load(Ordering::SeqCst) {
+                    anyhow::bail!("offline");
+                }
+                Ok(crate::agent::claude::UsageSnapshot {
+                    plan: Some("max".into()),
+                    windows: Some(vec![crate::agent::UsageWindow {
+                        id: "five_hour".into(),
+                        utilization: (n as f64) * 0.1,
+                        ..Default::default()
+                    }]),
+                })
+            }));
+        });
+        let usage_key = workspace.read_with(cx, |w, cx| w.active_thread().unwrap().read(cx).usage_key());
+        let now = chrono::Utc::now().timestamp();
+
+        // Fresh reading (1 minute old, threshold 15 minutes): auto-refresh stays quiet.
+        cx.update(|_, cx| {
+            crate::usage::Usage::update(cx, &usage_key, |u| {
+                u.updated_at = Some(now - 60);
+                u.replace(vec![crate::agent::UsageWindow {
+                    id: "five_hour".into(),
+                    utilization: 0.05,
+                    ..Default::default()
+                }]);
+            });
+        });
+        workspace.update(cx, |w, cx| w.maybe_refresh_active_usage(cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "fresh reading is not refreshed");
+
+        // Stale reading (20 minutes old, threshold 15 minutes): auto-refresh pulls new numbers.
+        cx.update(|_, cx| {
+            crate::usage::Usage::update(cx, &usage_key, |u| u.updated_at = Some(now - 20 * 60));
+        });
+        workspace.update(cx, |w, cx| w.maybe_refresh_active_usage(cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let usage = cx.update(|_, cx| crate::usage::Usage::get(cx, &usage_key).cloned().unwrap());
+        assert_eq!(usage.plan.as_deref(), Some("max"));
+        assert!((usage.windows[0].utilization - 0.1).abs() < 1e-6);
+        assert!(usage.updated_at.is_some_and(|at| at >= now));
+        assert!(!cx.update(|_, cx| crate::usage::Usage::is_refreshing(cx, &usage_key)));
+
+        // Threshold 0 (Off): stale reading does not auto-refresh.
+        workspace.update(cx, |w, cx| w.update_settings(cx, |s| s.usage_refresh_minutes = 0));
+        cx.update(|_, cx| {
+            crate::usage::Usage::update(cx, &usage_key, |u| u.updated_at = Some(now - 3600));
+        });
+        workspace.update(cx, |w, cx| w.maybe_refresh_active_usage(cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "Off disables automatic refresh");
+
+        // Clicking the ↻ button in the Usage card still refreshes immediately.
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(SharedString::from("refresh-usage")).is_some(), "refresh button shown");
+            window.click(SharedString::from("refresh-usage"), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "manual refresh button always pulls");
+        let usage = cx.update(|_, cx| crate::usage::Usage::get(cx, &usage_key).cloned().unwrap());
+        assert!((usage.windows[0].utilization - 0.2).abs() < 1e-6);
+
+        // Failure backoff: a failed automatic probe backs off, while manual refresh retries at once.
+        workspace.update(cx, |w, cx| w.update_settings(cx, |s| s.usage_refresh_minutes = 15));
+        cx.update(|_, cx| {
+            crate::usage::Usage::update(cx, &usage_key, |u| u.updated_at = Some(now - 3600));
+        });
+        fail_next.store(true, Ordering::SeqCst);
+        workspace.update(cx, |w, cx| w.maybe_refresh_active_usage(cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        workspace.update(cx, |w, cx| w.maybe_refresh_active_usage(cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "recent failure backs off automatic retries");
+        fail_next.store(false, Ordering::SeqCst);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from("refresh-usage"), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "manual refresh bypasses failure backoff");
+    }
+
+    #[gpui_kit::test]
+    fn settings_general_changes_usage_refresh_threshold(cx: &mut TestAppContext) {
+        let (window, _workspace, paths, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|_, cx| cx.set_global(crate::settings::Settings::default()));
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("ctrl-,");
+        // General tab rows: DefaultAccount (0), EightyTwenty (1), UsageRefresh (2).
+        cx.simulate_keystrokes("down down");
+        // Default is 15m -> Right steps to 30m, Left back to 15m, Left to 5m, Left to Off (0).
+        cx.simulate_keystrokes("right");
+        assert_eq!(crate::settings::Settings::load(&paths).usage_refresh_minutes, 30);
+        cx.simulate_keystrokes("left left left");
+        assert_eq!(crate::settings::Settings::load(&paths).usage_refresh_minutes, 0);
+        // Enter cycles forward from Off (0) to 5m.
+        cx.simulate_keystrokes("enter");
+        assert_eq!(crate::settings::Settings::load(&paths).usage_refresh_minutes, 5);
     }
 }

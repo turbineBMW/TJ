@@ -321,6 +321,88 @@ pub fn list_commands(config_dir: Option<&std::path::Path>, cwd: &std::path::Path
     Ok(commands)
 }
 
+/// What `claude`'s `get_usage` control request reports for an account.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageSnapshot {
+    pub plan: Option<String>,
+    /// `Some` when `rate_limits` was an object (even if empty); `None` when absent.
+    pub windows: Option<Vec<UsageWindow>>,
+}
+
+/// The account's usage limits, read from a `get_usage` control request on a session that is
+/// stopped straight after (no prompt is sent, so it costs nothing). Blocking.
+pub fn fetch_usage(config_dir: Option<&std::path::Path>) -> anyhow::Result<UsageSnapshot> {
+    fetch_usage_from(std::path::Path::new("claude"), config_dir)
+}
+
+fn fetch_usage_from(binary: &std::path::Path, config_dir: Option<&std::path::Path>) -> anyhow::Result<UsageSnapshot> {
+    let mut command = Command::new(binary);
+    command
+        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+        // Only the usage snapshot is wanted: the user's SessionStart hooks needn't run for it.
+        .args(["--settings", r#"{"disableAllHooks":true}"#])
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    apply_config_dir(&mut command, config_dir);
+    let mut child = command.spawn().with_context(|| format!("could not start {}", binary.display()))?;
+    let mut stdin = child.stdin.take().context("claude stdin")?;
+    let stdout = child.stdout.take().context("claude stdout")?;
+    let write_requests = (|| -> std::io::Result<()> {
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "type": "control_request", "request_id": "tj-init", "request": { "subtype": "initialize" } })
+        )?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({ "type": "control_request", "request_id": "tj-usage", "request": { "subtype": "get_usage" } })
+        )?;
+        stdin.flush()
+    })();
+    if let Err(err) = write_requests {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err.into());
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(message) = serde_json::from_str::<Value>(&line)
+                && message["response"]["request_id"] == "tj-usage"
+            {
+                let _ = tx.send(message);
+                return;
+            }
+        }
+    });
+    let reply = rx.recv_timeout(std::time::Duration::from_secs(20));
+    let _ = child.kill();
+    let _ = child.wait();
+    let reply = reply.map_err(|err| match err {
+        std::sync::mpsc::RecvTimeoutError::Timeout => anyhow::anyhow!("claude did not answer get_usage in time"),
+        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+            anyhow::anyhow!("claude exited before answering get_usage")
+        }
+    })?;
+    parse_usage_response(&reply["response"])
+}
+
+fn parse_usage_response(response: &Value) -> anyhow::Result<UsageSnapshot> {
+    if response["subtype"] == "error" {
+        let error = text(response, "error").unwrap_or_else(|| "unknown error".into());
+        anyhow::bail!("claude get_usage failed: {error}");
+    }
+    let body = &response["response"];
+    Ok(UsageSnapshot {
+        plan: text(body, "subscription_type"),
+        windows: body["rate_limits"].is_object().then(|| usage_windows(&body["rate_limits"])),
+    })
+}
+
 /// Point `claude` at an account's config directory, or clear any inherited `CLAUDE_CONFIG_DIR`
 /// so the default account always uses `~/.claude`.
 fn apply_config_dir(command: &mut Command, config_dir: Option<&std::path::Path>) {
@@ -1410,6 +1492,52 @@ mod tests {
             .to_string(),
         );
         assert!(!missing.iter().any(|e| matches!(e, AgentEvent::Usage { .. })));
+    }
+
+    #[test]
+    fn fetch_usage_reads_control_response_without_sending_a_prompt() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("tj-claude-usage-{}", crate::store::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-claude");
+        let log = dir.join("seen.txt");
+        let config = dir.join("acct-config");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$CLAUDE_CONFIG_DIR\" > \"{log}\"\n\
+                 while IFS= read -r line; do\n\
+                   printf '%s\\n' \"$line\" >> \"{log}\"\n\
+                   case \"$line\" in\n\
+                     *'\"get_usage\"'*)\n\
+                       printf '%s\\n' '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"tj-usage\",\"response\":{{\"subscription_type\":\"max\",\"rate_limits\":{{\"limits\":[{{\"kind\":\"session\",\"group\":\"session\",\"percent\":35,\"severity\":\"normal\",\"resets_at\":null,\"scope\":null}}]}}}}}}}}'\n\
+                       sleep 5\n\
+                       ;;\n\
+                   esac\n\
+                 done\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let snapshot = fetch_usage_from(&script, Some(&config)).unwrap();
+        assert_eq!(snapshot.plan.as_deref(), Some("max"));
+        let windows = snapshot.windows.expect("rate_limits present");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].id, "five_hour");
+        assert!((windows[0].utilization - 0.35).abs() < 1e-9);
+
+        let seen = std::fs::read_to_string(&log).unwrap();
+        assert!(seen.starts_with(&format!("{}\n", config.display())));
+        assert!(seen.contains("\"initialize\""));
+        assert!(seen.contains("\"get_usage\""));
+        assert!(!seen.contains("\"user\""), "no prompt is sent");
+
+        let err = parse_usage_response(&json!({ "subtype": "error", "error": "not logged in" })).unwrap_err();
+        assert!(err.to_string().contains("not logged in"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -28,6 +28,9 @@ pub struct Settings {
     pub mono_font: Option<String>,
     /// Ask Claude to end finished work with an 80/20 summary (see `summary`); new sessions only.
     pub eighty_twenty: bool,
+    /// Refresh an account's usage in the background when the saved reading is older than this
+    /// many minutes (`0` turns automatic refresh off).
+    pub usage_refresh_minutes: u32,
     /// Shortcuts changed from their defaults: a command's id (see `keybindings::COMMANDS`) and
     /// its keys; an empty list leaves it without one. A table, so after the plain values.
     pub keybindings: BTreeMap<String, Vec<String>>,
@@ -46,6 +49,7 @@ impl Default for Settings {
             ui_font: None,
             mono_font: None,
             eighty_twenty: true,
+            usage_refresh_minutes: Self::DEFAULT_USAGE_REFRESH_MINUTES,
             keybindings: BTreeMap::new(),
             helper_models: BTreeMap::new(),
         }
@@ -56,6 +60,14 @@ impl gpui_kit::Global for Settings {}
 
 impl Settings {
     pub const MIN_OPACITY: f32 = 0.3;
+    pub const DEFAULT_USAGE_REFRESH_MINUTES: u32 = 15;
+    /// Preset staleness thresholds offered in Settings -> General (minutes; `0` is off).
+    pub const USAGE_REFRESH_CHOICES: [u32; 5] = [0, 5, 15, 30, 60];
+
+    /// The staleness threshold in seconds, or `0` when automatic refresh is off.
+    pub fn usage_refresh_secs(&self) -> i64 {
+        i64::from(self.usage_refresh_minutes) * 60
+    }
 
     /// The model `job` runs on.
     pub fn helper(&self, job: crate::helper::Job) -> crate::helper::Choice {
@@ -117,6 +129,7 @@ mod tests {
             cursor_glide_ms: 150,
             ui_font: Some("Noto Sans".into()),
             mono_font: Some("JetBrainsMono Nerd Font".into()),
+            usage_refresh_minutes: 30,
             ..Default::default()
         };
         settings.keybindings.insert("find".into(), vec!["ctrl-alt-f".into()]);
@@ -125,7 +138,11 @@ mod tests {
         assert_eq!(Settings::load(&paths), settings, "changed keys and fonts round-trip, an unbound key too");
         let old = "cursor_glide_ms = 90\ncursor_trail = true\n";
         std::fs::write(paths.config_dir.join("settings.toml"), old).unwrap();
-        assert_eq!(Settings::load(&paths).cursor_glide_ms, 90, "a file from before the trail went still loads");
+        let loaded_old = Settings::load(&paths);
+        assert_eq!(loaded_old.cursor_glide_ms, 90, "a file from before the trail went still loads");
+        assert_eq!(loaded_old.usage_refresh_minutes, 15, "missing refresh threshold defaults to 15 minutes");
+        assert_eq!(Settings::default().usage_refresh_secs(), 900);
+        assert_eq!(Settings { usage_refresh_minutes: 0, ..Default::default() }.usage_refresh_secs(), 0);
         assert_eq!(settings.sidebar_alpha(), 0.6);
         assert_eq!(settings.card_alpha(), 0.3, "cards are half as opaque as the frame");
         assert_eq!(Settings::default().sidebar_alpha(), 1.0, "off means opaque");

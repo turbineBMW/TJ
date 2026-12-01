@@ -10,7 +10,9 @@
 use std::path::PathBuf;
 
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, button::Button, button::ButtonVariants as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, button::Button, button::ButtonVariants as _,
+};
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use crate::activity::{Kind, State};
@@ -28,6 +30,8 @@ const CHANGE_ROW: f32 = 1.75;
 pub enum AgentSlotEvent {
     /// Open the review, scrolled to this file if given.
     OpenReview(Option<String>),
+    /// Refresh the active thread's account usage now.
+    RefreshUsage,
 }
 
 impl EventEmitter<AgentSlotEvent> for AgentSlot {}
@@ -197,7 +201,11 @@ impl AgentSlot {
         let t = view.read(cx);
         // A Claude thread shows its account's limits; another agent's, the agent's own.
         let claude = t.agent_kind == crate::agent::AgentKind::Claude;
-        let account = crate::usage::Usage::get(cx, &t.usage_key()).cloned().unwrap_or_default();
+        let usage_key = t.usage_key();
+        let account = crate::usage::Usage::get(cx, &usage_key).cloned().unwrap_or_default();
+        let refreshing = crate::usage::Usage::is_refreshing(cx, &usage_key);
+        let can_refresh =
+            matches!(t.agent_kind, crate::agent::AgentKind::Claude | crate::agent::AgentKind::Antigravity);
         // Before the first turn, the room the model had last time.
         let window =
             t.context_window.or_else(|| t.model_name().and_then(|m| crate::usage::Usage::context_window(cx, &m)));
@@ -327,6 +335,9 @@ impl AgentSlot {
             other => other.to_string(),
         });
         let badge = h_flex()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
             .gap_1()
             .px_1p5()
             .rounded_full()
@@ -338,6 +349,14 @@ impl AgentSlot {
             .child("👤")
             .child(account_name)
             .children(plan.map(|plan| div().font_weight(FontWeight::SEMIBOLD).child(format!("· {plan}"))));
+        let refresh_tip = if refreshing {
+            "Refreshing usage…".to_string()
+        } else {
+            match account.updated_at {
+                Some(at) => format!("Refresh usage now (checked {})", crate::usage::checked_ago(at, now)),
+                None => "Refresh usage now".to_string(),
+            }
+        };
         let quiet = account.windows.is_empty().then(|| {
             div().text_xs().text_color(muted).child(if claude {
                 "No usage limits reported yet; they show once Claude starts on this account.".to_string()
@@ -354,9 +373,21 @@ impl AgentSlot {
             .pb_3()
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_1p5()
+                    .items_center()
                     .child(div().flex_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("USAGE"))
-                    .child(badge),
+                    .child(badge)
+                    .when(can_refresh, |el| {
+                        el.child(
+                            Button::new("refresh-usage")
+                                .xsmall()
+                                .ghost()
+                                .disabled(refreshing)
+                                .label(if refreshing { "…" } else { "↻" })
+                                .tooltip(refresh_tip)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentSlotEvent::RefreshUsage))),
+                        )
+                    }),
             )
             .children(quiet)
             .children(rows)
