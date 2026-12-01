@@ -4,9 +4,9 @@
 //! Laid out like a GNOME app: no title bar; the headers move it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::base::{h_flex, v_flex};
@@ -95,8 +95,32 @@ const IDLE_STOP: Duration = Duration::from_secs(10 * 60);
 const IDLE_KEEP: usize = 3;
 /// How often reminders picked on a notification are checked for being due.
 const REMINDER_CHECK: Duration = Duration::from_secs(15);
-/// How often every project's folder is checked for uncommitted changes, for the sidebar.
+/// How often the sidebar's counts of uncommitted files are looked over, and the least time
+/// between two checks of one project's folder.
 const DIRTY_CHECK: Duration = Duration::from_secs(5);
+/// How often a quiet project's folder is checked: one with no agent working in it that isn't
+/// the project on screen in a focused window. Also the longest any project waits.
+const DIRTY_CHECK_QUIET: Duration = Duration::from_secs(10 * 60);
+/// A check that took a while waits this many times as long before the next, so `git status`
+/// in a huge folder never uses more than about a tenth of a core.
+const DIRTY_BACKOFF: u32 = 10;
+
+/// How long after a check of a project's folder the next one waits. `lively` is a project an
+/// agent works in, or the one on screen in a focused window; `took` is how long the last
+/// check ran.
+fn dirty_wait(lively: bool, took: Duration) -> Duration {
+    if !lively {
+        return DIRTY_CHECK_QUIET;
+    }
+    (took * DIRTY_BACKOFF).clamp(DIRTY_CHECK, DIRTY_CHECK_QUIET)
+}
+
+/// When a project's folder was last checked for uncommitted changes, and how long that took.
+#[derive(Clone, Copy)]
+struct DirtyChecked {
+    at: Instant,
+    took: Duration,
+}
 
 /// How the workspace starts.
 #[derive(Default)]
@@ -161,6 +185,11 @@ pub struct Workspace {
     /// repository, or not checked yet).
     dirty: HashMap<String, usize>,
     dirty_checking: bool,
+    /// Each project's last check, which sets when its next one is due.
+    dirty_checked: HashMap<String, DirtyChecked>,
+    /// Projects where something just happened (a turn ended, say): their next check comes as
+    /// soon as a lively project's would.
+    dirty_nudged: HashSet<String>,
     /// Per account: the models `claude` offers it (loaded once, in the background).
     models: HashMap<String, Vec<crate::agent::ModelChoice>>,
     /// The models `agy models` lists, for the Models tab (empty without `agy`).
@@ -263,6 +292,8 @@ impl Workspace {
             changes: HashMap::new(),
             dirty: HashMap::new(),
             dirty_checking: false,
+            dirty_checked: HashMap::new(),
+            dirty_nudged: HashSet::new(),
             models: HashMap::new(),
             agy_models: None,
             agy_models_loading: false,
@@ -628,6 +659,9 @@ impl Workspace {
                 if let Some(changes) = this.state.thread(&id).and_then(|(p, _)| this.changes.get(&p.id)).cloned() {
                     changes.update(cx, |c, cx| c.refresh(cx));
                 }
+                if let Some(project) = this.state.thread(&id).map(|(p, _)| p.id.clone()) {
+                    this.dirty_nudged.insert(project);
+                }
                 this.check_dirty(cx);
                 cx.notify();
             }));
@@ -890,6 +924,8 @@ impl Workspace {
         self._subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             this.mark_shown_seen(cx);
+            // Back in focus, the project on screen is lively again: bring its count up to date.
+            this.check_dirty(cx);
         }));
         let (workspace, handle) = (cx.entity().downgrade(), window.window_handle());
         cx.on_system_notification_response(move |response, cx| {
@@ -1158,6 +1194,8 @@ impl Workspace {
         self.pr_changes.retain(|key, _| !key.starts_with(&format!("{project_id}#")));
         self.changes.remove(project_id);
         self.dirty.remove(project_id);
+        self.dirty_checked.remove(project_id);
+        self.dirty_nudged.remove(project_id);
         self.show_archived.remove(project_id);
         if let Some(gone) = self.active.take_if(|id| project.threads.iter().any(|t| &t.id == id)) {
             self.pick_active(&gone, window, cx);
@@ -1296,29 +1334,79 @@ impl Workspace {
 
     // ---------- uncommitted changes ----------
 
-    /// Count, in the background, each project's files with uncommitted changes. A call while a
-    /// check runs is dropped: the poll comes round again in a few seconds.
+    /// The projects whose uncommitted files change soonest: those an agent works in, and the
+    /// one on screen while the window is focused.
+    fn lively_projects(&self, cx: &App) -> HashSet<String> {
+        let mut lively: HashSet<String> = self
+            .threads
+            .iter()
+            .filter(|(_, thread)| thread.read(cx).status == Status::Running)
+            .filter_map(|(id, _)| self.state.thread(id).map(|(p, _)| p.id.clone()))
+            .collect();
+        if self.window_active {
+            lively.extend(self.active_project_id());
+        }
+        lively
+    }
+
+    /// Count, in the background, the files with uncommitted changes in each project that is
+    /// due a check: every few seconds for a lively project, every ten minutes for the rest,
+    /// and less often for a folder `git status` is slow in (see [`dirty_wait`]). A call while
+    /// a check runs is dropped: the poll comes round again in a few seconds.
     fn check_dirty(&mut self, cx: &mut Context<Self>) {
         if self.dirty_checking {
             return;
         }
+        let lively = self.lively_projects(cx);
+        let now = Instant::now();
+        let folders: Vec<(String, PathBuf)> = self
+            .state
+            .projects
+            .iter()
+            .filter(|p| {
+                self.dirty_checked.get(&p.id).is_none_or(|last| {
+                    let lively = lively.contains(&p.id) || self.dirty_nudged.contains(&p.id);
+                    now.saturating_duration_since(last.at) >= dirty_wait(lively, last.took)
+                })
+            })
+            .map(|p| (p.id.clone(), p.path.clone()))
+            .collect();
+        if folders.is_empty() {
+            return;
+        }
+        for (id, _) in &folders {
+            self.dirty_nudged.remove(id);
+        }
         self.dirty_checking = true;
-        let folders: Vec<(String, PathBuf)> =
-            self.state.projects.iter().map(|p| (p.id.clone(), p.path.clone())).collect();
         cx.spawn(async move |this, cx| {
-            let counts: HashMap<String, usize> = cx
+            let counts: Vec<(String, Option<usize>, DirtyChecked)> = cx
                 .background_executor()
                 .spawn(async move {
                     folders
                         .into_iter()
-                        .filter_map(|(id, path)| crate::changes::dirty_count(&path).map(|n| (id, n)))
+                        .map(|(id, path)| {
+                            let start = Instant::now();
+                            let count = crate::changes::dirty_count(&path);
+                            (id, count, DirtyChecked { at: Instant::now(), took: start.elapsed() })
+                        })
                         .collect()
                 })
                 .await;
             let _ = this.update(cx, |this: &mut Workspace, cx| {
                 this.dirty_checking = false;
-                if this.dirty != counts {
-                    this.dirty = counts;
+                let mut changed = false;
+                for (id, count, checked) in counts {
+                    // Removed while the check ran.
+                    if this.state.project(&id).is_none() {
+                        continue;
+                    }
+                    this.dirty_checked.insert(id.clone(), checked);
+                    changed |= match count {
+                        Some(n) => this.dirty.insert(id, n) != Some(n),
+                        None => this.dirty.remove(&id).is_some(),
+                    };
+                }
+                if changed {
                     cx.notify();
                 }
             });
@@ -3188,7 +3276,7 @@ fn account_dirs(accounts: &Accounts, home: &std::path::Path, enabled: bool) -> c
 
 #[cfg(test)]
 mod tests {
-    use super::{Launch, Workspace};
+    use super::{DIRTY_CHECK, Launch, Workspace, dirty_wait};
     use crate::store::{Paths, State, new_id};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -3237,6 +3325,21 @@ mod tests {
             gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(launch, window, cx))).unwrap()
         });
         (window, workspace, paths, project)
+    }
+
+    #[test]
+    fn a_quiet_or_slow_project_is_checked_for_changes_less_often() {
+        use std::time::Duration;
+        let (ms, min) = (Duration::from_millis, |m: u64| Duration::from_secs(m * 60));
+        // A lively project with a quick `git status`: every few seconds.
+        assert_eq!(dirty_wait(true, ms(20)), DIRTY_CHECK);
+        // A four-second check waits forty seconds, however lively the project.
+        assert_eq!(dirty_wait(true, Duration::from_secs(4)), Duration::from_secs(40));
+        // Never longer than a quiet project waits.
+        assert_eq!(dirty_wait(true, min(5)), min(10));
+        // No agent working and not on screen: ten minutes, quick or not.
+        assert_eq!(dirty_wait(false, ms(20)), min(10));
+        assert_eq!(dirty_wait(false, Duration::from_secs(4)), min(10));
     }
 
     #[gpui_kit::test]
