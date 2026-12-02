@@ -164,6 +164,11 @@ impl NotesView {
         }
     }
 
+    pub fn set_project_name(&mut self, name: String, cx: &mut Context<Self>) {
+        self.project_name = name;
+        cx.notify();
+    }
+
     /// The tab's title, with how many notes are still to do.
     pub fn title(&self, cx: &App) -> String {
         match self.store.read(cx).pending(&self.project_id) {

@@ -55,6 +55,13 @@ const LIVE_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 type UsageFetcher =
     std::sync::Arc<dyn Fn(AgentKind, &str) -> anyhow::Result<crate::agent::claude::UsageSnapshot> + Send + Sync>;
 
+/// Which sidebar entry is currently being renamed in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RenameTarget {
+    Thread(String),
+    Project(String),
+}
+
 /// Which width-hidden sidebar is currently shown as a floating overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HoverOverlay {
@@ -212,8 +219,8 @@ pub struct Workspace {
     /// When an automatic background usage probe last failed, by usage key, for backoff.
     usage_failed: HashMap<String, Instant>,
     no_summaries: bool,
-    /// The thread whose title is being edited in the sidebar, and the editor.
-    renaming: Option<(String, Entity<InputState>)>,
+    /// The sidebar entry (thread or project) being renamed in place, and its editor.
+    renaming: Option<(RenameTarget, Entity<InputState>)>,
     /// Projects whose archived threads are listed.
     show_archived: std::collections::HashSet<String>,
     /// Per project: the icon found in its folder, once looked for (`None` inside: there isn't one).
@@ -1088,29 +1095,51 @@ impl Workspace {
     fn start_rename(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, meta)) = self.state.thread(thread_id) else { return };
         let title = meta.title.clone().unwrap_or_default();
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(title).placeholder("Thread name"));
+        self.begin_rename(RenameTarget::Thread(thread_id.to_string()), title, "Thread name", window, cx);
+    }
+
+    /// Edit a project's name in place in the sidebar.
+    fn start_rename_project(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.state.project(project_id) else { return };
+        let name = project.name.clone();
+        self.begin_rename(RenameTarget::Project(project_id.to_string()), name, "Project name", window, cx);
+    }
+
+    fn begin_rename(
+        &mut self,
+        target: RenameTarget,
+        value: String,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(placeholder));
         input.update(cx, |i, cx| {
             i.focus(window, cx);
             i.select_all(window, cx);
         });
-        let id = thread_id.to_string();
+        let expected = target.clone();
         self._subscriptions.push(cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
-                && this.renaming.as_ref().is_some_and(|(r, _)| *r == id)
+                && this.renaming.as_ref().is_some_and(|(r, _)| *r == expected)
             {
                 this.finish_rename(true, cx);
             }
         }));
-        self.renaming = Some((thread_id.to_string(), input));
+        self.renaming = Some((target, input));
         cx.notify();
     }
 
-    /// Keep (or drop) the title being typed. An empty title lets TJ name the thread again.
+    /// Keep (or drop) the name being typed. An empty title lets TJ name a thread again, or resets
+    /// a project back to its folder's name.
     fn finish_rename(&mut self, keep: bool, cx: &mut Context<Self>) {
-        let Some((id, input)) = self.renaming.take() else { return };
+        let Some((target, input)) = self.renaming.take() else { return };
         if keep {
-            let title = input.read(cx).value().trim().to_string();
-            self.rename_thread(&id, &title, cx);
+            let value = input.read(cx).value().trim().to_string();
+            match target {
+                RenameTarget::Thread(id) => self.rename_thread(&id, &value, cx),
+                RenameTarget::Project(id) => self.rename_project(&id, &value, cx),
+            }
         }
         if self.hover_overlay == Some(HoverOverlay::Sidebar)
             && self.hovered_panel != Some(HoverOverlay::Sidebar)
@@ -1130,6 +1159,30 @@ impl Workspace {
             meta.named = !title.is_empty();
             meta.title = meta.named.then(|| title.to_string()).or(meta.title.take());
             self.save();
+        }
+        cx.notify();
+    }
+
+    /// Rename a project in TJ. An empty name resets it to the folder's name.
+    fn rename_project(&mut self, project_id: &str, name: &str, cx: &mut Context<Self>) {
+        let name = name.trim();
+        let Some(project) = self.state.project_mut(project_id) else { return };
+        let new_name = if name.is_empty() { store::default_project_name(&project.path) } else { name.to_string() };
+        if project.name == new_name {
+            return;
+        }
+        project.name = new_name.clone();
+        let path = project.path.clone();
+        self.save();
+        self.refresh_menus(cx);
+        if let Some(view) = self.notes_views.get(project_id).cloned() {
+            view.update(cx, |v, cx| v.set_project_name(new_name.clone(), cx));
+        }
+        if let Some(view) = self.prs_views.get(project_id).cloned() {
+            view.update(cx, |v, cx| v.set_project_name(new_name.clone(), cx));
+        }
+        if self.notes.read(cx).book(project_id).is_some() {
+            self.notes.update(cx, |n, cx| n.edit(project_id, &new_name, &path, |_| {}, cx));
         }
         cx.notify();
     }
@@ -1176,6 +1229,7 @@ impl Workspace {
             // Picked while the thread is still known, so its project's threads come first.
             self.pick_active(thread_id, window, cx);
         }
+        self.renaming.take_if(|(target, _)| matches!(target, RenameTarget::Thread(id) if id == thread_id));
         // Dropping the view ends its Claude process.
         self.threads.remove(thread_id);
         self.state.remove_thread(thread_id);
@@ -1233,6 +1287,10 @@ impl Workspace {
         self.dirty_checked.remove(project_id);
         self.dirty_nudged.remove(project_id);
         self.show_archived.remove(project_id);
+        self.renaming.take_if(|(target, _)| match target {
+            RenameTarget::Project(id) => id == project_id,
+            RenameTarget::Thread(id) => project.threads.iter().any(|t| &t.id == id),
+        });
         if let Some(gone) = self.active.take_if(|id| project.threads.iter().any(|t| &t.id == id)) {
             self.pick_active(&gone, window, cx);
         }
@@ -1293,7 +1351,10 @@ impl Workspace {
     /// finished, so none of those is lost in the history.
     fn pinned(&self, meta: &store::ThreadMeta, cx: &App) -> bool {
         self.active.as_deref() == Some(meta.id.as_str())
-            || self.renaming.as_ref().is_some_and(|(id, _)| *id == meta.id)
+            || self
+                .renaming
+                .as_ref()
+                .is_some_and(|(target, _)| matches!(target, RenameTarget::Thread(id) if *id == meta.id))
             || self.threads.get(&meta.id).is_some_and(|t| t.read(cx).status != Status::Idle)
             || meta.unseen.is_some()
     }
@@ -2637,7 +2698,10 @@ impl Workspace {
             let dot = (status == Status::AwaitingApproval && unseen.is_none()).then_some(waiting);
             let mark = MARK_SIZE * if status == Status::Running { breath } else { 1.0 };
             let selected = active.as_deref() == Some(meta.id.as_str());
-            let editing = renaming.as_ref().filter(|(r, _)| *r == meta.id).map(|(_, input)| input.clone());
+            let editing = renaming
+                .as_ref()
+                .filter(|(target, _)| matches!(target, RenameTarget::Thread(id) if *id == meta.id))
+                .map(|(_, input)| input.clone());
             let label = div()
                 .flex_1()
                 .min_w_0()
@@ -2754,13 +2818,17 @@ impl Workspace {
             let archived_rows: Vec<_> =
                 if showing_archived { archived.iter().map(|t| thread_row(t, cx)).collect() } else { Vec::new() };
             let image_choices = self.image_choices(&project.id, cx);
+            let editing_project = renaming
+                .as_ref()
+                .filter(|(target, _)| matches!(target, RenameTarget::Project(id) if *id == project.id))
+                .map(|(_, input)| input.clone());
             let header_menu = {
                 let (workspace, id) = (workspace.clone(), project.id.clone());
                 move |menu: PopupMenu, window: &mut Window, menu_cx: &mut Context<_>| {
                     let menu_entity = menu_cx.entity();
                     workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&menu_entity, window, cx));
-                    let (w1, w2, w3) = (workspace.clone(), workspace.clone(), workspace.clone());
-                    let (i1, i2, i3) = (id.clone(), id.clone(), id.clone());
+                    let (w1, w2, w3, w4) = (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
+                    let (i1, i2, i3, i4) = (id.clone(), id.clone(), id.clone(), id.clone());
                     let menu = menu
                         .item(
                             PopupMenuItem::new("New thread")
@@ -2769,7 +2837,10 @@ impl Workspace {
                         .item(PopupMenuItem::new("Notes").on_click(move |_, window, cx| {
                             w3.update(cx, |w, cx| w.open_project_notes(&i3, window, cx))
                         }))
-                        .separator();
+                        .separator()
+                        .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
+                            w4.update(cx, |w, cx| w.start_rename_project(&i4, window, cx))
+                        }));
                     image_choices.add_to(menu).separator().item(PopupMenuItem::new("Remove from TJ…").on_click(
                         move |_, window, cx| w2.update(cx, |w, cx| w.confirm_remove_project(&i2, window, cx)),
                     ))
@@ -2787,67 +2858,82 @@ impl Workspace {
                     .child(
                         h_flex()
                             .id(SharedString::from(format!("project-{}", project.id)))
+                            .test_support()
                             .px_4()
                             .pt_2()
                             .pb_1()
                             .gap_2()
                             .child(self.project_avatar(project, 18., cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child(project.name.to_uppercase()),
-                            )
-                            .when(dirty > 0, |el| {
-                                el.child(
-                                    Button::new(SharedString::from(format!("project-dirty-{}", project.id)))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(IconName::FileDiff).text_color(cx.theme().danger))
-                                        .label(dirty.to_string())
-                                        .tooltip(format!(
-                                            "{dirty} file{} with uncommitted changes",
-                                            if dirty == 1 { "" } else { "s" }
+                            .map(|el| match editing_project {
+                                Some(input) => el.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .capture_action(cx.listener(
+                                            |this, _: &gpui_kit::component::input::Escape, _, cx| {
+                                                this.finish_rename(false, cx);
+                                                cx.stop_propagation();
+                                            },
                                         ))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.review_project(&review_id, window, cx)
-                                        })),
-                                )
-                            })
-                            .when(pending_notes > 0, |el| {
-                                el.child(
-                                    Button::new(SharedString::from(format!("project-notes-{}", project.id)))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::StickyNote)
-                                        .label(pending_notes.to_string())
-                                        .tooltip(format!(
-                                            "{pending_notes} note{} to do",
-                                            if pending_notes == 1 { "" } else { "s" }
-                                        ))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_project_notes(&notes_id, window, cx)
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new(SharedString::from(format!("new-thread-{}", project.id)))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("+")
-                                    .tooltip("New thread")
-                                    .on_click(
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.new_thread(&project_id, window, cx)
-                                        }),
+                                        .child(Input::new(&input).xsmall())
+                                        .child(crate::caret::overlay(&input)),
+                                ),
+                                None => el
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(muted)
+                                            .child(project.name.to_uppercase()),
+                                    )
+                                    .when(dirty > 0, |el| {
+                                        el.child(
+                                            Button::new(SharedString::from(format!("project-dirty-{}", project.id)))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(Icon::new(IconName::FileDiff).text_color(cx.theme().danger))
+                                                .label(dirty.to_string())
+                                                .tooltip(format!(
+                                                    "{dirty} file{} with uncommitted changes",
+                                                    if dirty == 1 { "" } else { "s" }
+                                                ))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.review_project(&review_id, window, cx)
+                                                })),
+                                        )
+                                    })
+                                    .when(pending_notes > 0, |el| {
+                                        el.child(
+                                            Button::new(SharedString::from(format!("project-notes-{}", project.id)))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::StickyNote)
+                                                .label(pending_notes.to_string())
+                                                .tooltip(format!(
+                                                    "{pending_notes} note{} to do",
+                                                    if pending_notes == 1 { "" } else { "s" }
+                                                ))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.open_project_notes(&notes_id, window, cx)
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(SharedString::from(format!("new-thread-{}", project.id)))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("+")
+                                            .tooltip("New thread")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.new_thread(&project_id, window, cx)
+                                            })),
                                     ),
-                            )
+                            })
                             .context_menu(header_menu),
                     )
                     .children(open)
@@ -3804,6 +3890,114 @@ mod tests {
         cx.run_until_parked();
         let meta = State::load(&paths).unwrap().projects[0].threads[0].clone();
         assert_eq!((meta.title.as_deref(), meta.named), (Some("Changelog work"), false));
+    }
+
+    #[gpui_kit::test]
+    fn a_project_can_be_renamed_and_cleared_back_to_its_folder_name(cx: &mut TestAppContext) {
+        let (window, workspace, paths, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (project_id, folder_name, project_path) = workspace.read_with(cx, |w, _| {
+            let p = &w.state.projects[0];
+            (p.id.clone(), p.name.clone(), p.path.clone())
+        });
+        assert_eq!(folder_name, "demo-project");
+
+        // Give the project a notes file so we can verify its stored project name updates too.
+        let notes = workspace.read_with(cx, |w, _| w.notes.clone());
+        notes.update(cx, |n, cx| {
+            n.edit(
+                &project_id,
+                &folder_name,
+                &project_path,
+                |book| {
+                    book.add(crate::notes::NewNote { title: "Keep track".into(), ..Default::default() });
+                },
+                cx,
+            );
+        });
+
+        workspace.update_in(cx, |w, window, cx| w.start_rename_project(&project_id, window, cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_input("Core App");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert!(workspace.read_with(cx, |w, _| w.renaming.is_none()));
+        assert_eq!(State::load(&paths).unwrap().projects[0].name, "Core App");
+        let thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        assert_eq!(thread.read_with(cx, |t, _| t.menus.project_name.clone()), "Core App");
+        assert_eq!(
+            notes.read_with(cx, |n, _| n.book(&project_id).map(|b| b.project_name.clone())).as_deref(),
+            Some("Core App")
+        );
+
+        // Escape keeps the previous name and closes the inline editor.
+        workspace.update_in(cx, |w, window, cx| w.start_rename_project(&project_id, window, cx));
+        cx.simulate_input("Mistake");
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("escape");
+        assert!(workspace.read_with(cx, |w, _| w.renaming.is_none()));
+        assert_eq!(State::load(&paths).unwrap().projects[0].name, "Core App");
+
+        // Clearing the name resets it back to the folder's name.
+        workspace.update(cx, |w, cx| w.rename_project(&project_id, "   ", cx));
+        cx.run_until_parked();
+        assert_eq!(State::load(&paths).unwrap().projects[0].name, "demo-project");
+        assert_eq!(thread.read_with(cx, |t, _| t.menus.project_name.clone()), "demo-project");
+        assert_eq!(
+            notes.read_with(cx, |n, _| n.book(&project_id).map(|b| b.project_name.clone())).as_deref(),
+            Some("demo-project")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn right_clicking_a_project_in_the_sidebar_can_rename_it(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+        let (window, workspace, paths, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let project_id = workspace.read_with(cx, |w, _| w.state.projects[0].id.clone());
+
+        let header = cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find(SharedString::from(format!("project-{project_id}"))).expect("project header").bounds()
+        });
+        let spot = header.center();
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Right,
+            position: spot,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Right,
+            position: spot,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.run_until_parked();
+
+        // Menu items: New thread, Notes, (separator), Rename.
+        for _ in 0..3 {
+            cx.simulate_keystrokes("down");
+        }
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.run_until_parked();
+
+        assert!(
+            workspace.read_with(cx, |w, _| {
+                matches!(w.renaming.as_ref(), Some((super::RenameTarget::Project(id), _)) if *id == project_id)
+            }),
+            "choosing Rename from the project context menu starts inline renaming"
+        );
+        cx.simulate_input("Renamed From Menu");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        assert!(workspace.read_with(cx, |w, _| w.renaming.is_none()));
+        assert_eq!(State::load(&paths).unwrap().projects[0].name, "Renamed From Menu");
     }
 
     #[gpui_kit::test]
