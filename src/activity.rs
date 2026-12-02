@@ -24,8 +24,8 @@ use crate::thread::ThreadView;
 use crate::tool_card::{self, ShellText};
 use crate::working::Spinner;
 
-/// The most of a background shell's output the dialog reads: the end of it.
-const TAIL_BYTES: u64 = 256 * 1024;
+/// The most of a background shell's output the dialog reads by default: the end of it.
+pub(crate) const TAIL_BYTES: u64 = 256 * 1024;
 /// How often an open background shell's output file is checked for more.
 const POLL_EVERY: Duration = Duration::from_millis(700);
 
@@ -147,15 +147,34 @@ pub fn read_tail(path: &Path) -> std::io::Result<(String, bool)> {
     Ok((text, cut))
 }
 
+/// The whole of a file, lossily decoded as UTF-8.
+fn read_all(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Human-readable file size for the truncation banner ("312 KB", "1.4 MB").
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 /// A background shell's output as last read from its file.
 struct Tail {
     file: PathBuf,
     /// The file's size and change time when read, so it's read again only when it changed.
     stamp: Option<(u64, SystemTime)>,
     failed: bool,
+    /// Whether the whole file was loaded instead of only the last [`TAIL_BYTES`].
+    show_all: bool,
     shell: Option<ShellText>,
     /// The start of the output was left out.
     cut: bool,
+    /// Total size of the file in bytes when read.
+    total_bytes: u64,
 }
 
 /// One entry of a thread's activity in a dialog, kept up to date while it runs. ← and → step
@@ -174,6 +193,8 @@ pub struct ActivityViewer {
     shown_prompt: Option<String>,
     shown_report: Option<String>,
     tail: Option<Tail>,
+    /// Whether to load the entire background shell output file instead of only the last [`TAIL_BYTES`].
+    show_all: bool,
     scroll: ScrollHandle,
     focus: FocusHandle,
     _observe: Subscription,
@@ -215,6 +236,7 @@ impl ActivityViewer {
             shown_prompt: None,
             shown_report: None,
             tail: None,
+            show_all: false,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _observe: observe,
@@ -249,8 +271,23 @@ impl ActivityViewer {
     /// Start showing `self.id`.
     fn show(&mut self, cx: &mut Context<Self>) {
         self.tail = None;
+        self.show_all = false;
         self.sync(cx);
         self.start_at_top_or_end();
+    }
+
+    /// Switch between the last [`TAIL_BYTES`] and the whole background output file.
+    pub fn toggle_show_all(&mut self, cx: &mut Context<Self>) {
+        self.show_all = !self.show_all;
+        if self.refresh_tail() {
+            cx.notify();
+        }
+    }
+
+    /// Whether the viewer is currently showing the whole background output file.
+    #[cfg(test)]
+    pub fn is_showing_all(&self) -> bool {
+        self.show_all
     }
 
     /// At the top, or at the end of a shell still printing.
@@ -301,20 +338,27 @@ impl ActivityViewer {
         let Some(file) = detail.output_file.clone() else { return self.tail.take().is_some() };
         let stamp = std::fs::metadata(&file).ok().map(|m| (m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
         let failed = detail.item.state == State::Failed;
-        if self.tail.as_ref().is_some_and(|t| t.file == file && t.stamp == stamp && t.failed == failed) {
+        let show_all = self.show_all;
+        if self
+            .tail
+            .as_ref()
+            .is_some_and(|t| t.file == file && t.stamp == stamp && t.failed == failed && t.show_all == show_all)
+        {
             return false;
         }
-        let (shell, cut) = match read_tail(&file) {
+        let read = if show_all { read_all(&file).map(|text| (text, false)) } else { read_tail(&file) };
+        let (shell, cut) = match read {
             Ok((text, cut)) => {
                 let mut shell = ShellText::new(&detail.command);
-                shell.finish(&text, failed);
+                shell.finish_unbounded(&text, failed);
                 (Some(shell), cut)
             }
             Err(_) => (None, false),
         };
+        let total_bytes = stamp.map_or(0, |(len, _)| len);
         let max = self.scroll.max_offset().y;
         let at_end = self.scroll.offset().y <= -max + px(4.);
-        self.tail = Some(Tail { file, stamp, failed, shell, cut });
+        self.tail = Some(Tail { file, stamp, failed, show_all, shell, cut, total_bytes });
         if at_end {
             self.scroll.scroll_to_bottom();
         }
@@ -401,7 +445,7 @@ impl ActivityViewer {
         (!note.is_empty()).then(|| note.to_string())
     }
 
-    fn body(&self, detail: &Detail, cx: &App) -> AnyElement {
+    fn body(&self, detail: &Detail, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let label = |text: &'static str| {
@@ -423,12 +467,61 @@ impl ActivityViewer {
                     (None, _) => detail.output.clone().filter(|_| detail.item.state == State::Failed),
                     _ => None,
                 };
+                let empty = problem.is_none() && !shell.has_output();
+                let banner = tail.and_then(|t| {
+                    if t.cut {
+                        let toggle = cx.entity().downgrade();
+                        Some(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(note(format!(
+                                    "Showing the last {} KB of {} total.",
+                                    TAIL_BYTES / 1024,
+                                    format_bytes(t.total_bytes),
+                                )))
+                                .child(Button::new("activity-show-all").xsmall().ghost().label("Show all").on_click(
+                                    move |_, _, cx| {
+                                        toggle.update(cx, |v, cx| v.toggle_show_all(cx)).ok();
+                                    },
+                                ))
+                                .into_any_element(),
+                        )
+                    } else if t.show_all && t.total_bytes > TAIL_BYTES {
+                        let toggle = cx.entity().downgrade();
+                        Some(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(note(format!("Showing all output ({}).", format_bytes(t.total_bytes))))
+                                .child(
+                                    Button::new("activity-show-tail")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(format!("Show last {} KB", TAIL_BYTES / 1024))
+                                        .on_click(move |_, _, cx| {
+                                            toggle.update(cx, |v, cx| v.toggle_show_all(cx)).ok();
+                                        }),
+                                )
+                                .into_any_element(),
+                        )
+                    } else {
+                        None
+                    }
+                });
                 v_flex()
                     .gap_2()
-                    .when(tail.is_some_and(|t| t.cut), |el| {
-                        el.child(note(format!("Showing the last {} KB of its output.", TAIL_BYTES / 1024)))
-                    })
+                    .children(banner)
                     .child(tool_card::shell_panel(&shell, None, cx))
+                    .when(empty, |el| {
+                        el.child(
+                            div().text_sm().italic().text_color(muted).child(if detail.item.state == State::Running {
+                                "No output yet."
+                            } else {
+                                "No output."
+                            }),
+                        )
+                    })
                     .children(problem.map(|p| div().text_sm().text_color(theme.danger).child(p)))
                     .children(detail.output_file.as_ref().map(|file| note(format!("Output file: {}", file.display()))))
                     .into_any_element()
@@ -568,13 +661,21 @@ pub fn dialog(dialog: Dialog, viewer: &Entity<ActivityViewer>, window: &mut Wind
 
 #[cfg(test)]
 mod tests {
-    use super::{TAIL_BYTES, read_tail, took};
+    use super::{TAIL_BYTES, format_bytes, read_all, read_tail, took};
     use std::time::Duration;
 
     #[test]
     fn took_drops_the_word() {
         assert_eq!(took(Duration::from_millis(2400)), "2.4s");
         assert_eq!(took(Duration::from_secs(72)), "1m 12s");
+    }
+
+    #[test]
+    fn format_bytes_uses_kb_and_mb() {
+        assert_eq!(format_bytes(512), "1 KB");
+        assert_eq!(format_bytes(300 * 1024), "300 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes(1536 * 1024), "1.5 MB");
     }
 
     #[test]
@@ -587,15 +688,20 @@ mod tests {
 
         let long = dir.join("long.output");
         let line = "x".repeat(99) + "\n";
-        let text = line.repeat((TAIL_BYTES as usize / line.len()) + 50) + "last\n";
+        let text = format!("first\n{}last\n", line.repeat((TAIL_BYTES as usize / line.len()) + 50));
         std::fs::write(&long, &text).unwrap();
         let (tail, cut) = read_tail(&long).unwrap();
         assert!(cut);
         assert!(tail.len() <= TAIL_BYTES as usize);
         assert!(tail.starts_with(&line), "starts on a whole line");
         assert!(tail.ends_with("last\n"));
+        assert!(!tail.starts_with("first\n"));
+
+        let all = read_all(&long).unwrap();
+        assert_eq!(all, text);
 
         assert!(read_tail(&dir.join("gone.output")).is_err());
+        assert!(read_all(&dir.join("gone.output")).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

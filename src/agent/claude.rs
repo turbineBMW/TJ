@@ -30,8 +30,8 @@ pub const TESTED_VERSION: &str = "2.1.331";
 
 const STDERR_LINES_KEPT: usize = 40;
 
-/// Added to Claude's system prompt in every TJ session: how TJ shows commands, so the agent
-/// writes them in a form its Copy and Run in terminal buttons can take whole.
+/// Added to every agent's system prompt in TJ: how TJ shows commands so its Copy and Run in
+/// terminal buttons can take them whole, and that TJ live-tails background shell output.
 pub const TJ_INSTRUCTIONS: &str = "You are running inside TJ, a desktop app. \
 In your replies, every fenced code block gets a Copy button, and a shell block (```bash, ```sh, ```zsh) \
 also gets a Run in terminal button that puts its contents on a new terminal's command line for the user \
@@ -41,7 +41,13 @@ assignment followed by the command that uses it: give each its own block, in the
 - One command may span lines with trailing backslashes or a pipeline; that still counts as one.
 - Mark the block as ```bash (or the shell it is for). Leave out prompts such as `$ ` and leave output out \
 of the block.
-- When the user has to fill in a value, say which one in the text before the block.";
+- When the user has to fill in a value, say which one in the text before the block.
+
+TJ also streams a background shell's stdout and stderr live in its Activity viewer so the user can watch \
+what is happening. When you start a long-running task in the background, let its output reach stdout/stderr \
+(for example, run the command directly, `tee` to a log file, or tail the log while waiting on another unit) \
+instead of hiding all output behind a silent wait loop or redirecting it away. Skip this for Monitor calls, \
+where every line printed wakes you up.";
 
 /// What TJ adds to every agent's system prompt: [`TJ_INSTRUCTIONS`], then what the notes
 /// are for when the session has them, then the 80/20 summary when it's asked for.
@@ -1713,6 +1719,7 @@ mod tests {
         let at = args.iter().position(|a| a == "--append-system-prompt").expect("flag");
         assert_eq!(args[at + 1], TJ_INSTRUCTIONS);
         assert!(TJ_INSTRUCTIONS.contains("exactly one command in each code block"));
+        assert!(TJ_INSTRUCTIONS.contains("Activity viewer"));
         let args = SessionOptions { eighty_twenty: true, ..Default::default() }.args();
         let at = args.iter().position(|a| a == "--append-system-prompt").expect("flag");
         assert!(args[at + 1].starts_with(TJ_INSTRUCTIONS), "the 80/20 rule comes after TJ's own");
