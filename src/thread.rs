@@ -5555,6 +5555,76 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_background_shell_viewer_can_toggle_between_tail_and_full_output(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let dir = std::env::temp_dir().join(format!("tj-activity-show-all-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = dir.join("long.output");
+        let empty = dir.join("empty.output");
+        let line = "x".repeat(99) + "\n";
+        let full = format!(
+            "start-marker\n{}end-marker\n",
+            line.repeat((crate::activity::TAIL_BYTES as usize / line.len()) + 20)
+        );
+        std::fs::write(&long, &full).unwrap();
+        std::fs::write(&empty, "").unwrap();
+
+        let started = |id: &str, command: &str| AgentEvent::ToolStarted {
+            id: id.into(),
+            name: "Bash".into(),
+            input: serde_json::json!({ "command": command, "run_in_background": true }),
+        };
+        let launched = |id: &str, path: &std::path::Path| AgentEvent::ToolFinished {
+            id: id.into(),
+            output: format!("Command running in background. Output is being written to: {}.", path.display()),
+            is_error: false,
+            images: Vec::new(),
+            took_ms: None,
+        };
+        thread.update(cx, |t, cx| {
+            t.send("Run two background commands", cx);
+            t.handle(started("b1", "./big-build.sh"), cx);
+            t.handle(launched("b1", &long), cx);
+            t.handle(started("b2", "./quiet.sh"), cx);
+            t.handle(launched("b2", &empty), cx);
+        });
+
+        let viewer = thread.update_in(cx, |t, window, cx| t.open_activity("b1", window, cx)).expect("a viewer");
+        // Default keeps only the last 256 KB tail.
+        let tail = viewer.read_with(cx, |v, _| (v.is_showing_all(), v.tail_text().unwrap()));
+        assert!(!tail.0);
+        assert!(!tail.1.starts_with("start-marker"));
+        assert!(tail.1.ends_with("end-marker"));
+
+        // Toggling loads the entire output file.
+        viewer.update(cx, |v, cx| v.toggle_show_all(cx));
+        let all = viewer.read_with(cx, |v, _| (v.is_showing_all(), v.tail_text().unwrap()));
+        assert!(all.0);
+        assert!(all.1.starts_with("start-marker"));
+        assert!(all.1.ends_with("end-marker"));
+
+        // Stepping to another entry resets show_all, and an empty file stays empty without error.
+        viewer.update(cx, |v, cx| v.step(1, cx));
+        let quiet = viewer.read_with(cx, |v, _| (v.is_showing_all(), v.tail_text()));
+        assert_eq!(quiet, (false, Some(String::new())));
+
+        // Toggling back on b1 returns to tail mode cleanly.
+        viewer.update(cx, |v, cx| v.step(-1, cx));
+        viewer.update(cx, |v, cx| v.toggle_show_all(cx));
+        assert!(viewer.read_with(cx, |v, _| v.is_showing_all()));
+        viewer.update(cx, |v, cx| v.toggle_show_all(cx));
+        let back_to_tail = viewer.read_with(cx, |v, _| (v.is_showing_all(), v.tail_text().unwrap()));
+        assert!(!back_to_tail.0);
+        assert!(!back_to_tail.1.starts_with("start-marker"));
+        assert!(back_to_tail.1.ends_with("end-marker"));
+
+        cx.update(|window, cx| window.close_dialog(cx));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui_kit::test]
     fn a_bash_card_with_one_long_wrapping_line_is_cut_off_by_its_height(cx: &mut TestAppContext) {
         use gpui_kit::component::WindowExt as _;
         let (window, thread) = open(cx);

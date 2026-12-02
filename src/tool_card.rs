@@ -265,10 +265,25 @@ impl ShellText {
     }
 
     pub fn finish(&mut self, output: &str, failed: bool) {
-        let output = clean(output);
+        self.finish_cleaned(clean(output), failed);
+    }
+
+    /// Like [`Self::finish`], without truncating at the card's `OUTPUT_LIMIT`. Used by the
+    /// activity dialog, which already bounds what it reads (256 KB tail, or the whole file
+    /// when the user asks for it).
+    pub fn finish_unbounded(&mut self, output: &str, failed: bool) {
+        self.finish_cleaned(clean_with_limit(output, None), failed);
+    }
+
+    fn finish_cleaned(&mut self, output: String, failed: bool) {
         self.output = (!output.trim().is_empty()).then(|| Highlighted::output(output));
         self.failed = failed;
         self.shorten();
+    }
+
+    /// Whether the command printed anything non-empty.
+    pub fn has_output(&self) -> bool {
+        self.output.is_some()
     }
 
     /// What the command printed, as shown.
@@ -968,10 +983,16 @@ fn pretty_json(text: &str) -> String {
 
 /// Text ready to draw: terminal colour codes stripped, tabs as spaces, trimmed to the limit.
 fn clean(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(OUTPUT_LIMIT));
+    clean_with_limit(text, Some(OUTPUT_LIMIT))
+}
+
+fn clean_with_limit(text: &str, limit: Option<usize>) -> String {
+    let mut out = String::with_capacity(limit.map_or(text.len(), |max| text.len().min(max)));
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if out.len() >= OUTPUT_LIMIT {
+        if let Some(max) = limit
+            && out.len() >= max
+        {
             out.push_str("\n… (cut short)");
             break;
         }
