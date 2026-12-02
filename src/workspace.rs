@@ -84,6 +84,7 @@ gpui_kit::actions!(
         ToggleStatus,
         NextProject,
         PreviousProject,
+        AddProject,
         NewThread,
         OpenSwitcher,
         OpenSettings,
@@ -2931,7 +2932,7 @@ impl Workspace {
                                     .ghost()
                                     .small()
                                     .icon(IconName::FolderPlus)
-                                    .tooltip("Add project")
+                                    .tooltip(crate::keybindings::tooltip("Add project", "add_project", cx))
                                     .on_click(cx.listener(|this, _, window, cx| this.add_project_dialog(window, cx))),
                             )
                             .child(if overlay {
@@ -3406,6 +3407,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleStatus, window, cx| this.toggle_status(window, cx)))
             .on_action(cx.listener(|this, _: &NextProject, window, cx| this.step_project(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousProject, window, cx| this.step_project(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &AddProject, window, cx| this.add_project_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| this.new_thread_here(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| this.open_switcher(window, cx)))
             .on_action(cx.listener(|this, _: &OpenGitHub, window, cx| this.open_github(window, cx)))
@@ -5237,6 +5239,30 @@ mod tests {
         cx.run_until_parked();
         assert!(root.join("alpha/fresh").is_dir(), "created beside the current project, alpha/inner");
         assert!(added(cx).contains(&root.join("alpha/fresh")));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_shift_p_opens_the_add_project_dialog(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (window, workspace, _, project) = open(cx);
+        let root = project.parent().unwrap().to_path_buf();
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let tip = cx.update(|_, cx| crate::keybindings::tooltip("Add project", "add_project", cx));
+        assert_eq!(tip, "Add project (Ctrl+Shift+P)");
+
+        cx.simulate_keystrokes("ctrl-shift-p");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)), "Ctrl+Shift+P opens the dialog");
+
+        cx.simulate_input("via-shortcut");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        let added = workspace.read_with(cx, |w, _| w.state.projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
+        assert!(added.contains(&root.join("via-shortcut")), "added: {added:?}");
         std::fs::remove_dir_all(root).ok();
     }
 

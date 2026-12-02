@@ -67,6 +67,7 @@ const THREAD: &str = thread::CONTEXT;
 pub static COMMANDS: &[Command] = &[
     command!("next_project", "Next project", Projects, WS, ["ctrl-alt-n"], workspace::NextProject),
     command!("previous_project", "Previous project", Projects, WS, ["ctrl-alt-p"], workspace::PreviousProject),
+    command!("add_project", "Add project", Projects, WS, ["ctrl-shift-p"], workspace::AddProject),
     command!("new_thread", "New thread in this project", Projects, WS, ["ctrl-shift-o"], workspace::NewThread),
     command!("focus_agent", "Focus the agent's prompt box", Projects, WS, ["ctrl-shift-l"], workspace::FocusAgent),
     command!("find", "Find a project or thread", Projects, WS, ["ctrl-space"], workspace::OpenSwitcher),
