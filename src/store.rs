@@ -469,6 +469,11 @@ pub struct State {
     pub agent_models: std::collections::HashMap<AgentKind, Vec<crate::agent::ModelChoice>>,
 }
 
+/// The default display name for a project folder (its final path segment, or the full path).
+pub fn default_project_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
+}
+
 impl State {
     pub fn load(paths: &Paths) -> anyhow::Result<Self> {
         let file = paths.state_file();
@@ -515,8 +520,7 @@ impl State {
         if let Some(ix) = self.projects.iter().position(|p| p.path == path) {
             return &mut self.projects[ix];
         }
-        let name =
-            path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string());
+        let name = default_project_name(&path);
         self.projects.push(Project {
             id: new_id(),
             name,

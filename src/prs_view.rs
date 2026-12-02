@@ -197,6 +197,11 @@ impl PrsView {
         this
     }
 
+    pub fn set_project_name(&mut self, name: String, cx: &mut Context<Self>) {
+        self.project_name = name;
+        cx.notify();
+    }
+
     /// How many it shows that are still open.
     pub fn active(&self, cx: &App) -> usize {
         self.prs(cx).iter().filter(|p| p.status.is_active()).count()
