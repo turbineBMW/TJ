@@ -247,6 +247,8 @@ pub struct Workspace {
     hover_close_task: Option<Task<()>>,
     /// A context menu opened from the sidebar, keeping a hover overlay open while it's up.
     sidebar_menu: Option<Subscription>,
+    /// Tracks the projects list in the sidebar so switching projects scrolls the active one into view.
+    sidebar_scroll: ScrollHandle,
     /// The window has the keyboard, so a thread on screen is being looked at.
     window_active: bool,
     /// Whether the platform window is currently set to transparent (tracks `Settings::draws_transparent`, so power-saver turns it opaque).
@@ -362,6 +364,7 @@ impl Workspace {
             hovered_panel: None,
             hover_close_task: None,
             sidebar_menu: None,
+            sidebar_scroll: ScrollHandle::new(),
             window_active: window.is_window_active(),
             window_transparent: cx
                 .try_global::<Settings>()
@@ -2499,10 +2502,18 @@ impl Workspace {
 
     // ---------- moving between projects ----------
 
+    /// Scroll the sidebar so `project_id` is in view.
+    fn scroll_to_project(&self, project_id: &str) {
+        if let Some(ix) = self.state.projects.iter().position(|p| p.id == project_id) {
+            self.sidebar_scroll.scroll_to_item(ix);
+        }
+    }
+
     /// Show the project as it was left: the thread its agent tab last showed, with its panes
     /// and tabs untouched. A project not opened yet shows its newest thread, or a new one.
     pub(crate) fn open_project(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.state.project(project_id) else { return };
+        self.scroll_to_project(project_id);
         let last_shown = self
             .agents
             .get(project_id)
@@ -3420,7 +3431,15 @@ impl Workspace {
                             .child(settings),
                     ),
             )
-            .child(div().id("projects").flex_1().min_h_0().overflow_y_scroll().children(projects))
+            .child(
+                div()
+                    .id("projects")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
+                    .children(projects),
+            )
     }
 
     /// The floating overlay container for a width-hidden sidebar or status column. Starts at the
@@ -5634,6 +5653,67 @@ mod tests {
             .read_with(cx, |w, _| (w.active.clone().unwrap(), w.state.project(&second).unwrap().threads.len()));
         assert_ne!(active, second_thread, "a new thread is shown");
         assert_eq!(threads, 2, "in the project on show");
+    }
+
+    #[gpui_kit::test]
+    fn stepping_between_projects_scrolls_the_active_project_into_view(cx: &mut TestAppContext) {
+        let (window, workspace, _, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let root = std::env::temp_dir().join(format!("tj-ws-scroll-{}", new_id()));
+        let ids: Vec<String> = workspace.update(cx, |w, _| {
+            for i in 0..20 {
+                let dir = root.join(format!("project-{i:02}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                let id = w.state.add_project(&dir).id.clone();
+                w.state.new_thread(&id);
+            }
+            w.state.projects.iter().map(|p| p.id.clone()).collect()
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let in_view = |ix: usize, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |w, _| {
+                let viewport = w.sidebar_scroll.bounds();
+                let item = w.sidebar_scroll.bounds_for_item(ix).expect("project item bounds");
+                let offset = w.sidebar_scroll.offset().y;
+                let top = item.top() + offset;
+                let bottom = item.bottom() + offset;
+                top >= viewport.top() - px(0.5) && bottom <= viewport.bottom() + px(0.5)
+            })
+        };
+
+        let last = ids.len() - 1;
+        assert!(workspace.read_with(cx, |w, _| w.sidebar_scroll.max_offset().y > px(0.)), "list overflows sidebar");
+        assert!(!in_view(last, cx), "last project starts off screen");
+
+        // Wrapping up from the first project brings the last project into view.
+        cx.simulate_keystrokes("ctrl-alt-p");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&ids[last]));
+        assert!(in_view(last, cx), "wrapping to the last project scrolls it into view");
+        assert!(!in_view(0, cx), "first project is now scrolled above the viewport");
+
+        // Wrapping down from the last project scrolls back up to the first.
+        cx.simulate_keystrokes("ctrl-alt-n");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&ids[0]));
+        assert!(in_view(0, cx), "wrapping back to the first project scrolls it into view");
+
+        // Stepping forward through every project keeps each one on screen.
+        for (ix, id) in ids.iter().enumerate().skip(1) {
+            cx.simulate_keystrokes("ctrl-alt-n");
+            cx.update(|window, cx| window.render_frame(cx));
+            assert_eq!(shown_project(&workspace, cx).as_ref(), Some(id));
+            assert!(in_view(ix, cx), "project {ix} should be in view after ctrl-alt-n");
+        }
+
+        // Stepping backward keeps each one on screen too.
+        for (ix, id) in ids.iter().enumerate().rev().skip(1) {
+            cx.simulate_keystrokes("ctrl-alt-p");
+            cx.update(|window, cx| window.render_frame(cx));
+            assert_eq!(shown_project(&workspace, cx).as_ref(), Some(id));
+            assert!(in_view(ix, cx), "project {ix} should be in view after ctrl-alt-p");
+        }
     }
 
     #[gpui_kit::test]
