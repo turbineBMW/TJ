@@ -101,6 +101,9 @@ pub struct Account {
     /// `CLAUDE_CONFIG_DIR`; Claude's own default (`~/.claude`) when absent. `~/` is allowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
+    /// The expected login identity for this account, verified before Claude runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<crate::accounts::AccountIdentity>,
 }
 
 impl Account {
@@ -122,6 +125,10 @@ impl Accounts {
         self.accounts.iter().find(|a| a.id == id)
     }
 
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut Account> {
+        self.accounts.iter_mut().find(|a| a.id == id)
+    }
+
     /// The thread's own choice, else the project's, else the global default; unknown ids fall through.
     pub fn resolve(&self, thread: Option<&str>, project: Option<&str>) -> &Account {
         [thread, project, Some(self.default.as_str())]
@@ -132,8 +139,8 @@ impl Accounts {
             .expect("accounts are never empty")
     }
 
-    /// One account per Claude config directory in `home`: `~/.claude` plus any `~/.claude-<name>`
-    /// or `~/.claude_<name>` that holds a login. With more than one, `~/.claude` is "Personal".
+    /// One account per Claude config directory in `home`: `~/.claude` ("Default") plus any
+    /// `~/.claude-<name>` or `~/.claude_<name>` that holds a login.
     pub fn detect(home: &Path) -> Self {
         let mut extra: Vec<Account> = fs::read_dir(home)
             .into_iter()
@@ -148,24 +155,46 @@ impl Accounts {
                     id: suffix.to_lowercase(),
                     name: capitalize(&suffix),
                     config_dir: Some(format!("~/{name}")),
+                    expected: None,
                 })
             })
             .collect();
         extra.sort_by(|a, b| a.id.cmp(&b.id));
-        let default_name = if extra.is_empty() { "Default" } else { "Personal" };
         let mut accounts =
-            vec![Account { id: default_name.to_lowercase(), name: default_name.into(), config_dir: None }];
-        accounts.extend(extra.into_iter().filter(|a| a.id != default_name.to_lowercase()));
+            vec![Account { id: "default".into(), name: "Default".into(), config_dir: None, expected: None }];
+        accounts.extend(extra.into_iter().filter(|a| a.id != "default"));
         Self { default: accounts[0].id.clone(), accounts }
     }
 
-    /// Write the default account into `accounts.toml`, changing only its `default = ...` line
-    /// so the comments and accounts written there by hand stay as they are.
-    pub fn save_default(&self, paths: &Paths) -> anyhow::Result<()> {
-        let file = paths.accounts_file();
-        let text = fs::read_to_string(&file).unwrap_or_default();
+    /// Build a unique slug id from a human display name.
+    pub fn unique_id(&self, name: &str) -> String {
+        let mut base: String =
+            name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+        while base.contains("--") {
+            base = base.replace("--", "-");
+        }
+        let base = base.trim_matches('-').to_string();
+        let base = if base.is_empty() { "account".to_string() } else { base };
+        if self.get(&base).is_none() {
+            return base;
+        }
+        (2..).map(|n| format!("{base}-{n}")).find(|id| self.get(id).is_none()).unwrap()
+    }
+
+    /// Write the full `accounts.toml` atomically.
+    pub fn save(&self, paths: &Paths) -> anyhow::Result<()> {
         fs::create_dir_all(&paths.config_dir)?;
-        fs::write(&file, with_default(&text, &self.default))?;
+        let file = paths.accounts_file();
+        let tmp = file.with_extension("toml.tmp");
+        let body = toml::to_string_pretty(self)?;
+        fs::write(
+            &tmp,
+            format!(
+                "# TJ's Claude accounts. Each config_dir is a CLAUDE_CONFIG_DIR; leave it out for ~/.claude.\n\
+                 # Log in to one with: CLAUDE_CONFIG_DIR=<dir> claude auth login\n\n{body}"
+            ),
+        )?;
+        fs::rename(&tmp, &file)?;
         Ok(())
     }
 
@@ -179,39 +208,9 @@ impl Accounts {
             return Ok(accounts);
         }
         let accounts = Self::detect(home);
-        fs::create_dir_all(&paths.config_dir)?;
-        let body = toml::to_string_pretty(&accounts)?;
-        fs::write(
-            &file,
-            format!(
-                "# TJ's Claude accounts. Each config_dir is a CLAUDE_CONFIG_DIR; leave it out for ~/.claude.\n\
-                 # Log in to one with: CLAUDE_CONFIG_DIR=<dir> claude auth login\n\n{body}"
-            ),
-        )?;
+        accounts.save(paths)?;
         Ok(accounts)
     }
-}
-
-/// `accounts.toml`'s text with its top-level `default` set to `id`: the line replaced where
-/// there is one before the first table, else added before the first table.
-fn with_default(text: &str, id: &str) -> String {
-    let line = format!("default = {}", toml::Value::String(id.to_string()));
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let first_table = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
-    let existing = lines[..first_table].iter().position(|l| {
-        let l = l.trim_start();
-        l.strip_prefix("default").is_some_and(|rest| rest.trim_start().starts_with('='))
-    });
-    match existing {
-        Some(ix) => lines[ix] = line,
-        None => {
-            lines.insert(first_table, String::new());
-            lines.insert(first_table, line);
-        }
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
 }
 
 fn capitalize(s: &str) -> String {
@@ -515,7 +514,19 @@ impl State {
     }
 
     /// The project for `path`, adding it if it's new.
+    #[cfg(test)]
     pub fn add_project(&mut self, path: &Path) -> &mut Project {
+        self.add_project_with_default(path, None, None)
+    }
+
+    /// The project for `path`; if it's new, stamps its starting agent and account.
+    /// An already-tracked project keeps its existing settings unchanged.
+    pub fn add_project_with_default(
+        &mut self,
+        path: &Path,
+        default_agent: Option<AgentKind>,
+        default_account: Option<String>,
+    ) -> &mut Project {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(ix) = self.projects.iter().position(|p| p.path == path) {
             return &mut self.projects[ix];
@@ -525,11 +536,11 @@ impl State {
             id: new_id(),
             name,
             path,
-            account: None,
+            account: default_account,
             mode: None,
             model: None,
             effort: None,
-            agent: None,
+            agent: default_agent,
             threads: Vec::new(),
             area: None,
             layout: None,
@@ -718,14 +729,35 @@ mod tests {
     }
 
     #[test]
-    fn the_default_account_is_saved_without_touching_the_rest() {
-        let text = "# my notes\ndefault = \"personal\"\n\n[[account]]\nid = \"work\"\nname = \"Work\"\n";
-        let saved = with_default(text, "work");
-        assert_eq!(saved, text.replace("default = \"personal\"", "default = \"work\""));
-        let accounts: Accounts = toml::from_str(&saved).unwrap();
-        assert_eq!(accounts.default, "work");
-        let added = with_default("[[account]]\nid = \"work\"\nname = \"Work\"\n", "work");
-        assert!(added.starts_with("default = \"work\"\n\n[[account]]"), "{added}");
+    fn accounts_save_round_trips_pinned_identities() {
+        let dir = temp_dir("accounts-save");
+        let paths = Paths::in_dir(&dir);
+        let accounts = Accounts {
+            default: "personal".into(),
+            accounts: vec![
+                Account {
+                    id: "personal".into(),
+                    name: "Personal".into(),
+                    config_dir: None,
+                    expected: Some(crate::accounts::AccountIdentity {
+                        email: Some("me@personal.test".into()),
+                        account_uuid: Some("acc-1".into()),
+                        org_uuid: Some("org-1".into()),
+                        org_name: Some("Personal".into()),
+                        plan: Some("max".into()),
+                    }),
+                },
+                Account {
+                    id: "work".into(),
+                    name: "Work".into(),
+                    config_dir: Some("~/.claude-work".into()),
+                    expected: None,
+                },
+            ],
+        };
+        accounts.save(&paths).unwrap();
+        let home = temp_dir("home-save");
+        assert_eq!(Accounts::load_or_create(&paths, &home).unwrap(), accounts);
     }
 
     #[test]
@@ -738,8 +770,8 @@ mod tests {
 
         let accounts = Accounts::detect(&home);
         let names: Vec<_> = accounts.accounts.iter().map(|a| (a.id.as_str(), a.config_dir.as_deref())).collect();
-        assert_eq!(names, vec![("personal", None), ("work", Some("~/.claude-work"))]);
-        assert_eq!(accounts.default, "personal");
+        assert_eq!(names, vec![("default", None), ("work", Some("~/.claude-work"))]);
+        assert_eq!(accounts.default, "default");
     }
 
     #[test]
@@ -766,8 +798,13 @@ mod tests {
         let accounts = Accounts {
             default: "personal".into(),
             accounts: vec![
-                Account { id: "personal".into(), name: "Personal".into(), config_dir: None },
-                Account { id: "work".into(), name: "Work".into(), config_dir: Some("~/.claude-work".into()) },
+                Account { id: "personal".into(), name: "Personal".into(), config_dir: None, expected: None },
+                Account {
+                    id: "work".into(),
+                    name: "Work".into(),
+                    config_dir: Some("~/.claude-work".into()),
+                    expected: None,
+                },
             ],
         };
         assert_eq!(accounts.resolve(None, None).id, "personal");

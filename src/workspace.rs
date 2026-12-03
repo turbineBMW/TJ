@@ -138,6 +138,14 @@ struct DirtyChecked {
     took: Duration,
 }
 
+/// An AI tool + account pair offered for "Default for new projects".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectDefaultOption {
+    pub value: crate::settings::ProjectDefault,
+    pub label: String,
+    pub section: String,
+}
+
 /// How the workspace starts.
 #[derive(Default)]
 pub struct Launch {
@@ -151,6 +159,8 @@ pub struct Launch {
     /// Text to type into the first terminal.
     pub type_text: Option<String>,
     pub paths: Option<Paths>,
+    /// Home directory override (tests use a temp folder so real `~/.claude*` is untouched).
+    pub home: Option<PathBuf>,
     /// The shell terminals run; the login shell when `None` (tests use `/bin/sh`).
     pub shell: Option<alacritty_terminal::tty::Shell>,
     /// Don't call Claude for change summaries or the model list, or read tracked pull requests
@@ -266,11 +276,23 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let paths = launch.paths.unwrap_or_else(Paths::from_env);
-        let home = store::home_dir();
+        let home = launch.home.unwrap_or_else(store::home_dir);
         let mut problem = None;
-        let accounts = Accounts::load_or_create(&paths, &home).unwrap_or_else(|err| {
-            problem = Some(format!("Accounts file problem, using detected accounts instead: {err:#}").into());
-            Accounts::detect(&home)
+        let (mut accounts, accounts_loaded_ok) = match Accounts::load_or_create(&paths, &home) {
+            Ok(accounts) => (accounts, true),
+            Err(err) => {
+                problem = Some(format!("Accounts file problem, using detected accounts instead: {err:#}").into());
+                (Accounts::detect(&home), false)
+            }
+        };
+        if crate::accounts::auto_pin_clean_identities(&mut accounts, &home) && accounts_loaded_ok {
+            let _ = accounts.save(&paths);
+        }
+        let audit = crate::accounts::audit_claude_accounts(&accounts, &home);
+        cx.set_global(crate::accounts::AccountGuard {
+            claude: audit,
+            accounts: Some(accounts.clone()),
+            home: Some(home.clone()),
         });
         cx.set_global(account_dirs(&accounts, &home, !launch.no_summaries));
         let state = State::load(&paths).unwrap_or_else(|err| {
@@ -369,7 +391,7 @@ impl Workspace {
 
         // Open the requested folder, or the current one when there are no projects yet.
         let folder = launch.project.or_else(|| this.state.projects.is_empty().then(thread::default_cwd));
-        let opened_project = folder.map(|folder| this.state.add_project(&folder).id.clone());
+        let opened_project = folder.map(|folder| this.add_project_with_defaults(&folder, cx));
         if let Some(id) = &opened_project {
             this.bring_back_notes(id, cx);
         }
@@ -730,6 +752,9 @@ impl Workspace {
                         ThreadAction::MakeModeDefault => this.make_project_default_mode(cx),
                         ThreadAction::MakeModelDefault => this.make_project_default_model(cx),
                         ThreadAction::LogIn => this.log_in(window, cx),
+                        ThreadAction::OpenAccounts => {
+                            this.open_settings_tab(crate::settings_view::SettingsTab::Accounts, window, cx)
+                        }
                         ThreadAction::RunInTerminal(command) => this.run_in_terminal(command, window, cx),
                     }
                 },
@@ -745,6 +770,7 @@ impl Workspace {
     /// Ask `claude` once, in the background, which models an account offers.
     fn load_models(&mut self, account_id: &str, cx: &mut Context<Self>) {
         if self.no_summaries
+            || crate::accounts::blocked_reason(cx, AgentKind::Claude).is_some()
             || self.models.contains_key(account_id)
             || !self.models_loading.insert(account_id.to_string())
         {
@@ -815,7 +841,11 @@ impl Workspace {
     /// Ask `claude` once, in the background, which slash commands a project offers on an account.
     fn load_commands(&mut self, account_id: &str, project: &std::path::Path, cx: &mut Context<Self>) {
         let key = (account_id.to_string(), project.to_path_buf());
-        if self.no_summaries || self.commands.contains_key(&key) || !self.commands_loading.insert(key.clone()) {
+        if self.no_summaries
+            || crate::accounts::blocked_reason(cx, AgentKind::Claude).is_some()
+            || self.commands.contains_key(&key)
+            || !self.commands_loading.insert(key.clone())
+        {
             return;
         }
         let config_dir = self.accounts.get(account_id).and_then(|a| a.config_path(&self.home));
@@ -962,6 +992,9 @@ impl Workspace {
     fn watch_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
+            if this.window_active {
+                this.recheck_accounts(cx);
+            }
             this.mark_shown_seen(cx);
             // Back in focus, the project on screen is lively again: bring its count up to date.
             this.check_dirty(cx);
@@ -1407,9 +1440,17 @@ impl Workspace {
         view.update(cx, |v, cx| v.focus(window, cx));
     }
 
+    /// Add a folder as a project, stamping the configured fresh-project default if it's new.
+    fn add_project_with_defaults(&mut self, path: &Path, cx: &App) -> String {
+        let default = self.effective_new_project_default(cx);
+        let account = (default.agent == AgentKind::Claude)
+            .then(|| self.accounts.resolve(default.account.as_deref(), None).id.clone());
+        self.state.add_project_with_default(path, Some(default.agent), account).id.clone()
+    }
+
     /// Add a folder as a project and start a thread in it.
     pub(crate) fn add_project(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let project = self.state.add_project(path).id.clone();
+        let project = self.add_project_with_defaults(path, cx);
         self.bring_back_notes(&project, cx);
         self.find_icons(cx);
         self.check_dirty(cx);
@@ -1689,6 +1730,9 @@ impl Workspace {
         if !matches!(agent, AgentKind::Claude | AgentKind::Antigravity) {
             return;
         }
+        if crate::accounts::blocked_reason(cx, agent).is_some() {
+            return;
+        }
         if !force {
             let max_age_secs = cx
                 .try_global::<Settings>()
@@ -1891,26 +1935,75 @@ impl Workspace {
             let t = thread.read(cx);
             (t.account_id.clone(), t.agent_kind)
         };
-        let Some(account) = self.accounts.get(&account_id).cloned() else { return };
-        let command = match (agent, account.config_path(&self.home)) {
-            // Antigravity's own screen offers its sign-in methods when it has none.
-            (AgentKind::Antigravity, _) => "agy\r".to_string(),
-            (_, Some(dir)) => {
-                format!("CLAUDE_CONFIG_DIR={} claude auth login\r", shell_quote(&dir.display().to_string()))
-            }
-            (_, None) => "claude auth login\r".to_string(),
+        if agent == AgentKind::Claude {
+            let _ = self.log_in_claude_account(&account_id, false, window, cx);
+        } else {
+            let _ = self.sign_in_agent(agent, window, cx);
+        }
+    }
+
+    /// Run `claude auth login` (optionally logging out first) for `account_id` in the active
+    /// project's terminal. Returns `Err` with the command to run if no project is open.
+    pub(crate) fn log_in_claude_account(
+        &mut self,
+        account_id: &str,
+        logout_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(account) = self.accounts.get(account_id).cloned() else {
+            return Err("Account not found.".into());
         };
-        let Some(project_id) = self.active_project().map(|p| p.id.clone()) else { return };
-        let Some(panes) = self.project_panes(&project_id, None, window, cx) else { return };
+        let prefix = match account.config_path(&self.home) {
+            Some(dir) => format!("CLAUDE_CONFIG_DIR={}", shell_quote(&dir.display().to_string())),
+            None => "env -u CLAUDE_CONFIG_DIR".to_string(),
+        };
+        let command = if logout_first {
+            format!("{prefix} claude auth logout; {prefix} claude auth login")
+        } else {
+            format!("{prefix} claude auth login")
+        };
+        self.send_terminal_command(&command, window, cx)
+    }
+
+    /// Open the active project's terminal to sign in to a non-Claude agent (e.g. Antigravity).
+    pub(crate) fn sign_in_agent(
+        &mut self,
+        agent: AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let command = match agent {
+            AgentKind::Antigravity => "agy",
+            _ => return Err(format!("Sign-in command is not configured for {}.", agent.label())),
+        };
+        self.send_terminal_command(command, window, cx)
+    }
+
+    fn send_terminal_command(
+        &mut self,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(project_id) = self.active_project().map(|p| p.id.clone()) else {
+            return Err(format!("Open a project first, or run in a terminal: {command}"));
+        };
+        let Some(panes) = self.project_panes(&project_id, None, window, cx) else {
+            return Err(format!("Could not open a terminal. Run: {command}"));
+        };
         if panes.read(cx).any_terminal().is_none() {
             panes.update(cx, |p, cx| p.new_terminal(window, cx));
         }
         if let Some(term) = panes.read(cx).any_terminal() {
-            term.update(cx, |t, _| t.type_text(&command));
+            term.update(cx, |t, _| t.type_text(&format!("{command}\r")));
             let focus = term.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
+            cx.notify();
+            Ok(())
+        } else {
+            Err(format!("Could not open a terminal. Run: {command}"))
         }
-        cx.notify();
     }
 
     /// Open a terminal tab in the thread's project with `command` on its command line, not run:
@@ -1966,29 +2059,240 @@ impl Workspace {
         &self.accounts
     }
 
-    /// Make `account_id` the account threads use when neither they nor their project name one.
-    /// Threads already open keep the account they started on.
-    pub(crate) fn set_default_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
-        if self.accounts.default == account_id || self.accounts.get(account_id).is_none() {
-            return;
+    pub(crate) fn available_agents(&self) -> Vec<AgentKind> {
+        available_agents()
+    }
+
+    /// Re-inspect all configured Claude accounts on disk, updating the live guard.
+    /// Stops any running Claude processes immediately if a conflict or drift is detected.
+    pub(crate) fn recheck_accounts(&mut self, cx: &mut Context<Self>) {
+        let was_blocked = cx.try_global::<crate::accounts::AccountGuard>().is_some_and(|g| g.claude.is_blocked());
+        if crate::accounts::auto_pin_clean_identities(&mut self.accounts, &self.home) {
+            let _ = self.accounts.save(&self.paths);
         }
-        self.accounts.default = account_id.to_string();
+        let audit = crate::accounts::audit_claude_accounts(&self.accounts, &self.home);
+        let now_blocked = audit.is_blocked();
+        cx.set_global(crate::accounts::AccountGuard {
+            claude: audit,
+            accounts: Some(self.accounts.clone()),
+            home: Some(self.home.clone()),
+        });
         cx.set_global(account_dirs(&self.accounts, &self.home, !self.no_summaries));
-        if let Err(err) = self.accounts.save_default(&self.paths) {
-            self.problem = Some(format!("Could not save the default account: {err:#}").into());
+        if now_blocked {
+            let threads: Vec<_> = self.threads.values().cloned().collect();
+            for thread in threads {
+                thread.update(cx, |t, cx| t.stop_claude_process(cx));
+            }
+        } else if was_blocked {
+            if let Some(thread) = self.active_thread() {
+                let account_id = thread.read(cx).account_id.clone();
+                self.load_models(&account_id, cx);
+                if let Some(path) = self.active_project().map(|p| p.path.clone()) {
+                    self.load_commands(&account_id, &path, cx);
+                }
+            }
+            self.maybe_refresh_active_usage(cx);
         }
-        self.refresh_menus(cx);
         cx.notify();
     }
 
+    /// The AI tool + account pairs offered for "Default for new projects".
+    pub(crate) fn project_default_options(&self) -> Vec<ProjectDefaultOption> {
+        let mut options: Vec<ProjectDefaultOption> = self
+            .accounts
+            .accounts
+            .iter()
+            .map(|a| ProjectDefaultOption {
+                value: crate::settings::ProjectDefault { agent: AgentKind::Claude, account: Some(a.id.clone()) },
+                label: format!("Claude · {}", a.name),
+                section: "Claude".into(),
+            })
+            .collect();
+        for agent in available_agents().into_iter().filter(|&a| a != AgentKind::Claude) {
+            options.push(ProjectDefaultOption {
+                value: crate::settings::ProjectDefault { agent, account: None },
+                label: agent.label().to_string(),
+                section: "Other tools".into(),
+            });
+        }
+        options
+    }
+
+    /// The effective AI tool + account for newly added projects.
+    pub(crate) fn effective_new_project_default(&self, cx: &App) -> crate::settings::ProjectDefault {
+        let configured = cx.try_global::<Settings>().and_then(|s| s.new_project_default.clone());
+        match configured {
+            Some(crate::settings::ProjectDefault { agent: AgentKind::Claude, account }) => {
+                let id = self.accounts.resolve(account.as_deref(), None).id.clone();
+                crate::settings::ProjectDefault { agent: AgentKind::Claude, account: Some(id) }
+            }
+            Some(other) if available_agents().contains(&other.agent) => {
+                crate::settings::ProjectDefault { agent: other.agent, account: None }
+            }
+            _ => crate::settings::ProjectDefault {
+                agent: AgentKind::Claude,
+                account: Some(self.accounts.resolve(None, None).id.clone()),
+            },
+        }
+    }
+
+    /// Set the AI tool + account for newly added projects (existing projects stay unchanged).
+    pub(crate) fn set_new_project_default(&mut self, default: crate::settings::ProjectDefault, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| s.new_project_default = Some(default));
+    }
+
+    /// Add a new Claude account to `accounts.toml`.
+    pub(crate) fn add_account(
+        &mut self,
+        name: String,
+        config_dir: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<String> {
+        let name = name.trim().to_string();
+        anyhow::ensure!(!name.is_empty(), "Account name cannot be empty.");
+        let config_dir = config_dir.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+        let id = self.accounts.unique_id(&name);
+        self.accounts.accounts.push(store::Account { id: id.clone(), name, config_dir, expected: None });
+        self.accounts.save(&self.paths)?;
+        self.recheck_accounts(cx);
+        self.refresh_menus(cx);
+        cx.notify();
+        Ok(id)
+    }
+
+    /// Rename a Claude account or change its config directory in `accounts.toml`.
+    pub(crate) fn update_account(
+        &mut self,
+        id: &str,
+        name: String,
+        config_dir: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let name = name.trim().to_string();
+        anyhow::ensure!(!name.is_empty(), "Account name cannot be empty.");
+        let config_dir = config_dir.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+        let account = self.accounts.get_mut(id).ok_or_else(|| anyhow::anyhow!("Account not found."))?;
+        let dir_changed = account.config_dir != config_dir;
+        account.name = name.clone();
+        account.config_dir = config_dir;
+        if dir_changed {
+            // Re-evaluate identity for the new directory instead of holding the old dir's pin.
+            account.expected = None;
+        }
+        let resolved_dir = self.accounts.get(id).and_then(|a| a.config_path(&self.home));
+        self.accounts.save(&self.paths)?;
+        if dir_changed {
+            self.models.remove(id);
+            self.commands.retain(|(acc, _), _| acc != id);
+        }
+        // Update open threads showing this account's name or config dir.
+        for thread in self.threads.values() {
+            thread.update(cx, |t, cx| {
+                if t.account_id == id {
+                    t.account_name = name.clone();
+                    if dir_changed {
+                        t.update_claude_config_dir(resolved_dir.clone(), cx);
+                    }
+                    cx.notify();
+                }
+            });
+        }
+        self.recheck_accounts(cx);
+        self.refresh_menus(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Remove a Claude account from `accounts.toml` (files on disk are untouched).
+    pub(crate) fn remove_account(&mut self, id: &str, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.accounts.accounts.len() > 1, "At least one Claude account must remain.");
+        let ix = self
+            .accounts
+            .accounts
+            .iter()
+            .position(|a| a.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Account not found."))?;
+        self.accounts.accounts.remove(ix);
+        if self.accounts.default == id {
+            self.accounts.default = self.accounts.accounts[0].id.clone();
+        }
+        self.accounts.save(&self.paths)?;
+        self.models.remove(id);
+        self.commands.retain(|(acc, _), _| acc != id);
+        // Move any open threads that were on the removed account onto the fallback account so
+        // they cannot keep spawning Claude with the deleted account's config directory.
+        let fallback = self.accounts.resolve(None, None).clone();
+        let fallback_dir = fallback.config_path(&self.home);
+        for thread in self.threads.values() {
+            thread.update(cx, |t, cx| {
+                if t.account_id == id {
+                    t.set_account(&fallback.id, &fallback.name, fallback_dir.clone(), cx);
+                }
+            });
+        }
+        // Keep `new_project_default` valid if it named the removed account.
+        let reset_default = cx.try_global::<Settings>().is_some_and(|s| {
+            matches!(
+                &s.new_project_default,
+                Some(crate::settings::ProjectDefault { agent: AgentKind::Claude, account: Some(acc) }) if acc == id
+            )
+        });
+        if reset_default {
+            let fallback_id = fallback.id.clone();
+            self.update_settings(cx, |s| {
+                s.new_project_default =
+                    Some(crate::settings::ProjectDefault { agent: AgentKind::Claude, account: Some(fallback_id) });
+            });
+        }
+        self.recheck_accounts(cx);
+        self.refresh_menus(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Pin the currently detected login in `id`'s config directory as its expected identity
+    /// (allowed only when it doesn't collide with another configured account).
+    pub(crate) fn confirm_account_identity(&mut self, id: &str, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let audit = crate::accounts::audit_claude_accounts(&self.accounts, &self.home);
+        let status = audit.status(id).ok_or_else(|| anyhow::anyhow!("Account not found."))?;
+        anyhow::ensure!(
+            !status.has_duplicate(),
+            "Cannot confirm while another account is using the same login or config directory."
+        );
+        let detected = status
+            .detected
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("No Claude login detected in this directory yet."))?;
+        let account = self.accounts.get_mut(id).ok_or_else(|| anyhow::anyhow!("Account not found."))?;
+        account.expected = Some(detected);
+        self.accounts.save(&self.paths)?;
+        self.recheck_accounts(cx);
+        cx.notify();
+        Ok(())
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_tab(crate::settings_view::SettingsTab::General, window, cx);
+    }
+
+    pub(crate) fn open_settings_tab(
+        &mut self,
+        tab: crate::settings_view::SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_hover_overlay(cx);
+        self.recheck_accounts(cx);
         self.load_helper_models(cx);
         let workspace = cx.entity().downgrade();
-        let view = cx.new(|cx| crate::settings_view::SettingsView::new(workspace, window, cx));
+        let view = cx.new(|cx| {
+            let mut v = crate::settings_view::SettingsView::new(workspace, window, cx);
+            v.select_tab(tab, cx);
+            v
+        });
         self.settings_view = Some(view.downgrade());
         let shown = view.clone();
-        window.open_dialog(cx, move |dialog, _, _| dialog.w(px(720.)).title("Settings").child(shown.clone()));
+        window.open_dialog(cx, move |dialog, _, _| dialog.w(px(740.)).title("Settings").child(shown.clone()));
         view.update(cx, |v, cx| v.focus(window, cx));
     }
 
@@ -2189,7 +2493,10 @@ impl Workspace {
             let config_dir = self
                 .active_thread()
                 .and_then(|t| self.accounts.get(&t.read(cx).account_id).and_then(|a| a.config_path(&self.home)));
-            Summarizer::Model(crate::helper::target(crate::helper::Job::Changes, config_dir, cx))
+            match crate::helper::target_if_allowed(crate::helper::Job::Changes, config_dir, cx) {
+                Some(target) => Summarizer::Model(target),
+                None => Summarizer::Off,
+            }
         };
         let requests = self.active_thread().map(|t| t.read(cx).recent_requests(3)).unwrap_or_default();
         changes.update(cx, |c, cx| {
@@ -2233,7 +2540,10 @@ impl Workspace {
             let config_dir = self
                 .active_thread()
                 .and_then(|t| self.accounts.get(&t.read(cx).account_id).and_then(|a| a.config_path(&self.home)));
-            Summarizer::Model(crate::helper::target(crate::helper::Job::Changes, config_dir, cx))
+            match crate::helper::target_if_allowed(crate::helper::Job::Changes, config_dir, cx) {
+                Some(target) => Summarizer::Model(target),
+                None => Summarizer::Off,
+            }
         };
         changes.update(cx, |c, cx| {
             // Focus first, so only this file is summarized.
@@ -3529,6 +3839,43 @@ impl Render for Workspace {
                                 .rounded_t(px(crate::panes::CONTENT_RADIUS))
                                 .overflow_hidden()
                                 .bg(bg)
+                                .when_some(crate::accounts::cached_block_reason(cx, AgentKind::Claude), |el, reason| {
+                                    el.child(
+                                        h_flex()
+                                            .id("workspace-account-blocked-banner")
+                                            .test_support()
+                                            .gap_2()
+                                            .px_4()
+                                            .py_2()
+                                            .items_center()
+                                            .bg(danger.opacity(0.12))
+                                            .border_b_1()
+                                            .border_color(danger.opacity(0.35))
+                                            .child(div().flex_1().min_w_0().text_xs().text_color(danger).child(reason))
+                                            .child(
+                                                Button::new("workspace-recheck-accounts")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Recheck")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.recheck_accounts(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("workspace-open-accounts")
+                                                    .xsmall()
+                                                    .outline()
+                                                    .label("Open Accounts")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.open_settings_tab(
+                                                            crate::settings_view::SettingsTab::Accounts,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    )
+                                })
                                 .when_some(self.problem.clone(), |el, problem| {
                                     el.child(div().px_4().py_2().text_sm().text_color(danger).child(problem))
                                 })
@@ -3603,9 +3950,12 @@ mod tests {
             gpui_kit::init(cx);
             crate::keymap::init(cx);
         });
+        let user_home = root.join("user-home");
+        std::fs::create_dir_all(&user_home).unwrap();
         let launch = Launch {
             project: Some(project.clone()),
             paths: Some(paths.clone()),
+            home: Some(user_home),
             shell: Some(shell),
             no_summaries: true,
             ..Default::default()
@@ -4893,8 +5243,8 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog), "the button opens the modal");
-        // General first, then Models; Ctrl+PageDown twice moves to Appearance.
-        cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown");
+        // General -> Accounts -> Models -> Appearance: Ctrl+PageDown three times moves to Appearance.
+        cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown ctrl-pagedown");
         cx.update(|window, cx| {
             window.render_frame(cx);
             window.click(SharedString::from("transparent-sidebar"), cx);
@@ -4918,8 +5268,8 @@ mod tests {
         let view = workspace.read_with(cx, |w, _| w.settings_view.clone()).and_then(|v| v.upgrade()).unwrap();
         let mono =
             |cx: &mut VisualTestContext| cx.update(|_, cx| cx.global::<crate::settings::Settings>().mono_font.clone());
-        // Appearance: Follow theme, Interface font, Monospace font.
-        cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown down down enter");
+        // Appearance (tab 3): Follow theme, Interface font, Monospace font.
+        cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown ctrl-pagedown down down enter");
         assert_eq!(view.read_with(cx, |v, _| v.picking_font()), Some(FontKind::Mono), "Enter opens the list");
         cx.simulate_input("r ");
         assert_eq!(view.read_with(cx, |v, _| v.picking_font()), Some(FontKind::Mono), "R and Space are typed");
@@ -4970,6 +5320,7 @@ mod tests {
                 id: "work".into(),
                 name: "Work".into(),
                 config_dir: Some("/tmp/tj-work".into()),
+                expected: None,
             });
             w.refresh_menus(cx);
         });
@@ -5275,8 +5626,9 @@ mod tests {
         cx.simulate_keystrokes("ctrl-,");
         let options = workspace.read_with(cx, |w, _| w.helper_options());
         let default = options.iter().position(|o| o.choice == Choice::default()).expect("Haiku is offered");
-        // The first row is the thread overview; Enter moves it to the next model in its menu.
-        cx.simulate_keystrokes("ctrl-pagedown enter");
+        // Models is tab 2 (General -> Accounts -> Models). The first row is the thread overview;
+        // Enter moves it to the next model in its menu.
+        cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown enter");
         let saved = crate::settings::Settings::load(&paths);
         assert_eq!(saved.helper(Job::Overview), options[default + 1].choice);
         assert_eq!(saved.helper(Job::Labels), Choice::default(), "the other jobs keep theirs");
@@ -5293,7 +5645,8 @@ mod tests {
         cx.simulate_keystrokes("ctrl-,");
         assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog), "Ctrl+, opens settings");
         let view = workspace.read_with(cx, |w, _| w.settings_view.clone()).and_then(|v| v.upgrade()).unwrap();
-        cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown ctrl-pagedown");
+        // Keybindings is tab 4 (General -> Accounts -> Models -> Appearance -> Keybindings).
+        cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown ctrl-pagedown ctrl-pagedown");
         // The first row is "Next project"; Enter waits for its new key.
         cx.simulate_keystrokes("enter");
         assert_eq!(view.read_with(cx, |v, _| v.recording()), Some("next_project"));
@@ -5577,5 +5930,224 @@ mod tests {
         // Enter cycles forward from Off (0) to 5m.
         cx.simulate_keystrokes("enter");
         assert_eq!(crate::settings::Settings::load(&paths).usage_refresh_minutes, 5);
+    }
+
+    fn write_test_claude_login(
+        home: &std::path::Path,
+        config_dir: Option<&str>,
+        id: &crate::accounts::AccountIdentity,
+        logged_in: bool,
+    ) {
+        let dir = match config_dir {
+            Some(d) => crate::store::expand_tilde(d, home),
+            None => home.join(".claude"),
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_file = match config_dir {
+            Some(_) => dir.join(".claude.json"),
+            None => home.join(".claude.json"),
+        };
+        let plan = id.plan.as_deref().unwrap_or("pro");
+        std::fs::write(
+            &config_file,
+            serde_json::json!({
+                "oauthAccount": {
+                    "emailAddress": id.email,
+                    "accountUuid": id.account_uuid,
+                    "organizationUuid": id.org_uuid,
+                    "organizationName": id.org_name,
+                    "organizationType": format!("claude_{plan}"),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let creds = if logged_in {
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "tok-test",
+                    "expiresAt": 1999999999000_i64,
+                    "accountUuid": id.account_uuid,
+                    "organizationUuid": id.org_uuid,
+                    "subscriptionType": plan,
+                }
+            })
+        } else {
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "tok-old",
+                    "expiresAt": 0,
+                    "loginEnded": "time_limit",
+                    "subscriptionType": plan,
+                }
+            })
+        };
+        std::fs::write(dir.join(".credentials.json"), creds.to_string()).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn duplicate_claude_accounts_block_sending_helpers_and_usage_probes(cx: &mut TestAppContext) {
+        use super::AgentKind;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let root = std::env::temp_dir().join(format!("tj-ws-dup-{}", new_id()));
+        let user_home = root.join("user-home");
+        let corp = crate::accounts::AccountIdentity {
+            email: Some("user@corp.test".into()),
+            account_uuid: Some("acc-corp".into()),
+            org_uuid: Some("org-corp".into()),
+            org_name: Some("Corp".into()),
+            plan: Some("enterprise".into()),
+        };
+        let personal = crate::accounts::AccountIdentity {
+            email: Some("me@personal.test".into()),
+            account_uuid: Some("acc-personal".into()),
+            org_uuid: Some("org-personal".into()),
+            org_name: Some("Personal".into()),
+            plan: Some("max".into()),
+        };
+        // Both ~/.claude and ~/.claude-work point to the exact same Enterprise account,
+        // even with ~/.claude-work expired — reproducing the exact real-world failure mode.
+        write_test_claude_login(&user_home, None, &corp, true);
+        write_test_claude_login(&user_home, Some("~/.claude-work"), &corp, false);
+
+        let (window, workspace, _paths, _) =
+            open_in(cx, &root, alacritty_terminal::tty::Shell::new("/bin/sh".into(), vec![]));
+        let cx = &mut VisualTestContext::from_window(window, cx);
+
+        // Guard must block Claude immediately on launch.
+        let blocked = cx.update(|_, cx| crate::accounts::blocked_reason(cx, AgentKind::Claude));
+        assert!(blocked.is_some(), "duplicate login across two Claude accounts must block Claude");
+        assert!(
+            cx.update(|_, cx| crate::accounts::blocked_reason(cx, AgentKind::Antigravity)).is_none(),
+            "other AI tools remain unblocked"
+        );
+
+        // Claude helper jobs must be refused while Antigravity helpers are still allowed.
+        let claude_helper = cx.update(|_, cx| crate::helper::target_if_allowed(crate::helper::Job::Overview, None, cx));
+        assert!(claude_helper.is_none(), "Claude helper jobs are blocked");
+        cx.update(|_, cx| {
+            let mut settings = crate::settings::Settings::default();
+            settings.set_helper(
+                crate::helper::Job::Overview,
+                crate::helper::Choice { agent: AgentKind::Antigravity, account: None, model: "gemini".into() },
+            );
+            cx.set_global(settings);
+        });
+        let agy_helper = cx.update(|_, cx| crate::helper::target_if_allowed(crate::helper::Job::Overview, None, cx));
+        assert!(agy_helper.is_some(), "Antigravity helper jobs still run when Claude is blocked");
+
+        // Claude usage probes must be blocked.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        workspace.update(cx, |w, _| {
+            w.usage_fetcher = Some(Arc::new(move |_, _| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::agent::claude::UsageSnapshot::default())
+            }));
+        });
+        workspace.update(cx, |w, cx| w.refresh_active_usage(true, cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "manual usage refresh must not probe Claude while blocked");
+
+        // Submitting in the Claude thread must keep the user's draft and refuse to send.
+        let thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        thread.update_in(cx, |t, window, cx| {
+            t.set_prompt("do personal work", window, cx);
+            t.submit(window, cx);
+        });
+        assert_eq!(
+            thread.read_with(cx, |t, cx| t.prompt_text(cx)),
+            "do personal work",
+            "blocked submit preserves the draft"
+        );
+        assert!(thread.read_with(cx, |t, _| t.is_fresh()), "thread stays fresh so another AI tool can be picked");
+        assert!(!thread.read_with(cx, |t, _| t.has_agent()), "no Claude session process is spawned");
+
+        // Clicking "Open Accounts" in the workspace banner opens Settings directly on the Accounts tab.
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from("workspace-open-accounts"), cx);
+        });
+        cx.run_until_parked();
+        let settings_view = workspace.read_with(cx, |w, _| w.settings_view.clone()).and_then(|v| v.upgrade()).unwrap();
+        assert_eq!(settings_view.read_with(cx, |v, _| v.active_tab()), crate::settings_view::SettingsTab::Accounts);
+
+        // Fixing ~/.claude to a distinct personal login and rechecking unblocks Claude.
+        write_test_claude_login(&user_home, None, &personal, true);
+        workspace.update(cx, |w, cx| w.recheck_accounts(cx));
+        assert!(
+            cx.update(|_, cx| crate::accounts::blocked_reason(cx, AgentKind::Claude)).is_none(),
+            "distinct logins unblock Claude"
+        );
+        workspace.update(cx, |w, cx| w.refresh_active_usage(true, cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "usage refresh resumes once unblocked");
+    }
+
+    #[gpui_kit::test]
+    fn accounts_management_and_new_project_default_leave_existing_projects_unchanged(cx: &mut TestAppContext) {
+        use super::{Accounts, AgentKind};
+        let (window, workspace, paths, existing_dir) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|_, cx| cx.set_global(crate::settings::Settings::default()));
+
+        // Initially there is one detected Claude account ("default").
+        let existing_project_account = workspace.read_with(cx, |w, _| w.state.projects[0].account.clone());
+        assert_eq!(existing_project_account.as_deref(), Some("default"));
+
+        // Add a second Claude account ("Client") and rename it via the Workspace API used by Settings -> Accounts.
+        let client_id =
+            workspace.update(cx, |w, cx| w.add_account("Client".into(), Some("~/.claude-client".into()), cx)).unwrap();
+        assert_eq!(client_id, "client");
+        workspace
+            .update(cx, |w, cx| w.update_account(&client_id, "Work".into(), Some("~/.claude-work".into()), cx))
+            .unwrap();
+        let loaded =
+            Accounts::load_or_create(&paths, workspace.read_with(cx, |w, _| w.home().to_path_buf()).as_path()).unwrap();
+        assert_eq!(loaded.get(&client_id).unwrap().name, "Work");
+        assert_eq!(loaded.get(&client_id).unwrap().config_dir.as_deref(), Some("~/.claude-work"));
+
+        // Change "Default for new projects" to Claude · Work.
+        workspace.update(cx, |w, cx| {
+            w.set_new_project_default(
+                crate::settings::ProjectDefault { agent: AgentKind::Claude, account: Some(client_id.clone()) },
+                cx,
+            )
+        });
+
+        // Existing project must keep its original account ("default").
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w
+                .state
+                .projects
+                .iter()
+                .find(|p| p.path == existing_dir)
+                .unwrap()
+                .account
+                .clone()),
+            Some("default".into())
+        );
+
+        // A newly added fresh project gets the new default ("client" -> Work).
+        let fresh_dir = existing_dir.parent().unwrap().join("fresh-project");
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        workspace.update_in(cx, |w, window, cx| w.add_project(&fresh_dir, window, cx));
+        let fresh_project =
+            workspace.read_with(cx, |w, _| w.state.projects.iter().find(|p| p.path == fresh_dir).unwrap().clone());
+        assert_eq!(fresh_project.agent, Some(AgentKind::Claude));
+        assert_eq!(fresh_project.account.as_deref(), Some("client"));
+
+        // Removing the account that was set as new_project_default cleanly falls back to the remaining account
+        // and migrates open threads off the removed account.
+        let fresh_thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        assert_eq!(fresh_thread.read_with(cx, |t, _| t.account_id.clone()), "client");
+        workspace.update(cx, |w, cx| w.remove_account(&client_id, cx)).unwrap();
+        let fallback = workspace.read_with(cx, |w, cx| w.effective_new_project_default(cx));
+        assert_eq!(fallback.account.as_deref(), Some("default"));
+        assert_eq!(fresh_thread.read_with(cx, |t, _| t.account_id.clone()), "default");
     }
 }

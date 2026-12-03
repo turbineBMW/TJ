@@ -1,5 +1,6 @@
 //! TJ: a native GUI for coding agents.
 
+mod accounts;
 mod activity;
 mod add_project;
 mod agent;
@@ -114,6 +115,7 @@ impl Args {
             scripted,
             type_text: self.type_text,
             paths,
+            home: None,
             shell: None,
             no_summaries: false,
             review: self.review,

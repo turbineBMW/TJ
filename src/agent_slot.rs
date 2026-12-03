@@ -51,13 +51,14 @@ impl AgentSlot {
     pub fn new(project_dir: PathBuf, changes: Entity<ProjectChanges>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&changes, |_, _, cx| cx.notify());
         let usage = cx.observe_global::<crate::usage::Usage>(|_, cx| cx.notify());
+        let guard = cx.observe_global::<crate::accounts::AccountGuard>(|_, cx| cx.notify());
         Self {
             thread: None,
             last_status_sig: 0,
             project_dir,
             changes,
             _thread_subscription: None,
-            _subscriptions: vec![observe, usage],
+            _subscriptions: vec![observe, usage, guard],
         }
     }
 
@@ -219,6 +220,8 @@ impl AgentSlot {
         let t = view.read(cx);
         // A Claude thread shows its account's limits; another agent's, the agent's own.
         let claude = t.agent_kind == crate::agent::AgentKind::Claude;
+        let claude_blocked =
+            claude && crate::accounts::cached_block_reason(cx, crate::agent::AgentKind::Claude).is_some();
         let usage_key = t.usage_key();
         let account = crate::usage::Usage::get(cx, &usage_key).cloned().unwrap_or_default();
         let refreshing = crate::usage::Usage::is_refreshing(cx, &usage_key);
@@ -345,13 +348,8 @@ impl AgentSlot {
             let note = account.is_subscription().then(|| "estimate".to_string());
             rows.push(meter("💵", "This thread".into(), amount, note, None, fg).into_any_element());
         }
-        let plan = account.plan.as_deref().map(|plan| match plan {
-            "max" => "Max".to_string(),
-            "pro" => "Pro".to_string(),
-            "team" => "Team".to_string(),
-            "enterprise" => "Enterprise".to_string(),
-            other => other.to_string(),
-        });
+        let plan = account.plan.as_deref().map(crate::accounts::format_plan);
+        let badge_color = if claude_blocked { danger } else { primary };
         let badge = h_flex()
             .min_w_0()
             .overflow_hidden()
@@ -359,15 +357,21 @@ impl AgentSlot {
             .gap_1()
             .px_1p5()
             .rounded_full()
-            .bg(primary.opacity(0.14))
+            .bg(badge_color.opacity(0.14))
             .border_1()
-            .border_color(primary.opacity(0.35))
+            .border_color(badge_color.opacity(0.35))
             .text_xs()
-            .text_color(primary)
-            .child("👤")
+            .text_color(badge_color)
+            .child(if claude_blocked { "⚠" } else { "👤" })
             .child(account_name)
-            .children(plan.map(|plan| div().font_weight(FontWeight::SEMIBOLD).child(format!("· {plan}"))));
-        let refresh_tip = if refreshing {
+            .children(if claude_blocked {
+                Some(div().font_weight(FontWeight::SEMIBOLD).child("· Paused"))
+            } else {
+                plan.map(|plan| div().font_weight(FontWeight::SEMIBOLD).child(format!("· {plan}")))
+            });
+        let refresh_tip = if claude_blocked {
+            "Claude usage is paused until the account conflict is resolved".to_string()
+        } else if refreshing {
             "Refreshing usage…".to_string()
         } else {
             match account.updated_at {
@@ -375,13 +379,19 @@ impl AgentSlot {
                 None => "Refresh usage now".to_string(),
             }
         };
-        let quiet = account.windows.is_empty().then(|| {
-            div().text_xs().text_color(muted).child(if claude {
-                "No usage limits reported yet; they show once Claude starts on this account.".to_string()
-            } else {
-                format!("No usage limits reported yet; they show once {agent} has started.")
+        let quiet = if claude_blocked {
+            Some(div().text_xs().text_color(danger).child(
+                "Claude usage is paused because accounts conflict or changed login. Fix in Settings → Accounts.",
+            ))
+        } else {
+            account.windows.is_empty().then(|| {
+                div().text_xs().text_color(muted).child(if claude {
+                    "No usage limits reported yet; they show once Claude starts on this account.".to_string()
+                } else {
+                    format!("No usage limits reported yet; they show once {agent} has started.")
+                })
             })
-        });
+        };
         v_flex()
             .id("metrics")
             .flex_none()
@@ -400,7 +410,7 @@ impl AgentSlot {
                             Button::new("refresh-usage")
                                 .xsmall()
                                 .ghost()
-                                .disabled(refreshing)
+                                .disabled(refreshing || claude_blocked)
                                 .label(if refreshing { "…" } else { "↻" })
                                 .tooltip(refresh_tip)
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentSlotEvent::RefreshUsage))),
