@@ -123,6 +123,19 @@ pub fn target(job: Job, own: Option<PathBuf>, cx: &gpui_kit::App) -> Target {
     resolve(&choice, own, &dirs)
 }
 
+/// Like [`target`], but returns `None` if the resolved AI tool is blocked by the account guard.
+pub fn target_if_allowed(job: Job, own: Option<PathBuf>, cx: &gpui_kit::App) -> Option<Target> {
+    let resolved = target(job, own, cx);
+    let agent = match resolved {
+        Target::Claude { .. } => AgentKind::Claude,
+        Target::Antigravity { .. } => AgentKind::Antigravity,
+    };
+    if crate::accounts::blocked_reason(cx, agent).is_some() {
+        return None;
+    }
+    Some(resolved)
+}
+
 /// `choice` as a call: an account that's gone falls back to `own`.
 pub fn resolve(choice: &Choice, own: Option<PathBuf>, dirs: &AccountDirs) -> Target {
     match choice.agent {

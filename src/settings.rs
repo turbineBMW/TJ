@@ -8,7 +8,17 @@ use std::fs;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::AgentKind;
 use crate::store::Paths;
+
+/// The AI tool and account newly added projects start with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDefault {
+    pub agent: AgentKind,
+    /// Claude account id when `agent == AgentKind::Claude`; `None` for other agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,6 +41,10 @@ pub struct Settings {
     /// Refresh an account's usage in the background when the saved reading is older than this
     /// many minutes (`0` turns automatic refresh off).
     pub usage_refresh_minutes: u32,
+    /// The AI tool and account newly added projects start with; when absent, falls back to
+    /// Claude on the default account in `accounts.toml`. A table, so after the plain values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_project_default: Option<ProjectDefault>,
     /// Shortcuts changed from their defaults: a command's id (see `keybindings::COMMANDS`) and
     /// its keys; an empty list leaves it without one. A table, so after the plain values.
     pub keybindings: BTreeMap<String, Vec<String>>,
@@ -50,6 +64,7 @@ impl Default for Settings {
             mono_font: None,
             eighty_twenty: true,
             usage_refresh_minutes: Self::DEFAULT_USAGE_REFRESH_MINUTES,
+            new_project_default: None,
             keybindings: BTreeMap::new(),
             helper_models: BTreeMap::new(),
         }

@@ -243,6 +243,8 @@ pub enum ThreadAction {
     MakeModeDefault,
     /// Sign in to the thread's agent in a terminal (`claude auth login` for its account).
     LogIn,
+    /// Open Settings directly on the Accounts tab.
+    OpenAccounts,
     /// Open a terminal with this command on its command line, not run (a reply's code block).
     RunInTerminal(String),
 }
@@ -419,14 +421,17 @@ impl Backend {
 
     /// Where `job` runs for this thread, and in which folder: on the thread's own Claude
     /// account unless settings pick another (the default account's for other agents). Scripted
-    /// threads run none.
+    /// threads run none, and a blocked AI tool runs none.
     fn helper(&self, job: crate::helper::Job, cx: &App) -> Option<(crate::helper::Target, PathBuf)> {
         let (cwd, own) = match self {
             Backend::Claude(options) => (options.cwd.clone(), options.config_dir.clone()),
             Backend::Acp(options) => (options.cwd.clone(), crate::helper::default_dir(cx)),
             Backend::Scripted(_) => return None,
         };
-        crate::helper::enabled(cx).then(|| (crate::helper::target(job, own, cx), cwd))
+        if !crate::helper::enabled(cx) {
+            return None;
+        }
+        crate::helper::target_if_allowed(job, own, cx).map(|target| (target, cwd))
     }
 }
 
@@ -871,6 +876,8 @@ impl ThreadView {
             _ => {}
         })
         .detach();
+
+        cx.observe_global::<crate::accounts::AccountGuard>(|_, cx| cx.notify()).detach();
 
         let records = setup.transcript.as_deref().map(crate::store::read_transcript).unwrap_or_default();
         let log = setup.transcript.as_deref().and_then(|path| TranscriptWriter::open(path).ok());
@@ -1373,11 +1380,69 @@ impl ThreadView {
 
     // ---------- commands ----------
 
+    /// Non-empty when this thread runs a real backend whose AI tool is blocked by the account guard.
+    fn live_block_reason(&self, cx: &mut App) -> Option<String> {
+        match &self.backend {
+            Some(Backend::Claude(_)) => crate::accounts::sync_blocked_reason(cx, AgentKind::Claude),
+            Some(Backend::Acp(options)) => crate::accounts::sync_blocked_reason(cx, options.agent),
+            _ => None,
+        }
+    }
+
+    /// Cached block reason for rendering the composer without re-reading disk on every frame.
+    fn cached_block_reason(&self, cx: &App) -> Option<String> {
+        match &self.backend {
+            Some(Backend::Claude(_)) => crate::accounts::cached_block_reason(cx, AgentKind::Claude),
+            Some(Backend::Acp(options)) => crate::accounts::cached_block_reason(cx, options.agent),
+            _ => None,
+        }
+    }
+
+    /// Immediately terminate any running Claude process on this thread (called when the account
+    /// guard detects a conflict or login drift so no further turns can use the wrong account).
+    pub fn stop_claude_process(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.backend, Some(Backend::Claude(_))) || self.agent.is_none() {
+            return;
+        }
+        self.agent = None;
+        self._pump = None;
+        self._overview_tick = None;
+        crate::usage::Usage::finish_refresh(cx, &self.usage_key());
+        self.end_orphaned_shells();
+        self.current_text = None;
+        self.cost_usd += std::mem::take(&mut self.cost_estimate);
+        self.status = Status::Idle;
+        self.making_way = false;
+        for message in std::mem::take(&mut self.waiting) {
+            self.give_back(message);
+        }
+        cx.emit(ThreadChanged);
+        cx.notify();
+    }
+
+    /// Update the Claude config directory when the user edits this thread's account in Settings.
+    /// Any running Claude process is stopped so the next turn uses the updated directory.
+    pub fn update_claude_config_dir(&mut self, config_dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        if let Some(Backend::Claude(options)) = &mut self.backend {
+            options.config_dir = config_dir;
+        }
+        self.stop_claude_process(cx);
+    }
+
     /// Send what's in the prompt box, after any tool calls it asks about and with any
     /// attached images.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.prompt.read(cx).value().trim().to_string();
         if typed.is_empty() && self.attachments.is_empty() && self.quotes.is_empty() {
+            return;
+        }
+        if let Some(reason) = self.live_block_reason(cx) {
+            // On a fresh thread, keep `is_fresh()` true (the composer card already displays the
+            // blocked banner) so the user can still switch this thread to another AI tool.
+            if !self.is_fresh() {
+                self.notice(NoticeKind::Error, reason, cx);
+            }
+            cx.notify();
             return;
         }
         let mut parts: Vec<String> = self.quotes.drain(..).map(|quote| quote.text).collect();
@@ -1396,6 +1461,13 @@ impl ThreadView {
     }
 
     fn send_with(&mut self, text: &str, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        if let Some(reason) = self.live_block_reason(cx) {
+            if !self.is_fresh() {
+                self.notice(NoticeKind::Error, reason, cx);
+            }
+            cx.notify();
+            return;
+        }
         cx.emit(ThreadSent);
         if self.title.is_none() {
             self.title = Some(if text.is_empty() { "Image".into() } else { title_from(text) });
@@ -2615,6 +2687,9 @@ impl ThreadView {
 
     fn ensure_agent(&mut self, cx: &mut Context<Self>) -> anyhow::Result<&dyn AgentSession> {
         if self.agent.is_none() {
+            if let Some(reason) = self.live_block_reason(cx) {
+                anyhow::bail!("{reason}");
+            }
             let (agent, events): (Box<dyn AgentSession>, _) = match self.backend.as_mut() {
                 Some(Backend::Claude(options)) => {
                     options.resume = self.session_id.clone();
@@ -3936,11 +4011,17 @@ impl ThreadView {
                         menu = menu.separator();
                     }
                     if agent_kind != AgentKind::Claude {
-                        let t = thread.clone();
-                        return menu.item(
-                            PopupMenuItem::new(format!("Sign in to {}…", agent_kind.label()))
-                                .on_click(move |_, _, cx| t.update(cx, |_, cx| cx.emit(ThreadAction::LogIn))),
-                        );
+                        let (t1, t2) = (thread.clone(), thread.clone());
+                        return menu
+                            .item(
+                                PopupMenuItem::new(format!("Sign in to {}…", agent_kind.label()))
+                                    .on_click(move |_, _, cx| t1.update(cx, |_, cx| cx.emit(ThreadAction::LogIn))),
+                            )
+                            .item(
+                                PopupMenuItem::new("Manage accounts…").on_click(move |_, _, cx| {
+                                    t2.update(cx, |_, cx| cx.emit(ThreadAction::OpenAccounts))
+                                }),
+                            );
                     }
                     let mut menu = menu.label("Account");
                     for (id, name) in &menus.accounts {
@@ -3949,7 +4030,7 @@ impl ThreadView {
                             move |_, _, cx| thread.update(cx, |_, cx| cx.emit(ThreadAction::SwitchAccount(id.clone()))),
                         ));
                     }
-                    let (t1, t2) = (thread.clone(), thread.clone());
+                    let (t1, t2, t3) = (thread.clone(), thread.clone(), thread.clone());
                     menu.separator()
                         .item(
                             PopupMenuItem::new(format!("Use {account_name} for new threads in {}", menus.project_name))
@@ -3961,6 +4042,10 @@ impl ThreadView {
                         .item(
                             PopupMenuItem::new(format!("Log in to {account_name}…"))
                                 .on_click(move |_, _, cx| t2.update(cx, |_, cx| cx.emit(ThreadAction::LogIn))),
+                        )
+                        .item(
+                            PopupMenuItem::new("Manage accounts…")
+                                .on_click(move |_, _, cx| t3.update(cx, |_, cx| cx.emit(ThreadAction::OpenAccounts))),
                         )
                 }
             });
@@ -4446,9 +4531,10 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted, card) = (theme.border, theme.muted_foreground, theme.secondary);
+        let (border, muted, card, danger) = (theme.border, theme.muted_foreground, theme.secondary, theme.danger);
         let (accent, accent_fg) = (theme.primary, theme.primary_foreground);
-        let can_send = self.agent.is_some() || self.backend.is_some();
+        let blocked = self.cached_block_reason(cx);
+        let can_send = (self.agent.is_some() || self.backend.is_some()) && blocked.is_none();
         let fresh = self.is_fresh();
         let button = div()
             .flex_none()
@@ -4457,7 +4543,7 @@ impl ThreadView {
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer();
+            .when(can_send || self.status != Status::Idle, |el| el.cursor_pointer());
         let send = if self.status != Status::Idle {
             // The theme's red, so stopping reads as stopping.
             let (stop, stop_fg) = (theme.danger, theme.danger_foreground);
@@ -4472,8 +4558,30 @@ impl ThreadView {
                 .text_color(accent_fg)
                 .bg(if can_send { accent } else { muted })
                 .child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::ArrowUp).small())
-                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+                .when(can_send, |el| el.on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))
         };
+
+        let blocked_banner = blocked.map(|reason| {
+            h_flex()
+                .id("account-blocked-banner")
+                .test_support()
+                .w_full()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .items_center()
+                .bg(danger.opacity(0.12))
+                .border_b_1()
+                .border_color(danger.opacity(0.35))
+                .child(div().flex_1().min_w_0().text_xs().text_color(danger).child(reason))
+                .child(
+                    Button::new("open-accounts-from-composer")
+                        .xsmall()
+                        .outline()
+                        .label("Accounts")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadAction::OpenAccounts))),
+                )
+        });
 
         let body = v_flex()
             .w_full()
@@ -4502,9 +4610,11 @@ impl ThreadView {
             .test_support()
             .w_full()
             .rounded_xl()
+            .overflow_hidden()
             .border_1()
-            .border_color(border)
+            .border_color(if blocked_banner.is_some() { danger.opacity(0.55) } else { border })
             .bg(card)
+            .children(blocked_banner)
             .children(header)
             .child(body)
     }

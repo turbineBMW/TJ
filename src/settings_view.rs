@@ -1,16 +1,17 @@
-//! The settings modal: General, Models, Appearance, Keybindings and About, as tabs.
+//! The settings modal: General, Accounts, Models, Appearance, Keybindings and About, as tabs.
 //!
 //! It works from the keyboard (ROADMAP.md, "Keyboard rules"): Ctrl+PageUp/PageDown switch
-//! tabs, Up/Down pick a row, Enter or Space toggles a switch, cycles a choice or starts
-//! recording a shortcut, Left/Right turn a switch off or on, step a slider or a choice, and
-//! Escape closes. On the Keybindings tab, Enter records a new key (the next key pressed, with
-//! Escape cancelling), Backspace leaves the command without one, and R gives back its default.
-//! A key given to one command is taken from any other that had it.
+//! tabs, Up/Down pick a row, Enter or Space toggles a switch, cycles a choice, edits an
+//! account or starts recording a shortcut, Left/Right turn a switch off or on, step a slider
+//! or a choice, and Escape closes. On the Accounts tab, Enter edits the picked account (or
+//! adds one), Backspace/Delete removes it, and R rechecks logins on disk. On the Keybindings
+//! tab, Enter records a new key (the next key pressed, with Escape cancelling), Backspace
+//! leaves the command without one, and R gives back its default. A key given to one command
+//! is taken from any other that had it.
 //!
-//! The font rows open a filtered list of installed families in place of the tab's rows:
-//! typing filters it, Up/Down pick, Enter uses the family picked and Escape goes back. On the
-//! row itself, Left/Right step to the previous or next family and Backspace gives back the
-//! default.
+//! The font rows and account editor open in place of the tab's rows: Enter accepts and Escape
+//! goes back. On a font row, Left/Right step to the previous or next family and Backspace
+//! gives back the default.
 
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -28,6 +29,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
+use crate::accounts::{AccountGuard, AccountStatus, LoginState};
+use crate::agent::AgentKind;
 use crate::helper::Job;
 use crate::keybindings::{self, COMMANDS, Group};
 use crate::settings::Settings;
@@ -63,6 +66,7 @@ pub fn bindings() -> Vec<KeyBinding> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Accounts,
     Models,
     Appearance,
     Keybindings,
@@ -70,8 +74,9 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 5] = [
+    const ALL: [SettingsTab; 6] = [
         SettingsTab::General,
+        SettingsTab::Accounts,
         SettingsTab::Models,
         SettingsTab::Appearance,
         SettingsTab::Keybindings,
@@ -81,6 +86,7 @@ impl SettingsTab {
     fn title(self) -> &'static str {
         match self {
             SettingsTab::General => "General",
+            SettingsTab::Accounts => "Accounts",
             SettingsTab::Models => "Models",
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Keybindings => "Keybindings",
@@ -91,38 +97,20 @@ impl SettingsTab {
     fn index(self) -> usize {
         Self::ALL.iter().position(|t| *t == self).unwrap_or(0)
     }
-
-    /// The tab's rows, top to bottom.
-    fn rows(self) -> Vec<RowKind> {
-        match self {
-            SettingsTab::General => vec![RowKind::DefaultAccount, RowKind::EightyTwenty, RowKind::UsageRefresh],
-            SettingsTab::Models => (0..Job::ALL.len()).map(RowKind::Helper).collect(),
-            SettingsTab::Appearance => {
-                vec![
-                    RowKind::FollowTheme,
-                    RowKind::UiFont,
-                    RowKind::MonoFont,
-                    RowKind::TransparentSidebar,
-                    RowKind::Opacity,
-                    RowKind::CursorAnimation,
-                ]
-            }
-            SettingsTab::Keybindings => Group::ALL
-                .iter()
-                .flat_map(|g| COMMANDS.iter().enumerate().filter(move |(_, c)| c.group == *g).map(|(ix, _)| ix))
-                .map(RowKind::Key)
-                .collect(),
-            SettingsTab::About => Vec::new(),
-        }
-    }
 }
 
 /// A row that can be picked from the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowKind {
-    DefaultAccount,
+    NewProjectDefault,
     EightyTwenty,
     UsageRefresh,
+    /// A configured Claude account on the Accounts tab, by index in `Accounts::accounts`.
+    ClaudeAccount(usize),
+    /// The "Add Claude account" action row on the Accounts tab.
+    AddClaudeAccount,
+    /// Another installed AI tool on the Accounts tab (e.g. Antigravity).
+    ToolAccount(AgentKind),
     FollowTheme,
     UiFont,
     MonoFont,
@@ -210,17 +198,27 @@ struct FontPicker {
     _events: Subscription,
 }
 
+/// Inline form shown in place of the Accounts rows to add or edit a Claude account.
+struct AccountEditor {
+    /// `None` when adding a new account; `Some(id)` when editing an existing one.
+    editing_id: Option<String>,
+    name: Entity<InputState>,
+    config_dir: Entity<InputState>,
+    error: Option<SharedString>,
+}
+
 pub struct SettingsView {
     workspace: WeakEntity<Workspace>,
     focus: FocusHandle,
     tab: SettingsTab,
-    /// The picked row, in the tab's [`SettingsTab::rows`].
+    /// The picked row, in the tab's [`Self::rows`].
     row: usize,
     /// The command whose new key is being waited for.
     recording: Option<&'static str>,
     /// What the last change did, or why it couldn't ("Ctrl+Alt+N was taken from ...").
     note: Option<SharedString>,
     fonts: Option<FontPicker>,
+    account_editor: Option<AccountEditor>,
     opacity_slider: Entity<SliderState>,
     glide_slider: Entity<SliderState>,
     scroll: ScrollHandle,
@@ -257,9 +255,10 @@ impl SettingsView {
                 this.change(cx, |s| s.cursor_glide_ms = ms);
             }
         });
+        let guard_observer = cx.observe_global::<AccountGuard>(|_, cx| cx.notify());
         // While a shortcut is being recorded, the next key goes to it, before any binding (or
-        // the dialog's Escape) can act on it. While a font list shows, Enter uses the family
-        // picked and Escape goes back to the rows, where the dialog would take either to close.
+        // the dialog's Escape) can act on it. While a font list or account editor shows, Enter
+        // accepts and Escape goes back to the rows, where the dialog would take either to close.
         let view = cx.entity().downgrade();
         let recorder = cx.intercept_keystrokes(move |event, window, cx| {
             let Some(view) = view.upgrade() else { return };
@@ -272,6 +271,30 @@ impl SettingsView {
                         cx,
                         |v, cx| if enter { v.use_picked_font(window, cx) } else { v.close_fonts(window, cx) },
                     );
+                }
+                return;
+            }
+            if view.read(cx).account_editor.is_some() {
+                let ks = &event.keystroke;
+                if ks.modifiers == Modifiers::none() {
+                    match ks.key.as_str() {
+                        "escape" => {
+                            cx.stop_propagation();
+                            view.update(cx, |v, cx| v.close_account_editor(window, cx));
+                        }
+                        "enter" => {
+                            cx.stop_propagation();
+                            view.update(cx, |v, cx| v.save_account_editor(window, cx));
+                        }
+                        "tab" | "down" | "up" => {
+                            cx.stop_propagation();
+                            view.update(cx, |v, cx| v.toggle_account_editor_field(window, cx));
+                        }
+                        _ => {}
+                    }
+                } else if ks.modifiers == Modifiers::shift() && ks.key == "tab" {
+                    cx.stop_propagation();
+                    view.update(cx, |v, cx| v.toggle_account_editor_field(window, cx));
                 }
                 return;
             }
@@ -290,10 +313,11 @@ impl SettingsView {
             recording: None,
             note: None,
             fonts: None,
+            account_editor: None,
             opacity_slider,
             glide_slider,
             scroll: ScrollHandle::new(),
-            _subscriptions: vec![opacity_events, glide_events, recorder],
+            _subscriptions: vec![opacity_events, glide_events, guard_observer, recorder],
         }
     }
 
@@ -312,6 +336,11 @@ impl SettingsView {
         self.fonts.as_ref().map(|f| f.kind)
     }
 
+    #[cfg(test)]
+    pub fn active_tab(&self) -> SettingsTab {
+        self.tab
+    }
+
     /// Change the settings through the workspace, which saves them and applies what changed.
     fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Settings)) {
         let _ = self.workspace.update(cx, |w, cx| w.update_settings(cx, change));
@@ -325,6 +354,7 @@ impl SettingsView {
             self.recording = None;
             self.note = None;
             self.fonts = None;
+            self.account_editor = None;
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
         cx.notify();
@@ -336,22 +366,54 @@ impl SettingsView {
         self.select_tab(SettingsTab::ALL[next], cx);
     }
 
+    /// The active tab's keyboard-selectable rows, top to bottom.
+    fn rows(&self, cx: &App) -> Vec<RowKind> {
+        match self.tab {
+            SettingsTab::General => vec![RowKind::NewProjectDefault, RowKind::EightyTwenty, RowKind::UsageRefresh],
+            SettingsTab::Accounts => {
+                let Some(workspace) = self.workspace.upgrade() else { return Vec::new() };
+                let w = workspace.read(cx);
+                let mut rows: Vec<RowKind> = (0..w.accounts().accounts.len()).map(RowKind::ClaudeAccount).collect();
+                rows.push(RowKind::AddClaudeAccount);
+                for agent in w.available_agents().into_iter().filter(|&a| a != AgentKind::Claude) {
+                    rows.push(RowKind::ToolAccount(agent));
+                }
+                rows
+            }
+            SettingsTab::Models => (0..Job::ALL.len()).map(RowKind::Helper).collect(),
+            SettingsTab::Appearance => vec![
+                RowKind::FollowTheme,
+                RowKind::UiFont,
+                RowKind::MonoFont,
+                RowKind::TransparentSidebar,
+                RowKind::Opacity,
+                RowKind::CursorAnimation,
+            ],
+            SettingsTab::Keybindings => Group::ALL
+                .iter()
+                .flat_map(|g| COMMANDS.iter().enumerate().filter(move |(_, c)| c.group == *g).map(|(ix, _)| ix))
+                .map(RowKind::Key)
+                .collect(),
+            SettingsTab::About => Vec::new(),
+        }
+    }
+
     fn step_row(&mut self, step: isize, cx: &mut Context<Self>) {
-        let count = self.tab.rows().len();
+        let count = self.rows(cx).len();
         if count == 0 {
             return;
         }
         self.row = (self.row as isize + step).clamp(0, count as isize - 1) as usize;
-        self.scroll.scroll_to_item(self.child_index(self.row));
+        self.scroll.scroll_to_item(self.child_index(self.row, cx));
         cx.notify();
     }
 
-    /// Where row `row` sits among the scrolled body's children: the Keybindings tab has a
-    /// heading before each group.
-    fn child_index(&self, row: usize) -> usize {
+    /// Where row `row` sits among the scrolled body's children: some tabs have banners or
+    /// section headings ahead of the rows.
+    fn child_index(&self, row: usize, cx: &App) -> usize {
         match self.tab {
             SettingsTab::Keybindings => {
-                let rows = self.tab.rows();
+                let rows = self.rows(cx);
                 let group_of = |r: &RowKind| match r {
                     RowKind::Key(ix) => Some(COMMANDS[*ix].group),
                     _ => None,
@@ -362,16 +424,29 @@ impl SettingsView {
             }
             // A line about the jobs comes first.
             SettingsTab::Models => row + 1,
+            // Optional conflict banner + CLAUDE header + description come first,
+            // and OTHER AI TOOLS has its own heading before tool rows.
+            SettingsTab::Accounts => {
+                let banner = usize::from(cx.try_global::<AccountGuard>().is_some_and(|g| g.claude.is_blocked()));
+                let rows = self.rows(cx);
+                let tool_heading = usize::from(matches!(rows.get(row), Some(RowKind::ToolAccount(_))));
+                row + banner + 2 + tool_heading
+            }
             _ => row,
         }
     }
 
-    fn current(&self) -> Option<RowKind> {
-        self.tab.rows().get(self.row).copied()
+    fn current(&self, cx: &App) -> Option<RowKind> {
+        let rows = self.rows(cx);
+        if rows.is_empty() {
+            return None;
+        }
+        let ix = self.row.min(rows.len() - 1);
+        rows.get(ix).copied()
     }
 
     fn pick(&mut self, row: RowKind, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tab.rows().iter().position(|r| *r == row) {
+        if let Some(ix) = self.rows(cx).iter().position(|r| *r == row) {
             self.row = ix;
             cx.notify();
         }
@@ -380,10 +455,17 @@ impl SettingsView {
     // ---------- keys ----------
 
     fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.current() {
-            Some(RowKind::DefaultAccount) => self.step_account(1, cx),
+        match self.current(cx) {
+            Some(RowKind::NewProjectDefault) => self.step_project_default(1, cx),
             Some(RowKind::EightyTwenty) => self.change(cx, |s| s.eighty_twenty = !s.eighty_twenty),
             Some(RowKind::UsageRefresh) => self.step_usage_refresh(1, true, cx),
+            Some(RowKind::ClaudeAccount(ix)) => {
+                if let Some(id) = self.claude_account_id(ix, cx) {
+                    self.open_account_editor(Some(id), window, cx);
+                }
+            }
+            Some(RowKind::AddClaudeAccount) => self.open_account_editor(None, window, cx),
+            Some(RowKind::ToolAccount(agent)) => self.sign_in_tool(agent, window, cx),
             Some(RowKind::FollowTheme) => self.change(cx, |s| s.follow_omarchy_theme = !s.follow_omarchy_theme),
             Some(RowKind::TransparentSidebar) => self.change(cx, |s| s.transparent_sidebar = !s.transparent_sidebar),
             Some(RowKind::UiFont) => self.open_fonts(FontKind::Ui, window, cx),
@@ -398,8 +480,8 @@ impl SettingsView {
     /// Left (-1) or Right (1) on the picked row.
     fn horizontal(&mut self, step: f32, window: &mut Window, cx: &mut Context<Self>) {
         let on = step > 0.;
-        match self.current() {
-            Some(RowKind::DefaultAccount) => self.step_account(step as isize, cx),
+        match self.current(cx) {
+            Some(RowKind::NewProjectDefault) => self.step_project_default(step as isize, cx),
             Some(RowKind::EightyTwenty) => self.change(cx, |s| s.eighty_twenty = on),
             Some(RowKind::UsageRefresh) => self.step_usage_refresh(step as isize, false, cx),
             Some(RowKind::FollowTheme) => self.change(cx, |s| s.follow_omarchy_theme = on),
@@ -408,14 +490,15 @@ impl SettingsView {
             Some(RowKind::MonoFont) => self.step_font(FontKind::Mono, step as isize, cx),
             Some(RowKind::Opacity | RowKind::CursorAnimation) => self.step_value(step, window, cx),
             Some(RowKind::Helper(ix)) => self.step_helper(Job::ALL[ix], step as isize, cx),
-            Some(RowKind::Key(_)) | None => {}
+            Some(RowKind::ClaudeAccount(_) | RowKind::AddClaudeAccount | RowKind::ToolAccount(_) | RowKind::Key(_))
+            | None => {}
         }
     }
 
     /// Move a slider by one step, keeping its thumb in step with the setting.
     fn step_value(&mut self, step: f32, window: &mut Window, cx: &mut Context<Self>) {
         let settings = cx.try_global::<Settings>().cloned().unwrap_or_default();
-        match self.current() {
+        match self.current(cx) {
             Some(RowKind::Opacity) => {
                 let value = (settings.sidebar_opacity + step * OPACITY_STEP).clamp(Settings::MIN_OPACITY, 1.0);
                 let value = (value / OPACITY_STEP).round() * OPACITY_STEP;
@@ -431,18 +514,18 @@ impl SettingsView {
         }
     }
 
-    fn step_account(&mut self, step: isize, cx: &mut Context<Self>) {
+    fn step_project_default(&mut self, step: isize, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else { return };
-        let (ids, current) = {
-            let accounts = workspace.read(cx).accounts();
-            (accounts.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>(), accounts.default.clone())
+        let (options, current) = {
+            let w = workspace.read(cx);
+            (w.project_default_options(), w.effective_new_project_default(cx))
         };
-        if ids.is_empty() {
+        if options.is_empty() {
             return;
         }
-        let at = ids.iter().position(|id| *id == current).unwrap_or(0) as isize;
-        let next = ids[(at + step).rem_euclid(ids.len() as isize) as usize].clone();
-        workspace.update(cx, |w, cx| w.set_default_account(&next, cx));
+        let at = options.iter().position(|o| o.value == current).unwrap_or(0) as isize;
+        let next = options[(at + step).rem_euclid(options.len() as isize) as usize].value.clone();
+        workspace.update(cx, |w, cx| w.set_new_project_default(next, cx));
         cx.notify();
     }
 
@@ -682,12 +765,218 @@ impl SettingsView {
             .into_any_element()
     }
 
+    // ---------- accounts ----------
+
+    fn claude_account_id(&self, ix: usize, cx: &App) -> Option<String> {
+        let workspace = self.workspace.upgrade()?;
+        workspace.read(cx).accounts().accounts.get(ix).map(|a| a.id.clone())
+    }
+
+    fn open_account_editor(&mut self, editing_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = editing_id
+            .as_deref()
+            .and_then(|id| self.workspace.upgrade().and_then(|w| w.read(cx).accounts().get(id).cloned()));
+        let initial_name = existing.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+        let initial_dir = existing.as_ref().and_then(|a| a.config_dir.clone()).unwrap_or_default();
+        let name = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("e.g. Personal, Work, Client");
+            if !initial_name.is_empty() {
+                input.set_value(initial_name, window, cx);
+            }
+            input
+        });
+        let config_dir = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("~/.claude-work (leave blank for ~/.claude)");
+            if !initial_dir.is_empty() {
+                input.set_value(initial_dir, window, cx);
+            }
+            input
+        });
+        name.update(cx, |i, cx| i.focus(window, cx));
+        self.recording = None;
+        self.fonts = None;
+        self.note = None;
+        self.account_editor = Some(AccountEditor { editing_id, name, config_dir, error: None });
+        cx.notify();
+    }
+
+    fn close_account_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.account_editor = None;
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_account_editor_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.account_editor.as_ref() else { return };
+        if editor.name.read(cx).focus_handle(cx).is_focused(window) {
+            editor.config_dir.update(cx, |i, cx| i.focus(window, cx));
+        } else {
+            editor.name.update(cx, |i, cx| i.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn save_account_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else { return };
+        let Some((editing_id, name, dir)) = self.account_editor.as_ref().map(|e| {
+            (e.editing_id.clone(), e.name.read(cx).value().to_string(), e.config_dir.read(cx).value().to_string())
+        }) else {
+            return;
+        };
+        let config_dir = (!dir.trim().is_empty()).then_some(dir);
+        let result = match editing_id {
+            Some(id) => workspace.update(cx, |w, cx| w.update_account(&id, name.clone(), config_dir, cx)),
+            None => workspace.update(cx, |w, cx| w.add_account(name.clone(), config_dir, cx).map(|_| ())),
+        };
+        match result {
+            Ok(()) => {
+                self.account_editor = None;
+                self.note = Some(format!("Saved account “{}”.", name.trim()).into());
+                self.focus(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                if let Some(editor) = self.account_editor.as_mut() {
+                    editor.error = Some(format!("{err:#}").into());
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn remove_claude_account(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else { return };
+        let name = workspace.read(cx).accounts().get(id).map(|a| a.name.clone()).unwrap_or_else(|| id.to_string());
+        match workspace.update(cx, |w, cx| w.remove_account(id, cx)) {
+            Ok(()) => {
+                let count = self.rows(cx).len();
+                if count > 0 {
+                    self.row = self.row.min(count - 1);
+                }
+                self.note = Some(format!("Removed “{name}” from TJ (its folder on disk was not touched).").into());
+            }
+            Err(err) => {
+                self.note = Some(format!("{err:#}").into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn confirm_claude_account(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else { return };
+        let name = workspace.read(cx).accounts().get(id).map(|a| a.name.clone()).unwrap_or_else(|| id.to_string());
+        match workspace.update(cx, |w, cx| w.confirm_account_identity(id, cx)) {
+            Ok(()) => self.note = Some(format!("Confirmed the current login for “{name}”.").into()),
+            Err(err) => self.note = Some(format!("{err:#}").into()),
+        }
+        cx.notify();
+    }
+
+    fn log_in_claude_account(&mut self, id: &str, logout_first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else { return };
+        match workspace.update(cx, |w, cx| w.log_in_claude_account(id, logout_first, window, cx)) {
+            Ok(()) => {
+                self.note = Some("Started Claude sign-in in the terminal. Click Recheck once signed in.".into());
+            }
+            Err(msg) => {
+                self.note = Some(msg.into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn sign_in_tool(&mut self, agent: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else { return };
+        match workspace.update(cx, |w, cx| w.sign_in_agent(agent, window, cx)) {
+            Ok(()) => self.note = Some(format!("Opened {} in the terminal to sign in.", agent.label()).into()),
+            Err(msg) => self.note = Some(msg.into()),
+        }
+        cx.notify();
+    }
+
+    fn recheck_accounts(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else { return };
+        workspace.update(cx, |w, cx| w.recheck_accounts(cx));
+        let blocked = cx.try_global::<AccountGuard>().is_some_and(|g| g.claude.is_blocked());
+        self.note = Some(
+            if blocked {
+                "Account conflict or mismatch still present; Claude remains paused."
+            } else {
+                "All Claude accounts verified."
+            }
+            .into(),
+        );
+        cx.notify();
+    }
+
+    fn render_account_editor(&self, editor: &AccountEditor, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, danger) = (theme.foreground.opacity(0.6), theme.danger);
+        let title = if editor.editing_id.is_some() { "Edit Claude account" } else { "Add Claude account" };
+        let save_label = if editor.editing_id.is_some() { "Save" } else { "Add account" };
+        v_flex()
+            .id("account-editor")
+            .test_support()
+            .h(px(BODY_HEIGHT))
+            .gap_3()
+            .p_2()
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("Display name"))
+                    .child(Input::new(&editor.name).cleanable(true)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child("Config directory (CLAUDE_CONFIG_DIR)"))
+                    .child(Input::new(&editor.config_dir).cleanable(true))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Leave blank for Claude's default ~/.claude, or use a separate folder like ~/.claude-work so two logins stay isolated."),
+                    ),
+            )
+            .when_some(editor.error.clone(), |el, err| {
+                el.child(div().text_xs().text_color(danger).child(err))
+            })
+            .child(
+                h_flex()
+                    .pt_2()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("account-editor-cancel")
+                            .small()
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| this.close_account_editor(window, cx))),
+                    )
+                    .child(
+                        Button::new("account-editor-save")
+                            .small()
+                            .primary()
+                            .label(save_label)
+                            .on_click(cx.listener(|this, _, window, cx| this.save_account_editor(window, cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn clear_key(&mut self, cx: &mut Context<Self>) {
-        if let Some(kind) = self.current().and_then(RowKind::font) {
+        if let Some(kind) = self.current(cx).and_then(RowKind::font) {
             self.set_font(kind, None, cx);
             return;
         }
-        let Some(RowKind::Key(ix)) = self.current() else { return };
+        if let Some(RowKind::ClaudeAccount(ix)) = self.current(cx) {
+            if let Some(id) = self.claude_account_id(ix, cx) {
+                self.remove_claude_account(&id, cx);
+            }
+            return;
+        }
+        let Some(RowKind::Key(ix)) = self.current(cx) else { return };
         let command = &COMMANDS[ix];
         self.recording = None;
         self.change(cx, |s| keybindings::clear(&mut s.keybindings, command.id));
@@ -714,20 +1003,48 @@ impl SettingsView {
 
     fn general(&self, picked: Option<RowKind>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(workspace) = self.workspace.upgrade() else { return Vec::new() };
-        let accounts = workspace.read(cx).accounts().clone();
-        let choices = h_flex().gap_1().flex_wrap().children(accounts.accounts.iter().map(|account| {
-            let id = account.id.clone();
-            let chosen = account.id == accounts.default;
-            Button::new(SharedString::from(format!("default-account-{}", account.id)))
-                .small()
-                .label(account.name.clone())
-                .when(chosen, |b| b.primary())
-                .when(!chosen, |b| b.ghost())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pick(RowKind::DefaultAccount, cx);
-                    let _ = this.workspace.update(cx, |w, cx| w.set_default_account(&id, cx));
-                }))
-        }));
+        let (options, current_default) = {
+            let w = workspace.read(cx);
+            (w.project_default_options(), w.effective_new_project_default(cx))
+        };
+        let current_label = options
+            .iter()
+            .find(|o| o.value == current_default)
+            .map(|o| o.label.clone())
+            .unwrap_or_else(|| current_default.agent.label().to_string());
+        let view = cx.entity().downgrade();
+        let default_control = Button::new("new-project-default")
+            .small()
+            .outline()
+            .label(current_label)
+            .icon(IconName::ChevronDown)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let mut menu = menu.scrollable(true).max_h(px(320.));
+                let mut section: Option<String> = None;
+                for option in &options {
+                    if section.as_deref() != Some(option.section.as_str()) {
+                        if section.is_some() {
+                            menu = menu.separator();
+                        }
+                        menu = menu.label(option.section.clone());
+                        section = Some(option.section.clone());
+                    }
+                    let (view, value) = (view.clone(), option.value.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(option.label.clone()).checked(option.value == current_default).on_click(
+                            move |_, _, cx| {
+                                let value = value.clone();
+                                let _ = view.update(cx, |v, cx| {
+                                    v.pick(RowKind::NewProjectDefault, cx);
+                                    let _ = v.workspace.update(cx, |w, cx| w.set_new_project_default(value, cx));
+                                });
+                            },
+                        ),
+                    );
+                }
+                menu
+            })
+            .into_any_element();
         let eighty_twenty = Switch::new("eighty-twenty")
             .checked(cx.try_global::<Settings>().is_none_or(|s| s.eighty_twenty))
             .on_change(cx.listener(|this, checked: &bool, _, cx| {
@@ -753,19 +1070,19 @@ impl SettingsView {
             }));
         vec![
             self.row(
-                RowKind::DefaultAccount,
+                RowKind::NewProjectDefault,
                 picked,
-                "Default account",
-                Some("For threads in projects that don't pick their own. Threads already open keep theirs.".into()),
-                choices.into_any_element(),
+                "Default for new projects",
+                Some("The AI tool and account newly added projects start with. Existing projects keep theirs.".into()),
+                default_control,
                 cx,
             ),
             div()
                 .px_2()
-                .pt_2()
+                .pt_1()
                 .text_xs()
                 .text_color(cx.theme().foreground.opacity(0.6))
-                .child("A project or thread can switch account from the menus under the prompt box. Accounts are listed in accounts.toml (see About).")
+                .child("Manage accounts and verify logins on the Accounts tab. Any project or thread can still override its tool and account from the prompt bar.")
                 .into_any_element(),
             self.row(
                 RowKind::EightyTwenty,
@@ -784,6 +1101,287 @@ impl SettingsView {
                 cx,
             ),
         ]
+    }
+
+    fn accounts(&self, picked: Option<RowKind>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(workspace) = self.workspace.upgrade() else { return Vec::new() };
+        let (accounts, home, other_agents) = {
+            let w = workspace.read(cx);
+            (
+                w.accounts().clone(),
+                w.home().to_path_buf(),
+                w.available_agents().into_iter().filter(|&a| a != AgentKind::Claude).collect::<Vec<_>>(),
+            )
+        };
+        let audit = cx
+            .try_global::<AccountGuard>()
+            .map(|g| g.claude.clone())
+            .unwrap_or_else(|| crate::accounts::audit_claude_accounts(&accounts, &home));
+        let theme = cx.theme();
+        let (muted, accent, primary, warning, danger) =
+            (theme.foreground.opacity(0.6), theme.accent, theme.primary, theme.warning, theme.danger);
+        let mono = theme.mono_font_family.clone();
+
+        let mut children: Vec<AnyElement> = Vec::new();
+
+        if let Some(reason) = &audit.block_reason {
+            children.push(
+                h_flex()
+                    .id("settings-accounts-blocked-banner")
+                    .test_support()
+                    .gap_2()
+                    .p_2()
+                    .mb_1()
+                    .rounded_md()
+                    .items_center()
+                    .bg(danger.opacity(0.12))
+                    .border_1()
+                    .border_color(danger.opacity(0.35))
+                    .child(Icon::new(IconName::TriangleAlert).small().text_color(danger).flex_none())
+                    .child(div().flex_1().min_w_0().text_xs().text_color(danger).child(reason.clone()))
+                    .child(
+                        Button::new("accounts-recheck-banner")
+                            .xsmall()
+                            .outline()
+                            .label("Recheck")
+                            .on_click(cx.listener(|this, _, _, cx| this.recheck_accounts(cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        children.push(
+            h_flex()
+                .px_2()
+                .pt_1()
+                .pb_1()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("CLAUDE"))
+                .child(
+                    Button::new("accounts-recheck")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::RefreshCw)
+                        .label("Recheck")
+                        .tooltip("Re-read login status from disk (R)")
+                        .on_click(cx.listener(|this, _, _, cx| this.recheck_accounts(cx))),
+                )
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .px_2()
+                .pb_1()
+                .text_xs()
+                .text_color(muted)
+                .child(
+                    "Each account uses its own CLAUDE_CONFIG_DIR. If multiple accounts resolve to the same login \
+                     or an account changes login unexpectedly, TJ pauses Claude until resolved.",
+                )
+                .into_any_element(),
+        );
+
+        let can_remove = accounts.accounts.len() > 1;
+        for (ix, account) in accounts.accounts.iter().enumerate() {
+            let status: Option<&AccountStatus> = audit.status(&account.id);
+            let login = status.map(|s| s.login).unwrap_or(LoginState::LoggedOut);
+            let detected = status.and_then(|s| s.detected.as_ref());
+            let issues = status.map(|s| s.issues.as_slice()).unwrap_or(&[]);
+            let has_dup = status.is_some_and(AccountStatus::has_duplicate);
+            let has_mismatch = status.is_some_and(AccountStatus::has_mismatch);
+            let dir_display = account.config_dir.clone().unwrap_or_else(|| tilde(&home.join(".claude"), &home));
+
+            let (pill_text, pill_color) = if has_dup {
+                ("Duplicate login".to_string(), danger)
+            } else if has_mismatch {
+                ("Login mismatch".to_string(), danger)
+            } else {
+                match login {
+                    LoginState::LoggedIn => {
+                        let text = match detected.and_then(|d| d.plan.as_deref()) {
+                            Some(plan) => format!("Signed in · {}", crate::accounts::format_plan(plan)),
+                            None => "Signed in".into(),
+                        };
+                        (text, primary)
+                    }
+                    LoginState::Expired => ("Expired".into(), warning),
+                    LoginState::LoggedOut => ("Signed out".into(), muted),
+                }
+            };
+
+            let identity_line = match detected {
+                Some(id) => id.display_label(),
+                None => "Not signed in".into(),
+            };
+
+            let id_login = account.id.clone();
+            let id_confirm = account.id.clone();
+            let id_edit = account.id.clone();
+            let id_remove = account.id.clone();
+            let row_kind = RowKind::ClaudeAccount(ix);
+            let logout_first = login == LoginState::LoggedIn || has_dup || has_mismatch;
+            let login_label = if logout_first { "Switch login" } else { "Sign in" };
+
+            let controls = h_flex()
+                .gap_1()
+                .flex_none()
+                .when(has_mismatch && !has_dup, |el| {
+                    let id_confirm = id_confirm.clone();
+                    el.child(
+                        Button::new(SharedString::from(format!("account-confirm-{}", account.id)))
+                            .xsmall()
+                            .outline()
+                            .label("Confirm")
+                            .tooltip("Accept the current login for this account")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick(row_kind, cx);
+                                this.confirm_claude_account(&id_confirm, cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new(SharedString::from(format!("account-login-{}", account.id)))
+                        .xsmall()
+                        .outline()
+                        .label(login_label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick(row_kind, cx);
+                            this.log_in_claude_account(&id_login, logout_first, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("account-edit-{}", account.id)))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Pencil)
+                        .tooltip("Edit (Enter)")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick(row_kind, cx);
+                            this.open_account_editor(Some(id_edit.clone()), window, cx);
+                        })),
+                )
+                .when(can_remove, |el| {
+                    let id_remove = id_remove.clone();
+                    el.child(
+                        Button::new(SharedString::from(format!("account-remove-{}", account.id)))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Trash)
+                            .tooltip("Remove from TJ (Backspace)")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick(row_kind, cx);
+                                this.remove_claude_account(&id_remove, cx);
+                            })),
+                    )
+                });
+
+            children.push(
+                h_flex()
+                    .id(SharedString::from(format!("settings-account-{}", account.id)))
+                    .test_support()
+                    .gap_3()
+                    .justify_between()
+                    .items_start()
+                    .px_2()
+                    .py_2()
+                    .rounded_md()
+                    .when(picked == Some(row_kind), |el| el.bg(accent))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick(row_kind, cx)))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(account.name.clone()))
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(pill_color.opacity(0.14))
+                                            .text_xs()
+                                            .text_color(pill_color)
+                                            .child(pill_text),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(identity_line)
+                                    .child("·")
+                                    .child(div().font_family(mono.clone()).child(dir_display)),
+                            )
+                            .children(
+                                issues.iter().map(|issue| div().text_xs().text_color(danger).child(issue.summary())),
+                            ),
+                    )
+                    .child(controls)
+                    .into_any_element(),
+            );
+        }
+
+        children.push(
+            h_flex()
+                .id("settings-add-claude-account")
+                .test_support()
+                .gap_2()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .items_center()
+                .cursor_pointer()
+                .when(picked == Some(RowKind::AddClaudeAccount), |el| el.bg(accent))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.pick(RowKind::AddClaudeAccount, cx);
+                    this.open_account_editor(None, window, cx);
+                }))
+                .child(Icon::new(IconName::Plus).xsmall().text_color(primary))
+                .child(div().text_sm().text_color(primary).child("Add Claude account…"))
+                .into_any_element(),
+        );
+
+        if !other_agents.is_empty() {
+            children.push(
+                div()
+                    .px_2()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child("OTHER AI TOOLS")
+                    .into_any_element(),
+            );
+            for agent in other_agents {
+                let row_kind = RowKind::ToolAccount(agent);
+                let control = Button::new(SharedString::from(format!("tool-signin-{}", agent.label())))
+                    .xsmall()
+                    .outline()
+                    .label("Sign in…")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.pick(row_kind, cx);
+                        this.sign_in_tool(agent, window, cx);
+                    }))
+                    .into_any_element();
+                children.push(self.row(
+                    row_kind,
+                    picked,
+                    agent.label(),
+                    Some("Uses its own CLI sign-in (single account).".into()),
+                    control,
+                    cx,
+                ));
+            }
+        }
+
+        children
     }
 
     /// A row per background job, each with a menu of every model on every account.
@@ -1119,7 +1717,8 @@ impl SettingsView {
                 .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Files"))
                 .child(file("Settings", &paths.config_dir.join("settings.toml")))
                 .child(file("Accounts", &paths.accounts_file()))
-                .child(file("Projects", &paths.state_file()))
+                .child(file("Projects", &paths.projects_dir()))
+                .child(file("This machine", &paths.local_file()))
                 .child(file("Threads", &paths.data_dir))
                 .child(
                     h_flex()
@@ -1205,11 +1804,14 @@ impl Focusable for SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let picked = self.current();
+        let picked = self.current(cx);
         let muted = cx.theme().foreground.opacity(0.6);
         let font_list = self.fonts.as_ref().map(|fonts| self.font_list(fonts, cx));
+        let account_form = self.account_editor.as_ref().map(|editor| self.render_account_editor(editor, cx));
+        let has_subview = font_list.is_some() || account_form.is_some();
         let body = match self.tab {
             SettingsTab::General => self.general(picked, cx),
+            SettingsTab::Accounts => self.accounts(picked, cx),
             SettingsTab::Models => self.models(picked, cx),
             SettingsTab::Appearance => self.appearance(picked, cx),
             SettingsTab::Keybindings => self.keybindings(picked, cx),
@@ -1217,6 +1819,10 @@ impl Render for SettingsView {
         };
         let hint = match self.tab {
             _ if font_list.is_some() => "Type to filter · ↑↓ pick · Enter uses it · Esc goes back",
+            _ if account_form.is_some() => "Tab switches field · Enter saves · Esc cancels",
+            SettingsTab::Accounts => {
+                "↑↓ pick · Enter edits or adds · Backspace removes · R rechecks logins · Ctrl+PgUp/PgDn tabs · Esc closes"
+            }
             SettingsTab::Keybindings => {
                 "↑↓ pick · Enter records a key · Backspace removes it · R resets · Ctrl+PgUp/PgDn tabs · Esc closes"
             }
@@ -1228,8 +1834,8 @@ impl Render for SettingsView {
         };
         let view = cx.entity().downgrade();
         v_flex()
-            // Not while a font list shows: its filter takes every key, R and Space too.
-            .when(font_list.is_none(), |el| el.key_context(CONTEXT))
+            // Not while a font list or account form shows: their inputs take every key.
+            .when(!has_subview, |el| el.key_context(CONTEXT))
             .track_focus(&self.focus)
             .gap_2()
             .on_action(cx.listener(|this, _: &Up, _, cx| this.step_row(-1, cx)))
@@ -1239,7 +1845,9 @@ impl Render for SettingsView {
             .on_action(cx.listener(|this, _: &Activate, window, cx| this.activate(window, cx)))
             .on_action(cx.listener(|this, _: &Clear, _, cx| this.clear_key(cx)))
             .on_action(cx.listener(|this, _: &Reset, _, cx| {
-                if let Some(RowKind::Key(ix)) = this.current() {
+                if this.tab == SettingsTab::Accounts {
+                    this.recheck_accounts(cx);
+                } else if let Some(RowKind::Key(ix)) = this.current(cx) {
                     this.reset_key(ix, cx);
                 }
             }))
@@ -1257,9 +1865,10 @@ impl Render for SettingsView {
                     })
                     .children(SettingsTab::ALL.iter().map(|t| Tab::new().label(t.title()))),
             )
-            .map(|el| match font_list {
-                Some(list) => el.child(list),
-                None => el.child(
+            .map(|el| match (font_list, account_form) {
+                (Some(list), _) => el.child(list),
+                (_, Some(form)) => el.child(form),
+                (None, None) => el.child(
                     // The rows are its own children, so scrolling to a picked row finds it.
                     v_flex()
                         .id("settings-body")
