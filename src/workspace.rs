@@ -248,6 +248,8 @@ pub struct Workspace {
     _dirty_check: Option<Task<()>>,
     /// Shows reminders picked on notifications when they're due.
     _reminder_check: Option<Task<()>>,
+    /// Watches the project files for changes from other machines, and takes them in.
+    _projects_watch: Option<(notify::RecommendedWatcher, Task<()>)>,
     /// Periodic check for new commits on TJ's GitHub `main` branch.
     _update_check: Option<Task<()>>,
     /// New commits available on TJ's GitHub `main` branch, when the periodic check finds any.
@@ -273,8 +275,9 @@ impl Workspace {
             Accounts::detect(&home)
         });
         cx.set_global(account_dirs(&accounts, &home, !launch.no_summaries));
-        let state = State::load(&paths).unwrap_or_else(|err| {
-            // Starting over saves at once, so keep the old file where the user can get it back.
+        let mut state = State::load(&paths).unwrap_or_else(|err| {
+            // An unreadable `state.json` from an earlier version: keep it where the user can get
+            // it back, and go on with the projects in the new layout.
             problem = Some(
                 match State::set_aside(&paths) {
                     Some(kept) => {
@@ -284,8 +287,11 @@ impl Workspace {
                 }
                 .into(),
             );
-            State::default()
+            State::load(&paths).unwrap_or_default()
         });
+        if let Some(last) = state.take_problems().pop() {
+            problem.get_or_insert(last.into());
+        }
         // The last usage and context windows heard, so the status column has numbers at once.
         crate::usage::Usage::load(cx, paths.usage_file());
 
@@ -342,6 +348,7 @@ impl Workspace {
             _idle_check: None,
             _dirty_check: None,
             _reminder_check: None,
+            _projects_watch: None,
             _update_check: None,
             available_update: None,
             installed_update_sha: None,
@@ -414,6 +421,7 @@ impl Workspace {
             }
         }));
         this.watch_attention(window, cx);
+        this.watch_projects(window, cx);
         if !this.no_summaries {
             this.start_update_check(cx);
         }
@@ -962,6 +970,10 @@ impl Workspace {
     fn watch_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
+            if this.window_active {
+                // Folders that turned up, and changes the watcher may have missed.
+                this.pick_up_project_files(window, cx);
+            }
             this.mark_shown_seen(cx);
             // Back in focus, the project on screen is lively again: bring its count up to date.
             this.check_dirty(cx);
@@ -1268,10 +1280,21 @@ impl Workspace {
     fn remove_project(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.state.remove_project(project_id) else { return };
         self.delete_image_copy(project.image.clone());
+        for meta in &project.threads {
+            self.paths.delete_thread_files(&meta.id);
+        }
+        self.close_project(&project, window, cx);
+        self.save();
+        cx.notify();
+    }
+
+    /// Close what's open of a project that is gone from the state: its threads' views, panes
+    /// and the rest. Its files are left as they are.
+    fn close_project(&mut self, project: &store::Project, window: &mut Window, cx: &mut Context<Self>) {
+        let project_id = project.id.as_str();
         self.found_icons.remove(project_id);
         for meta in &project.threads {
             self.threads.remove(&meta.id);
-            self.paths.delete_thread_files(&meta.id);
         }
         // Its panes go too: their terminals' shells end with them.
         self.panes.remove(project_id);
@@ -1294,8 +1317,67 @@ impl Workspace {
         if let Some(gone) = self.active.take_if(|id| project.threads.iter().any(|t| &t.id == id)) {
             self.pick_active(&gone, window, cx);
         }
-        self.save();
-        cx.notify();
+    }
+
+    // ---------- other machines ----------
+
+    /// Watch the project files, so what another machine changes (through a synced data folder)
+    /// shows here. Without a watcher, focusing the window still picks changes up.
+    fn watch_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // OS watcher threads wake tasks from outside GPUI's test scheduler, so skip them in tests.
+        if cfg!(test) {
+            return;
+        }
+        let dir = self.paths.projects_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        match crate::notes::watch_dir(&dir) {
+            Ok((watcher, rx)) => {
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    while rx.recv().await.is_ok() {
+                        // A sync writes several files at once: take them in together.
+                        cx.background_executor().timer(Duration::from_millis(300)).await;
+                        while rx.try_recv().is_ok() {}
+                        if this
+                            .update_in(cx, |w: &mut Workspace, window, cx| w.pick_up_project_files(window, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                self._projects_watch = Some((watcher, task));
+            }
+            Err(err) => eprintln!("tj: could not watch {}: {err}", dir.display()),
+        }
+    }
+
+    /// Take in the project files as they are now: hidden projects whose folder turned up come
+    /// back, other machines' changes are merged in, and projects removed elsewhere close here.
+    fn pick_up_project_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.state.show_found();
+        let rescan = self.state.rescan(&self.paths);
+        if let Some(problem) = self.state.take_problems().pop() {
+            self.problem = Some(problem.into());
+        }
+        for project in &rescan.removed {
+            self.close_project(project, window, cx);
+        }
+        // Threads deleted on another machine.
+        let gone: Vec<String> = self.threads.keys().filter(|id| self.state.thread(id).is_none()).cloned().collect();
+        for id in gone {
+            self.threads.remove(&id);
+            if self.active.as_deref() == Some(id.as_str()) {
+                self.active = None;
+                self.pick_active(&id, window, cx);
+            }
+        }
+        if found || rescan.changed {
+            if found {
+                self.save();
+            }
+            self.find_icons(cx);
+            cx.notify();
+        }
     }
 
     fn close_thread_tab(&mut self, thread_id: &str, cx: &mut Context<Self>) {
@@ -4311,6 +4393,43 @@ mod tests {
         assert!(!paths.transcript(&first).exists());
         assert!(project.exists(), "the project's own folder is untouched");
         assert_eq!(workspace.read_with(cx, |w, _| (w.active.clone(), w.panes.len(), w.threads.len())), (None, 0, 0));
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn changes_from_another_machine_show_and_a_project_removed_there_closes(cx: &mut TestAppContext) {
+        let (window, workspace, paths, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (project_id, first, second) = two_threads(&workspace, cx);
+        let file = paths.project_file(&project_id);
+
+        // Another machine deletes one thread and starts another.
+        let mut theirs: crate::store::Project = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        theirs.threads.retain(|t| t.id != second);
+        theirs.deleted_threads.push(second.clone());
+        let mut started = theirs.threads[0].clone();
+        started.id = "from-another-machine".into();
+        started.title = Some("Started elsewhere".into());
+        started.updated_at = crate::store::now() + 60;
+        theirs.threads.insert(0, started);
+        std::fs::write(&file, serde_json::to_vec_pretty(&theirs).unwrap()).unwrap();
+        workspace.update_in(cx, |w, window, cx| w.pick_up_project_files(window, cx));
+        let ids: Vec<String> =
+            workspace.read_with(cx, |w, _| w.state.projects[0].threads.iter().map(|t| t.id.clone()).collect());
+        assert_eq!(ids, vec!["from-another-machine".to_string(), first.clone()]);
+        assert!(workspace.read_with(cx, |w, _| !w.threads.contains_key(&second)), "its view is closed");
+        assert_ne!(workspace.read_with(cx, |w, _| w.active.clone()), Some(second));
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // The project is removed there: it closes here, and isn't written back.
+        std::fs::remove_file(&file).unwrap();
+        workspace.update_in(cx, |w, window, cx| w.pick_up_project_files(window, cx));
+        assert_eq!(
+            workspace.read_with(cx, |w, _| (w.state.projects.len(), w.active.clone(), w.panes.len())),
+            (0, None, 0)
+        );
+        workspace.update(cx, |w, _| w.save());
+        assert!(!file.exists());
         cx.update(|window, cx| window.render_frame(cx));
     }
 

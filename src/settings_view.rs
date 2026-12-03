@@ -1119,7 +1119,8 @@ impl SettingsView {
                 .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Files"))
                 .child(file("Settings", &paths.config_dir.join("settings.toml")))
                 .child(file("Accounts", &paths.accounts_file()))
-                .child(file("Projects", &paths.state_file()))
+                .child(file("Projects", &paths.projects_dir()))
+                .child(file("This machine", &paths.local_file()))
                 .child(file("Threads", &paths.data_dir))
                 .child(
                     h_flex()

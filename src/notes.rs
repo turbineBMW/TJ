@@ -461,6 +461,11 @@ fn scan_changes(dir: &Path, prev_stamps: &HashMap<String, SystemTime>) -> ScanRe
                 continue;
             }
             let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+            // A Syncthing conflict copy (`<id>.sync-conflict-...json`) is not a project's notes:
+            // it is left for the user, not shown as notes of a removed project.
+            if id.contains('.') {
+                continue;
+            }
             let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
             seen.insert(id, modified);
         }
@@ -477,7 +482,7 @@ fn scan_changes(dir: &Path, prev_stamps: &HashMap<String, SystemTime>) -> ScanRe
 }
 
 /// Watch `dir` for external file changes with OS notifications (`inotify` on Linux).
-fn watch_dir(dir: &Path) -> notify::Result<(notify::RecommendedWatcher, smol::channel::Receiver<()>)> {
+pub(crate) fn watch_dir(dir: &Path) -> notify::Result<(notify::RecommendedWatcher, smol::channel::Receiver<()>)> {
     use notify::{EventKind, RecursiveMode, Watcher as _};
     let (tx, rx) = smol::channel::bounded(1);
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {

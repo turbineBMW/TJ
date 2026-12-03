@@ -2,13 +2,54 @@
 //!
 //! - `$XDG_CONFIG_HOME/tj/accounts.toml`: the Claude accounts. Hand-editable; created on
 //!   first run from the config directories found in the home folder.
-//! - `$XDG_DATA_HOME/tj/state.json`: projects, threads and what was selected.
+//! - `$XDG_DATA_HOME/tj/projects/<project id>.json`: one file per project, with its settings
+//!   and its list of threads.
+//! - `$XDG_DATA_HOME/tj/local/<host name>.json`: what belongs to this machine only.
 //! - `$XDG_DATA_HOME/tj/threads/<id>.jsonl`: one transcript per thread, replayed on open.
 //! - `$XDG_DATA_HOME/tj/project-images/`: copies of the pictures chosen for projects.
 //!
 //! Set `TJ_HOME` to keep all of it in one folder instead (tests and trial runs).
+//!
+//! # Syncing the data folder between machines
+//!
+//! The data folder can be shared between machines (with Syncthing, say), each running its own
+//! TJ, at the same time if need be. Home folders are assumed to be at the same place on each, so
+//! a project's path means the same everywhere. Nothing is kept in one file every machine
+//! rewrites:
+//!
+//! - **Synced, one file per project** (`projects/<id>.json`): what the project *is*: its name,
+//!   folder, picture, account, agent, model and effort, permission mode, GitHub choices, and its
+//!   threads with their titles, sessions and marks. A machine writes a project's file only when
+//!   that project changed, in one step (a temporary file renamed over it).
+//! - **Machine-local** (`local/<host name>.json`): how *this* machine shows things: the selected
+//!   thread, the folded sidebar and status column, the sidebar's project order (it follows what
+//!   was used last *here*), the models a running agent offered, reminders (they turn into this
+//!   machine's notifications), and each project's open tabs (`area`: they hold terminal
+//!   folders and are about this screen). The file is named after the host, so even when the
+//!   whole folder is synced each machine reads only its own.
+//!
+//! Each project file is watched ([`State::rescan`]). When another machine's copy arrives it is
+//! merged into this machine's rather than replacing it ([`merge_project`]): threads are united
+//! by id, the one touched last winning where both have it, and the settings changed last win.
+//! Deleted threads are remembered in the file (`deleted_threads`), so a copy that still has one
+//! doesn't bring it back. A Syncthing conflict copy (`<id>.sync-conflict-<date>-<time>-<device>.json`)
+//! is merged into its project the same way and then deleted.
+//!
+//! A project file deleted while TJ runs means the project was removed on another machine: it
+//! is removed here too (its views close; its transcripts and notes are left to the sync), and
+//! never written back. A project whose folder isn't on this machine is kept, file untouched,
+//! but hidden from the sidebar ([`State::hidden`]) until the folder turns up.
+//!
+//! The single `state.json` of earlier versions is merged into this layout at start and then
+//! renamed to `state.json.migrated-<unix time>`; it is never deleted.
+//!
+//! Transcripts (`threads/`) and notes (`notes/<project id>.json`, reloaded when they change:
+//! [`crate::notes::NotesStore`]) are already one file per id. A notes file's `.lock` beside it
+//! is this machine's, as are TJ's `*.tmp` files mid-write: a Syncthing `.stignore` can leave
+//! out `*.lock` and `*.tmp`.
 
 use std::{
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -50,8 +91,20 @@ impl Paths {
     pub fn accounts_file(&self) -> PathBuf {
         self.config_dir.join("accounts.toml")
     }
+    /// The single state file of earlier versions, merged into `projects/` and `local/` at start.
     pub fn state_file(&self) -> PathBuf {
         self.data_dir.join("state.json")
+    }
+    /// One file per project, shared between machines.
+    pub fn projects_dir(&self) -> PathBuf {
+        self.data_dir.join("projects")
+    }
+    pub fn project_file(&self, project_id: &str) -> PathBuf {
+        self.projects_dir().join(format!("{project_id}.json"))
+    }
+    /// What belongs to this machine only, named after it.
+    pub fn local_file(&self) -> PathBuf {
+        self.data_dir.join("local").join(format!("{}.json", machine_name()))
     }
     /// The accounts' last usage and the models' context windows.
     pub fn usage_file(&self) -> PathBuf {
@@ -76,6 +129,24 @@ impl Paths {
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// This machine's host name, made safe for a file name; "local" when it can't be found.
+fn machine_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let name = fs::read_to_string("/proc/sys/kernel/hostname")
+            .or_else(|_| fs::read_to_string("/etc/hostname"))
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .unwrap_or_default();
+        let name: String = name
+            .trim()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        if name.is_empty() { "local".to_string() } else { name }
+    })
 }
 
 /// `~/x` -> `/home/me/x`.
@@ -324,6 +395,19 @@ pub struct Project {
     /// pull request's local branch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub github_pull_after_merge: bool,
+    /// When the settings above last changed (Unix seconds; 0 for never, or before this was kept),
+    /// so the newer settings win when another machine's copy of the project is merged in. Set
+    /// when the project is saved.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub settings_at: u64,
+    /// The threads deleted from the project, so another machine's copy that still lists one
+    /// doesn't bring it back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_threads: Vec<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The picture chosen for a project.
@@ -448,8 +532,12 @@ impl PaneLayout {
     }
 }
 
+/// Everything TJ shows: the projects with their threads, and how this machine shows them. Kept
+/// as one file per project plus this machine's own file (see the module's notes); serialized
+/// whole, it is the single `state.json` of earlier versions, which is still read to migrate it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
+    /// The projects in the sidebar, in its order.
     pub projects: Vec<Project>,
     #[serde(default)]
     pub selected_thread: Option<String>,
@@ -465,8 +553,254 @@ pub struct State {
     pub reminders: Vec<Reminder>,
     /// The models each agent that lists them only in a running session offered last
     /// (Antigravity), so a new thread's model menu has them before its first message.
-    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-    pub agent_models: std::collections::HashMap<AgentKind, Vec<crate::agent::ModelChoice>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub agent_models: HashMap<AgentKind, Vec<crate::agent::ModelChoice>>,
+    /// Projects whose folder isn't on this machine (another machine's, or on a drive not
+    /// mounted): kept with their threads, their files left as they are, but not in the sidebar
+    /// until the folder turns up ([`State::show_found`]).
+    #[serde(skip)]
+    pub hidden: Vec<Project>,
+    #[serde(skip)]
+    disk: OnDisk,
+}
+
+/// What this machine last read or wrote, to tell what changed here from what changed on disk.
+#[derive(Clone, Debug, Default)]
+struct OnDisk {
+    /// Each project's file, as last read or written here.
+    projects: HashMap<String, Project>,
+    /// Each project file's stamp when last read or written, so a rescan reads only files that
+    /// were written since.
+    stamps: HashMap<String, Stamp>,
+    /// This machine's file, as last read or written.
+    local: Option<LocalFile>,
+    /// What went wrong reading or writing, for the window to show.
+    problems: Vec<String>,
+}
+
+/// Bookkeeping, not part of what the state is.
+impl PartialEq for OnDisk {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// A file's modification time, size and inode: a change in any means it was written again.
+type Stamp = (std::time::SystemTime, u64, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+}
+
+/// This machine's own file: how it shows the projects, which other machines don't share.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct LocalFile {
+    /// The sidebar's projects, by id, in order. Projects not in it go at the end.
+    #[serde(default)]
+    order: Vec<String>,
+    #[serde(default)]
+    selected_thread: Option<String>,
+    #[serde(default)]
+    sidebar_collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status_choice: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reminders: Vec<Reminder>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    agent_models: HashMap<AgentKind, Vec<crate::agent::ModelChoice>>,
+    /// Each project's tabs, by project id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    areas: BTreeMap<String, AreaLayout>,
+}
+
+/// What a [`State::rescan`] changed.
+#[derive(Debug, Default)]
+pub struct Rescan {
+    /// Projects or threads changed, came or went: the sidebar may look different.
+    pub changed: bool,
+    /// Projects whose file was deleted (removed on another machine), now forgotten here.
+    pub removed: Vec<Project>,
+}
+
+/// What a file in `projects/` is.
+#[derive(Debug, PartialEq)]
+enum ProjectEntry {
+    /// `<id>.json`: the project's file.
+    File(String),
+    /// `<id>.sync-conflict-<date>-<time>-<device>.json`: Syncthing's copy of a version that lost
+    /// a conflict, to be merged into the project's file.
+    Conflict(String),
+}
+
+fn project_entry(name: &str) -> Option<ProjectEntry> {
+    // Syncthing's temporary files start with a dot; TJ's own end in `.tmp`.
+    if name.starts_with('.') {
+        return None;
+    }
+    let stem = name.strip_suffix(".json")?;
+    match stem.split_once(".sync-conflict-") {
+        Some((id, _)) if !id.is_empty() && !id.contains('.') => Some(ProjectEntry::Conflict(id.to_string())),
+        Some(_) => None,
+        None if !stem.is_empty() && !stem.contains('.') => Some(ProjectEntry::File(stem.to_string())),
+        None => None,
+    }
+}
+
+/// The files in `projects/` by name, or `None` when the folder can't be read.
+fn list_projects(dir: &Path) -> Option<Vec<(ProjectEntry, PathBuf)>> {
+    let mut found: Vec<(String, ProjectEntry, PathBuf)> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            project_entry(&name).map(|kind| (name, kind, entry.path()))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(found.into_iter().map(|(_, kind, path)| (kind, path)).collect())
+}
+
+/// Read a project file. The id is the file's: a copy saved under another name can't pose as a
+/// second project with the same id.
+fn read_project(path: &Path, id: &str) -> anyhow::Result<Project> {
+    let text = fs::read_to_string(path)?;
+    let mut project: Project = serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+    project.id = id.to_string();
+    project.area = None;
+    project.layout = None;
+    Ok(project)
+}
+
+/// Write a file in one step: a crash, or a sync mid-save, never leaves half of it.
+fn write_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// `file` renamed beside itself to `<name>.<label>-<unix time>`, never onto an earlier one (from
+/// a restart in the same second). Where it went, or `None` if it couldn't be moved.
+fn move_beside(file: &Path, label: &str) -> Option<PathBuf> {
+    let name = file.file_name()?.to_string_lossy().to_string();
+    let stamp = now();
+    let kept = (0..)
+        .map(|n| match n {
+            0 => file.with_file_name(format!("{name}.{label}-{stamp}")),
+            n => file.with_file_name(format!("{name}.{label}-{stamp}-{n}")),
+        })
+        .find(|p| !p.exists())?;
+    fs::rename(file, &kept).ok()?;
+    Some(kept)
+}
+
+/// Whether two copies of a project have the same settings (all but its threads).
+fn same_settings(a: &Project, b: &Project) -> bool {
+    // Spelled out in full, so a new field can't be left out of the comparison unnoticed.
+    let Project {
+        id: _,
+        name,
+        path,
+        account,
+        mode,
+        model,
+        effort,
+        agent,
+        threads: _,
+        area: _,
+        layout: _,
+        image,
+        github_account,
+        github_merge_method,
+        github_pull_after_merge,
+        settings_at: _,
+        deleted_threads: _,
+    } = a;
+    (name, path, account, mode, model, effort, agent, image, github_account, github_merge_method)
+        == (
+            &b.name,
+            &b.path,
+            &b.account,
+            &b.mode,
+            &b.model,
+            &b.effort,
+            &b.agent,
+            &b.image,
+            &b.github_account,
+            &b.github_merge_method,
+        )
+        && *github_pull_after_merge == b.github_pull_after_merge
+}
+
+/// Merge another machine's copy of a project (`theirs`) into this machine's (`ours`). `base` is
+/// the project's file as this machine last read or wrote it, which tells which side changed
+/// what; there is none for a Syncthing conflict copy or an earlier version's `state.json`.
+///
+/// - Threads are united by id, less those either side deleted. A thread both have is the copy
+///   touched last (`updated_at`); on a tie (a rename or an archive doesn't touch it), theirs if
+///   ours is as it was in `base`, else ours. Threads that came from theirs, or moved up there,
+///   are placed among ours by when they were touched; ours keep their order.
+/// - The settings are the side's that changed them last (`settings_at`); on a tie, theirs if
+///   ours are as they were in `base`.
+/// - The machine-local parts (`area`) are always ours.
+pub fn merge_project(ours: &mut Project, base: Option<&Project>, theirs: &Project) {
+    for id in &theirs.deleted_threads {
+        if !ours.deleted_threads.contains(id) {
+            ours.deleted_threads.push(id.clone());
+        }
+    }
+
+    let ours_changed = base.is_none_or(|base| !same_settings(ours, base));
+    let ours_at = match base {
+        // Changed here since the last save: newer than anything saved.
+        Some(base) if ours_changed => ours.settings_at.max(now()).max(base.settings_at + 1),
+        _ => ours.settings_at,
+    };
+    let take_theirs = theirs.settings_at > ours_at || (theirs.settings_at == ours_at && !ours_changed);
+    if take_theirs && !same_settings(ours, theirs) {
+        let mut next = Project { threads: Vec::new(), deleted_threads: Vec::new(), ..theirs.clone() };
+        next.threads = std::mem::take(&mut ours.threads);
+        next.deleted_threads = std::mem::take(&mut ours.deleted_threads);
+        next.id = ours.id.clone();
+        next.area = ours.area.take();
+        next.layout = ours.layout.take();
+        *ours = next;
+    } else if take_theirs {
+        ours.settings_at = ours.settings_at.max(theirs.settings_at);
+    }
+
+    let deleted: HashSet<String> = ours.deleted_threads.iter().cloned().collect();
+    let base_thread = |id: &str| base.and_then(|b| b.threads.iter().find(|t| t.id == id));
+    let mut merged: Vec<ThreadMeta> = Vec::with_capacity(ours.threads.len());
+    let mut moved: Vec<ThreadMeta> = Vec::new();
+    for thread in std::mem::take(&mut ours.threads) {
+        if deleted.contains(&thread.id) {
+            continue;
+        }
+        match theirs.threads.iter().find(|t| t.id == thread.id) {
+            Some(their) if their != &thread && their.updated_at > thread.updated_at => moved.push(their.clone()),
+            Some(their)
+                if their != &thread
+                    && their.updated_at == thread.updated_at
+                    && base_thread(&thread.id) == Some(&thread) =>
+            {
+                merged.push(their.clone())
+            }
+            _ => merged.push(thread),
+        }
+    }
+    let known: HashSet<String> = merged.iter().chain(&moved).map(|t| t.id.clone()).collect();
+    moved.extend(theirs.threads.iter().filter(|t| !known.contains(&t.id) && !deleted.contains(&t.id)).cloned());
+    for thread in moved {
+        let at = merged.iter().position(|t| t.updated_at < thread.updated_at).unwrap_or(merged.len());
+        merged.insert(at, thread);
+    }
+    ours.threads = merged;
 }
 
 /// The default display name for a project folder (its final path segment, or the full path).
@@ -475,13 +809,262 @@ pub fn default_project_name(path: &Path) -> String {
 }
 
 impl State {
+    /// Read the projects and this machine's file, after merging in a `state.json` left by an
+    /// earlier version (renamed `state.json.migrated-<unix time>` once its contents are
+    /// written in the new layout). Projects whose folder isn't on this machine are hidden, and
+    /// Syncthing conflict copies merged. Fails only on a `state.json` that can't be read: the
+    /// caller sets it aside ([`State::set_aside`]) and loads again.
     pub fn load(paths: &Paths) -> anyhow::Result<Self> {
-        let file = paths.state_file();
-        if !file.exists() {
-            return Ok(Self::default());
+        let legacy_file = paths.state_file();
+        let legacy: Option<State> = match fs::read_to_string(&legacy_file) {
+            Ok(text) => {
+                Some(serde_json::from_str(&text).with_context(|| format!("reading {}", legacy_file.display()))?)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err).with_context(|| format!("reading {}", legacy_file.display())),
+        };
+
+        let mut state = Self::default();
+        state.read_project_files(paths);
+        let local_path = paths.local_file();
+        let local = match fs::read_to_string(&local_path) {
+            Ok(text) => match serde_json::from_str::<LocalFile>(&text) {
+                Ok(local) => Some(local),
+                Err(err) => {
+                    // Only how this machine shows things: start that afresh, keeping the file.
+                    let kept = move_beside(&local_path, "unreadable");
+                    state.disk.problems.push(match kept {
+                        Some(kept) => {
+                            format!("Could not read {} ({err}); it is kept as {}", local_path.display(), kept.display())
+                        }
+                        None => format!("Could not read {}: {err}", local_path.display()),
+                    });
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+        state.disk.local = local.clone();
+        let had_local = local.is_some();
+        let mut local = local.unwrap_or_default();
+        let migrating = legacy.is_some();
+        if let Some(legacy) = legacy {
+            state.absorb_legacy(legacy, &mut local, had_local);
         }
-        let text = fs::read_to_string(&file)?;
-        serde_json::from_str(&text).with_context(|| format!("reading {}", file.display()))
+        state.apply_local(local);
+        state.hide_missing();
+
+        if migrating {
+            match state.save(paths) {
+                Ok(()) => {
+                    if move_beside(&legacy_file, "migrated").is_none() {
+                        state.disk.problems.push(format!(
+                            "Moved the projects to {} but could not rename {}",
+                            paths.projects_dir().display(),
+                            legacy_file.display()
+                        ));
+                    }
+                }
+                Err(err) => state.disk.problems.push(format!(
+                    "Could not write the projects in their new layout ({err:#}); {} is kept and read again next time",
+                    legacy_file.display()
+                )),
+            }
+        }
+        // Conflict copies left while TJ wasn't running.
+        state.rescan(paths);
+        Ok(state)
+    }
+
+    /// Read every project's file (conflict copies are [`State::rescan`]'s), alphabetically;
+    /// [`State::apply_local`] puts them in this machine's order.
+    fn read_project_files(&mut self, paths: &Paths) {
+        let mut found = Vec::new();
+        for (entry, path) in list_projects(&paths.projects_dir()).unwrap_or_default() {
+            let ProjectEntry::File(id) = entry else { continue };
+            match read_project(&path, &id) {
+                Ok(project) => {
+                    if let Some(stamp) = stamp(&path) {
+                        self.disk.stamps.insert(id.clone(), stamp);
+                    }
+                    self.disk.projects.insert(id, project.clone());
+                    found.push(project);
+                }
+                // Left alone: never written over, as it was never read.
+                Err(err) => self.disk.problems.push(format!("Could not read a project: {err:#}")),
+            }
+        }
+        found.sort_by_key(|p| p.name.to_lowercase());
+        self.projects = found;
+    }
+
+    /// Merge the single `state.json` of an earlier version in: its projects into those already
+    /// in `projects/` (from another machine, or an earlier migration), and, unless this machine
+    /// already has its own file, its selection, order and the rest into `local`.
+    fn absorb_legacy(&mut self, legacy: State, local: &mut LocalFile, keep_local: bool) {
+        if !keep_local {
+            *local = LocalFile {
+                order: legacy.projects.iter().map(|p| p.id.clone()).collect(),
+                selected_thread: legacy.selected_thread,
+                sidebar_collapsed: legacy.sidebar_collapsed,
+                status_choice: legacy.status_choice,
+                reminders: legacy.reminders,
+                agent_models: legacy.agent_models,
+                areas: BTreeMap::new(),
+            };
+        }
+        for mut project in legacy.projects {
+            if let Some(area) = project.area_layout() {
+                local.areas.entry(project.id.clone()).or_insert(area);
+            }
+            project.area = None;
+            project.layout = None;
+            match self.projects.iter_mut().find(|p| p.id == project.id) {
+                Some(ours) => merge_project(ours, None, &project),
+                None => self.projects.push(project),
+            }
+        }
+    }
+
+    /// Take this machine's file in: the sidebar's order (projects it doesn't list go at the
+    /// end), the tabs and the rest.
+    fn apply_local(&mut self, local: LocalFile) {
+        let rank = |id: &str| local.order.iter().position(|o| o == id).unwrap_or(usize::MAX);
+        self.projects.sort_by_key(|p| rank(&p.id));
+        for project in &mut self.projects {
+            project.area = local.areas.get(&project.id).cloned();
+        }
+        self.selected_thread = local.selected_thread;
+        self.sidebar_collapsed = local.sidebar_collapsed;
+        self.status_choice = local.status_choice;
+        self.reminders = local.reminders;
+        self.agent_models = local.agent_models;
+    }
+
+    /// Hide the projects whose folder isn't on this machine. Done at start, not while TJ runs:
+    /// a folder that goes away under an open project leaves it be until the next start.
+    fn hide_missing(&mut self) {
+        let (here, missing): (Vec<Project>, Vec<Project>) =
+            std::mem::take(&mut self.projects).into_iter().partition(|p| p.path.exists());
+        self.projects = here;
+        if self.selected_thread.as_ref().is_some_and(|id| missing.iter().any(|p| p.threads.iter().any(|t| &t.id == id)))
+        {
+            self.selected_thread = None;
+        }
+        self.hidden.extend(missing);
+    }
+
+    /// Bring back the hidden projects whose folder is on this machine now, at the end of the
+    /// sidebar. True if any came back.
+    pub fn show_found(&mut self) -> bool {
+        let (found, missing): (Vec<Project>, Vec<Project>) =
+            std::mem::take(&mut self.hidden).into_iter().partition(|p| p.path.exists());
+        self.hidden = missing;
+        let any = !found.is_empty();
+        self.projects.extend(found);
+        any
+    }
+
+    /// What went wrong reading or writing since last asked, for the window to show.
+    pub fn take_problems(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.disk.problems)
+    }
+
+    /// Take in what changed in `projects/` since the last look: other machines' changes merged
+    /// in ([`merge_project`]), their new projects added (hidden if the folder isn't here),
+    /// Syncthing conflict copies merged into their project and deleted, and the projects whose
+    /// file was deleted forgotten. What was merged is written back at once.
+    pub fn rescan(&mut self, paths: &Paths) -> Rescan {
+        let mut out = Rescan::default();
+        // A folder that can't be listed says nothing about which projects were removed.
+        let Some(entries) = list_projects(&paths.projects_dir()) else { return out };
+        let mut present = HashSet::new();
+        let mut conflicts = Vec::new();
+        for (entry, path) in entries {
+            let id = match entry {
+                ProjectEntry::Conflict(id) => {
+                    conflicts.push((id, path));
+                    continue;
+                }
+                ProjectEntry::File(id) => id,
+            };
+            present.insert(id.clone());
+            let now_stamp = stamp(&path);
+            if now_stamp.is_some() && self.disk.stamps.get(&id) == now_stamp.as_ref() {
+                continue;
+            }
+            // Unreadable (or caught mid-write): left alone, and read again when it changes.
+            let Ok(theirs) = read_project(&path, &id) else { continue };
+            if let Some(stamp) = now_stamp {
+                self.disk.stamps.insert(id.clone(), stamp);
+            }
+            if self.disk.projects.get(&id) == Some(&theirs) {
+                continue;
+            }
+            let base = self.disk.projects.insert(id, theirs.clone());
+            self.take_in(theirs, base.as_ref());
+            out.changed = true;
+        }
+
+        let gone: Vec<String> = self.disk.projects.keys().filter(|id| !present.contains(*id)).cloned().collect();
+        for id in gone {
+            self.disk.projects.remove(&id);
+            self.disk.stamps.remove(&id);
+            if let Some(project) = self.forget(&id) {
+                out.removed.push(project);
+                out.changed = true;
+            }
+        }
+
+        let mut merged_conflicts = Vec::new();
+        for (id, path) in conflicts {
+            let Ok(theirs) = read_project(&path, &id) else { continue };
+            self.take_in(theirs, None);
+            merged_conflicts.push(path);
+            out.changed = true;
+        }
+
+        if out.changed {
+            match self.save(paths) {
+                // Only once what they held is in the project's file.
+                Ok(()) => {
+                    for path in merged_conflicts {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+                Err(err) => self.disk.problems.push(format!("Could not save merged projects: {err:#}")),
+            }
+        }
+        out
+    }
+
+    /// Merge a copy of a project into the project it belongs to, or add it as a new one, at the
+    /// end of the sidebar, or hidden if its folder isn't on this machine.
+    fn take_in(&mut self, mut theirs: Project, base: Option<&Project>) {
+        if let Some(ours) = self.projects.iter_mut().chain(self.hidden.iter_mut()).find(|p| p.id == theirs.id) {
+            merge_project(ours, base, &theirs);
+            return;
+        }
+        theirs.area = self.disk.local.as_ref().and_then(|l| l.areas.get(&theirs.id)).cloned();
+        if theirs.path.exists() {
+            self.projects.push(theirs);
+        } else {
+            self.hidden.push(theirs);
+        }
+    }
+
+    /// Drop a project, shown or hidden, without touching its file.
+    fn forget(&mut self, project_id: &str) -> Option<Project> {
+        let project = if let Some(ix) = self.projects.iter().position(|p| p.id == project_id) {
+            self.projects.remove(ix)
+        } else {
+            let ix = self.hidden.iter().position(|p| p.id == project_id)?;
+            self.hidden.remove(ix)
+        };
+        if self.selected_thread.as_ref().is_some_and(|id| project.threads.iter().any(|t| &t.id == id)) {
+            self.selected_thread = None;
+        }
+        Some(project)
     }
 
     /// Move an unreadable state file out of the way, to `state.json.unreadable-<unix time>` beside
@@ -492,33 +1075,85 @@ impl State {
         if !file.exists() {
             return None;
         }
-        // Never onto an earlier one, from a restart in the same second.
-        let stamp = now();
-        let kept = (0..)
-            .map(|n| match n {
-                0 => file.with_file_name(format!("state.json.unreadable-{stamp}")),
-                n => file.with_file_name(format!("state.json.unreadable-{stamp}-{n}")),
-            })
-            .find(|p| !p.exists())?;
-        fs::rename(&file, &kept).ok()?;
-        Some(kept)
+        move_beside(&file, "unreadable")
     }
 
-    /// Write atomically: a crash mid-save never leaves a half-written state file.
-    pub fn save(&self, paths: &Paths) -> anyhow::Result<()> {
-        fs::create_dir_all(&paths.data_dir)?;
-        let file = paths.state_file();
-        let tmp = file.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(&tmp, &file)?;
-        Ok(())
+    /// Write what changed since the last save: the file of each project that differs from it
+    /// (settings changed since are stamped now), the files of projects removed here deleted, and
+    /// this machine's file. Each file is written in one step.
+    pub fn save(&mut self, paths: &Paths) -> anyhow::Result<()> {
+        let now = now();
+        let mut failed = None;
+        let disk = &mut self.disk;
+        for project in self.projects.iter_mut().chain(self.hidden.iter_mut()) {
+            // The tabs are this machine's; the older layout is never saved.
+            let (area, layout) = (project.area.take(), project.layout.take());
+            if let Some(base) = disk.projects.get(&project.id)
+                && !same_settings(project, base)
+            {
+                project.settings_at = now.max(base.settings_at + 1);
+            }
+            if disk.projects.get(&project.id) != Some(&*project) {
+                let file = paths.project_file(&project.id);
+                match write_json(&file, &*project) {
+                    Ok(()) => {
+                        disk.projects.insert(project.id.clone(), project.clone());
+                        if let Some(stamp) = stamp(&file) {
+                            disk.stamps.insert(project.id.clone(), stamp);
+                        }
+                    }
+                    Err(err) => failed = failed.or(Some(err)),
+                }
+            }
+            (project.area, project.layout) = (area, layout);
+        }
+
+        let live: HashSet<&str> = self.projects.iter().chain(&self.hidden).map(|p| p.id.as_str()).collect();
+        let removed: Vec<String> = disk.projects.keys().filter(|id| !live.contains(id.as_str())).cloned().collect();
+        for id in removed {
+            match fs::remove_file(paths.project_file(&id)) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => failed = failed.or(Some(err.into())),
+                _ => {
+                    disk.projects.remove(&id);
+                    disk.stamps.remove(&id);
+                }
+            }
+        }
+
+        let local = self.local_file();
+        if self.disk.local.as_ref() != Some(&local) {
+            match write_json(&paths.local_file(), &local) {
+                Ok(()) => self.disk.local = Some(local),
+                Err(err) => failed = failed.or(Some(err)),
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
-    /// The project for `path`, adding it if it's new.
+    /// This machine's file, from the state.
+    fn local_file(&self) -> LocalFile {
+        let all = || self.projects.iter().chain(&self.hidden);
+        LocalFile {
+            order: all().map(|p| p.id.clone()).collect(),
+            selected_thread: self.selected_thread.clone(),
+            sidebar_collapsed: self.sidebar_collapsed,
+            status_choice: self.status_choice,
+            reminders: self.reminders.clone(),
+            agent_models: self.agent_models.clone(),
+            areas: all().filter_map(|p| Some((p.id.clone(), p.area_layout()?))).collect(),
+        }
+    }
+
+    /// The project for `path`, adding it if it's new (or showing it again if it was hidden).
     pub fn add_project(&mut self, path: &Path) -> &mut Project {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if let Some(ix) = self.projects.iter().position(|p| p.path == path) {
             return &mut self.projects[ix];
+        }
+        if let Some(ix) = self.hidden.iter().position(|p| p.path == path) {
+            let project = self.hidden.remove(ix);
+            self.projects.push(project);
+            return self.projects.last_mut().unwrap();
         }
         let name = default_project_name(&path);
         self.projects.push(Project {
@@ -537,6 +1172,8 @@ impl State {
             github_account: None,
             github_merge_method: None,
             github_pull_after_merge: false,
+            settings_at: 0,
+            deleted_threads: Vec::new(),
         });
         self.projects.last_mut().unwrap()
     }
@@ -605,10 +1242,13 @@ impl State {
         if self.selected_thread.as_deref() == Some(thread_id) {
             self.selected_thread = None;
         }
+        // Remembered, so another machine's copy of the project doesn't bring it back.
+        project.deleted_threads.push(thread_id.to_string());
         Some(project.threads.remove(ix))
     }
 
-    /// Forget a project and its threads (the project's folder is not touched).
+    /// Forget a project and its threads (the project's folder is not touched). Its file is
+    /// deleted on the next save, which removes it from the other machines too.
     pub fn remove_project(&mut self, project_id: &str) -> Option<Project> {
         let ix = self.projects.iter().position(|p| p.id == project_id)?;
         let project = self.projects.remove(ix);
@@ -793,8 +1433,9 @@ mod tests {
         state.thread_mut(&thread).unwrap().account = Some("work".into());
         state.save(&paths).unwrap();
 
-        let text = fs::read_to_string(paths.state_file()).unwrap();
+        let text = fs::read_to_string(paths.project_file(&project_id)).unwrap();
         assert!(text.contains("\"acceptEdits\""));
+        assert!(!paths.state_file().exists(), "the single state file is gone");
         assert_eq!(State::load(&paths).unwrap(), state);
     }
 
@@ -803,12 +1444,12 @@ mod tests {
         let dir = temp_dir("state-unknown-tab");
         let paths = Paths::in_dir(&dir);
         fs::create_dir_all(&paths.data_dir).unwrap();
-        let text = r#"{"projects": [{"id": "p1", "name": "demo", "path": "/demo", "threads": [
+        let text = r#"{"projects": [{"id": "p1", "name": "demo", "path": "DIR", "threads": [
             {"id": "t1", "title": "Kept", "created_at": 1, "updated_at": 2}],
             "area": {"tabs": [{"kind": "pane", "view": {"kind": "agent"}},
                               {"kind": "pane", "view": {"kind": "prs"}},
                               {"kind": "pane", "view": {"kind": "someday", "with": "fields"}}], "active": 0}}]}"#;
-        fs::write(paths.state_file(), text).unwrap();
+        fs::write(paths.state_file(), text.replace("DIR", &dir.display().to_string())).unwrap();
 
         let state = State::load(&paths).unwrap();
         assert_eq!(state.projects[0].threads[0].title.as_deref(), Some("Kept"));
@@ -828,12 +1469,399 @@ mod tests {
         let kept = State::set_aside(&paths).unwrap();
         assert_eq!(fs::read_to_string(&kept).unwrap(), "{not json");
         assert!(!paths.state_file().exists());
-        State::default().save(&paths).unwrap();
+        let mut fresh = State::load(&paths).unwrap();
+        fresh.save(&paths).unwrap();
         assert_eq!(fs::read_to_string(&kept).unwrap(), "{not json", "saving afresh leaves it alone");
+        fs::write(paths.state_file(), "{not json").unwrap();
         let again = State::set_aside(&paths).unwrap();
         assert_ne!(again, kept, "a second one in the same second gets its own name");
         assert_eq!(fs::read_to_string(&kept).unwrap(), "{not json");
         assert_eq!(State::set_aside(&paths), None, "with no file there's nothing to move");
+    }
+
+    /// A thread as TJ saves it.
+    fn thread(id: &str, title: &str, updated_at: u64) -> ThreadMeta {
+        ThreadMeta {
+            id: id.into(),
+            title: Some(title.into()),
+            created_at: 1,
+            updated_at,
+            session_id: None,
+            session_account: None,
+            account: None,
+            mode: None,
+            model: None,
+            effort: None,
+            agent: AgentKind::Claude,
+            archived: false,
+            named: false,
+            unseen: None,
+        }
+    }
+
+    /// What another machine would write as the project's file: `change` applied to it as it
+    /// is on disk now.
+    fn write_as_other_machine(paths: &Paths, id: &str, change: impl FnOnce(&mut Project)) {
+        let file = paths.project_file(id);
+        let mut project: Project = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        change(&mut project);
+        // Syncthing writes a temporary file and renames it over the old one.
+        let tmp = file.with_file_name(format!(".syncthing.{id}.json.tmp"));
+        fs::write(&tmp, serde_json::to_vec_pretty(&project).unwrap()).unwrap();
+        fs::rename(&tmp, &file).unwrap();
+    }
+
+    fn titles(project: &Project) -> Vec<&str> {
+        project.threads.iter().map(|t| t.title.as_deref().unwrap_or("")).collect()
+    }
+
+    #[test]
+    fn project_files_are_told_from_conflict_copies_and_temporary_files() {
+        assert_eq!(project_entry("abc123.json"), Some(ProjectEntry::File("abc123".into())));
+        assert_eq!(
+            project_entry("abc123.sync-conflict-20261202-200101-EJXB6EA.json"),
+            Some(ProjectEntry::Conflict("abc123".into()))
+        );
+        assert_eq!(project_entry(".syncthing.abc123.json.tmp"), None);
+        assert_eq!(project_entry("abc123.json.4242.tmp"), None);
+        assert_eq!(project_entry("abc123.json.migrated-1"), None);
+        assert_eq!(project_entry("notes.txt"), None);
+    }
+
+    #[test]
+    fn an_old_state_file_is_migrated_without_losing_anything() {
+        let dir = temp_dir("migrate");
+        let paths = Paths::in_dir(&dir);
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let (app, lib) = (dir.join("app"), dir.join("lib"));
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&lib).unwrap();
+        // As earlier versions wrote it: settings, threads (one with an `unseen` mark, one
+        // archived), tabs in both the current and the older form, and a project whose folder is
+        // on another machine only.
+        let text = r#"{
+          "projects": [
+            {"id": "p-app", "name": "App", "path": "APP", "account": "work", "mode": "acceptEdits",
+             "model": "opus", "effort": "high", "agent": "claude",
+             "threads": [
+               {"id": "t1", "title": "Fix login", "created_at": 10, "updated_at": 50, "session_id": "s1",
+                "session_account": "work", "account": null, "mode": null, "model": null, "effort": null,
+                "agent": "claude", "unseen": {"kind": "finished", "detail": "Done", "at": 49}},
+               {"id": "t2", "title": "Old", "created_at": 5, "updated_at": 20, "session_id": null,
+                "session_account": null, "account": null, "mode": "plan", "model": null, "effort": null,
+                "agent": "claude", "archived": true, "named": true}
+             ],
+             "area": {"tabs": [{"kind": "pane", "view": {"kind": "agent"}},
+                               {"kind": "pane", "view": {"kind": "terminal", "cwd": "APP"}}], "active": 1},
+             "github_merge_method": "squash", "github_pull_after_merge": true},
+            {"id": "p-sp11", "name": "sp11-omarchy", "path": "/nonexistent-tj-test/sp11-omarchy", "account": null,
+             "mode": null, "model": null, "effort": null,
+             "threads": [{"id": "t3", "title": "Battery", "created_at": 1, "updated_at": 2, "session_id": null,
+                          "session_account": null, "account": null, "mode": null, "model": null, "effort": null,
+                          "agent": "claude"}]},
+            {"id": "p-lib", "name": "lib", "path": "LIB", "account": null, "mode": null, "model": null,
+             "effort": null, "threads": [],
+             "layout": {"kind": "pane", "tabs": [{"kind": "agent"}, {"kind": "review"}], "active": 0}}
+          ],
+          "selected_thread": "t1", "sidebar_collapsed": true, "status_choice": false,
+          "reminders": [{"thread_id": "t1", "due": 99}],
+          "agent_models": {"antigravity": [{"value": "m", "name": "M", "description": "", "efforts": []}]}
+        }"#
+        .replace("APP", &app.display().to_string())
+        .replace("LIB", &lib.display().to_string());
+        fs::write(paths.state_file(), &text).unwrap();
+        let old: State = serde_json::from_str(&text).unwrap();
+
+        let state = State::load(&paths).unwrap();
+
+        // The old file is kept, renamed, exactly as it was.
+        assert!(!paths.state_file().exists());
+        let kept: Vec<PathBuf> = fs::read_dir(&paths.data_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("state.json.migrated-"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read_to_string(&kept[0]).unwrap(), text);
+
+        // Every project has its file, with every thread as it was and no tabs.
+        for project in &old.projects {
+            let saved: Project =
+                serde_json::from_str(&fs::read_to_string(paths.project_file(&project.id)).unwrap()).unwrap();
+            assert_eq!(saved.threads, project.threads, "{}", project.id);
+            assert!(same_settings(&saved, project), "{}", project.id);
+            assert_eq!((saved.area, saved.layout), (None, None));
+        }
+        let app_file = fs::read_to_string(paths.project_file("p-app")).unwrap();
+        assert!(app_file.contains("\"unseen\"") && !app_file.contains("\"area\""), "{app_file}");
+
+        // The project whose folder isn't here is hidden; the others are shown in their order.
+        let ids = |list: &[Project]| list.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&state.projects), vec!["p-app", "p-lib"]);
+        assert_eq!(ids(&state.hidden), vec!["p-sp11"]);
+        assert_eq!(state.hidden[0].threads[0].title.as_deref(), Some("Battery"));
+        let app_project = &state.projects[0];
+        assert_eq!(
+            app_project.threads[0].unseen.as_ref().map(|u| u.kind),
+            Some(crate::attention::AttentionKind::Finished)
+        );
+        assert_eq!(app_project.mode, Some(PermissionMode::AcceptEdits));
+
+        // What was this machine's is in its own file, tabs included (the older form converted).
+        assert_eq!(state.selected_thread.as_deref(), Some("t1"));
+        assert!(state.sidebar_collapsed);
+        assert_eq!(state.status_choice, Some(false));
+        assert_eq!(state.reminders, old.reminders);
+        assert_eq!(state.agent_models, old.agent_models);
+        assert_eq!(app_project.area, old.projects[0].area);
+        assert_eq!(state.projects[1].area, old.projects[2].area_layout());
+        let local = fs::read_to_string(paths.local_file()).unwrap();
+        assert!(local.contains("\"terminal\"") && local.contains("p-sp11"), "{local}");
+
+        // Loading again reads the same from the new layout, and writes nothing.
+        let stamps: Vec<_> = old.projects.iter().map(|p| stamp(&paths.project_file(&p.id))).collect();
+        let again = State::load(&paths).unwrap();
+        assert_eq!(again, state);
+        assert_eq!(again.hidden, state.hidden);
+        assert_eq!(stamps, old.projects.iter().map(|p| stamp(&paths.project_file(&p.id))).collect::<Vec<_>>());
+    }
+
+    /// Migrate a copy of a real `state.json` and check nothing is lost:
+    /// `TJ_MIGRATE_FROM=~/.local/share/tj/state.json cargo test -- --ignored a_real_state_file`.
+    /// The file is only read; the migration runs on a copy in a temporary folder.
+    #[test]
+    #[ignore]
+    fn a_real_state_file_migrates_without_loss() {
+        let Some(source) = std::env::var_os("TJ_MIGRATE_FROM") else { return };
+        let dir = temp_dir("real-migration");
+        let paths = Paths::in_dir(&dir);
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::copy(&source, paths.state_file()).unwrap();
+        let text = fs::read_to_string(paths.state_file()).unwrap();
+        let old: State = serde_json::from_str(&text).unwrap();
+        let old_json: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+        let state = State::load(&paths).unwrap();
+        assert!(!paths.state_file().exists());
+        let all: Vec<&Project> = state.projects.iter().chain(&state.hidden).collect();
+        assert_eq!(all.len(), old.projects.len());
+        for (project, raw) in old.projects.iter().zip(old_json["projects"].as_array().unwrap()) {
+            let saved: Project =
+                serde_json::from_str(&fs::read_to_string(paths.project_file(&project.id)).unwrap()).unwrap();
+            assert_eq!(saved.threads, project.threads, "{}", project.name);
+            assert!(same_settings(&saved, project), "{}", project.name);
+            let shown = all.iter().find(|p| p.id == project.id).unwrap();
+            assert_eq!(shown.threads, project.threads);
+            assert_eq!(shown.area_layout(), project.area_layout(), "{}", project.name);
+            // Every field the old file had for each thread is in the new file, unchanged.
+            let new_raw: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(paths.project_file(&project.id)).unwrap()).unwrap();
+            for (old_t, new_t) in raw["threads"].as_array().unwrap().iter().zip(new_raw["threads"].as_array().unwrap())
+            {
+                for (key, value) in old_t.as_object().unwrap() {
+                    let kept = new_t.get(key).unwrap_or(&serde_json::Value::Null);
+                    assert_eq!(kept, value, "{} thread {} field {key}", project.name, old_t["id"]);
+                }
+            }
+        }
+        assert_eq!(state.reminders, old.reminders);
+        assert_eq!(state.agent_models, old.agent_models);
+        assert_eq!((state.sidebar_collapsed, state.status_choice), (old.sidebar_collapsed, old.status_choice));
+        let selected_hidden =
+            state.hidden.iter().any(|p| p.threads.iter().any(|t| Some(&t.id) == old.selected_thread.as_ref()));
+        if !selected_hidden {
+            assert_eq!(state.selected_thread, old.selected_thread);
+        }
+        let threads: usize = all.iter().map(|p| p.threads.len()).sum();
+        eprintln!(
+            "migrated {} projects ({} shown, {} hidden: {:?}) and {threads} threads into {}",
+            all.len(),
+            state.projects.len(),
+            state.hidden.len(),
+            state.hidden.iter().map(|p| p.path.display().to_string()).collect::<Vec<_>>(),
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn another_machines_changes_are_merged_not_taken_wholesale() {
+        let dir = temp_dir("merge");
+        let paths = Paths::in_dir(&dir);
+        let mut state = State::default();
+        let id = state.add_project(&dir).id.clone();
+        {
+            let project = state.project_mut(&id).unwrap();
+            project.threads = vec![thread("a", "Renamed there", 30), thread("b", "Deleted there", 20)];
+        }
+        state.save(&paths).unwrap();
+
+        // Meanwhile this machine starts a thread...
+        let mine = state.new_thread(&id).unwrap();
+        state.thread_mut(&mine).unwrap().title = Some("Mine".into());
+        state.save(&paths).unwrap();
+        // ...and another, which hasn't seen it, writes its own copy of the project over it:
+        // a new thread, a rename (which doesn't touch a thread), a deletion and a new model.
+        write_as_other_machine(&paths, &id, |p| {
+            p.threads.retain(|t| t.id != mine && t.id != "b");
+            p.threads[0].title = Some("Renamed elsewhere".into());
+            p.threads.insert(0, thread("c", "Theirs", now() + 5));
+            p.deleted_threads.push("b".into());
+            p.model = Some("sonnet".into());
+            p.settings_at = now() + 5;
+        });
+
+        let rescan = state.rescan(&paths);
+        assert!(rescan.changed && rescan.removed.is_empty());
+        let project = state.project(&id).unwrap();
+        assert_eq!(titles(project), vec!["Theirs", "Mine", "Renamed elsewhere"]);
+        assert_eq!(project.model.as_deref(), Some("sonnet"));
+        assert_eq!(project.deleted_threads, vec!["b".to_string()]);
+        // The merge is written back, for the other machine to take in.
+        let saved: Project = serde_json::from_str(&fs::read_to_string(paths.project_file(&id)).unwrap()).unwrap();
+        assert_eq!(saved.threads, project.threads);
+
+        // A change here wins over an older one from there.
+        state.project_mut(&id).unwrap().model = Some("opus".into());
+        state.save(&paths).unwrap();
+        write_as_other_machine(&paths, &id, |p| {
+            p.model = Some("haiku".into());
+            p.settings_at = 1;
+            p.threads.push(thread("b", "Deleted there", 20));
+        });
+        state.rescan(&paths);
+        let project = state.project(&id).unwrap();
+        assert_eq!(project.model.as_deref(), Some("opus"));
+        assert!(project.threads.iter().all(|t| t.id != "b"), "a deleted thread doesn't come back");
+
+        // Nothing changed: nothing is read or written.
+        let before = stamp(&paths.project_file(&id));
+        assert!(!state.rescan(&paths).changed);
+        state.save(&paths).unwrap();
+        assert_eq!(stamp(&paths.project_file(&id)), before);
+    }
+
+    #[test]
+    fn only_the_project_that_changed_is_written() {
+        let dir = temp_dir("write-one");
+        let paths = Paths::in_dir(&dir);
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let mut state = State::default();
+        let a = state.add_project(&a).id.clone();
+        let b = state.add_project(&b).id.clone();
+        state.save(&paths).unwrap();
+        let b_before = stamp(&paths.project_file(&b));
+        state.new_thread(&a);
+        state.touch_thread(&state.project(&a).unwrap().threads[0].id.clone());
+        state.sidebar_collapsed = true;
+        state.save(&paths).unwrap();
+        assert_eq!(stamp(&paths.project_file(&b)), b_before);
+        let local = fs::read_to_string(paths.local_file()).unwrap();
+        assert!(local.contains("\"sidebar_collapsed\": true"), "{local}");
+    }
+
+    #[test]
+    fn a_conflict_copy_is_merged_into_its_project_and_deleted() {
+        let dir = temp_dir("conflict");
+        let paths = Paths::in_dir(&dir);
+        let mut state = State::default();
+        let id = state.add_project(&dir).id.clone();
+        state.project_mut(&id).unwrap().threads = vec![thread("a", "Here", 10)];
+        state.save(&paths).unwrap();
+
+        // Two machines saved the project at once; Syncthing kept one and set the other aside.
+        let mut losing = state.project(&id).unwrap().clone();
+        losing.area = None;
+        losing.threads = vec![thread("b", "There", 20), thread("a", "Here, renamed there", 15)];
+        let copy = paths.projects_dir().join(format!("{id}.sync-conflict-20261202-200101-EJXB6EA.json"));
+        fs::write(&copy, serde_json::to_vec_pretty(&losing).unwrap()).unwrap();
+
+        let rescan = state.rescan(&paths);
+        assert!(rescan.changed);
+        assert!(!copy.exists(), "the copy is deleted once merged");
+        assert_eq!(state.projects.len(), 1, "the copy is not a project of its own");
+        assert_eq!(titles(state.project(&id).unwrap()), vec!["There", "Here, renamed there"]);
+        let saved: Project = serde_json::from_str(&fs::read_to_string(paths.project_file(&id)).unwrap()).unwrap();
+        assert_eq!(saved.threads.len(), 2);
+
+        // One left while TJ wasn't running is merged at start.
+        losing.threads = vec![thread("c", "Offline", 30)];
+        fs::write(&copy, serde_json::to_vec_pretty(&losing).unwrap()).unwrap();
+        let loaded = State::load(&paths).unwrap();
+        assert!(!copy.exists());
+        assert_eq!(loaded.projects.len(), 1);
+        assert_eq!(titles(&loaded.projects[0]), vec!["Offline", "There", "Here, renamed there"]);
+    }
+
+    #[test]
+    fn a_project_whose_folder_isnt_here_is_hidden_and_left_alone() {
+        let dir = temp_dir("hidden");
+        let paths = Paths::in_dir(&dir);
+        let here = dir.join("here");
+        fs::create_dir_all(&here).unwrap();
+        let away = dir.join("only-on-another-machine");
+        let mut state = State::default();
+        let here_id = state.add_project(&here).id.clone();
+        let away_id = state.add_project(&away).id.clone();
+        state.new_thread(&here_id).unwrap();
+        let away_thread = state.new_thread(&away_id).unwrap();
+        state.selected_thread = Some(away_thread.clone());
+        state.save(&paths).unwrap();
+        let away_file = fs::read(paths.project_file(&away_id)).unwrap();
+
+        let mut state = State::load(&paths).unwrap();
+        assert_eq!(state.projects.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), vec![here_id.clone()]);
+        assert_eq!(state.hidden.len(), 1);
+        assert_eq!(state.selected_thread, None, "something else is picked");
+        assert!(state.thread(&away_thread).is_none(), "its threads aren't shown");
+        state.new_thread(&here_id).unwrap();
+        state.save(&paths).unwrap();
+        assert_eq!(fs::read(paths.project_file(&away_id)).unwrap(), away_file, "its file is untouched");
+
+        // Its folder turns up: it's shown again, with its threads.
+        assert!(!state.show_found());
+        fs::create_dir_all(&away).unwrap();
+        assert!(state.show_found());
+        assert!(state.hidden.is_empty());
+        assert_eq!(state.projects.last().unwrap().id, away_id);
+        assert!(state.thread(&away_thread).is_some());
+
+        // A project another machine adds is hidden too, if its folder isn't here.
+        let mut other = state.project(&here_id).unwrap().clone();
+        other.id = "from-elsewhere".into();
+        other.path = dir.join("elsewhere");
+        other.threads.clear();
+        fs::write(paths.project_file("from-elsewhere"), serde_json::to_vec(&other).unwrap()).unwrap();
+        assert!(state.rescan(&paths).changed);
+        assert_eq!(state.hidden.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["from-elsewhere"]);
+    }
+
+    #[test]
+    fn a_project_deleted_on_another_machine_is_forgotten_not_written_back() {
+        let dir = temp_dir("deleted");
+        let paths = Paths::in_dir(&dir);
+        let mut state = State::default();
+        let id = state.add_project(&dir).id.clone();
+        let thread = state.new_thread(&id).unwrap();
+        state.selected_thread = Some(thread);
+        state.save(&paths).unwrap();
+
+        fs::remove_file(paths.project_file(&id)).unwrap();
+        let rescan = state.rescan(&paths);
+        assert_eq!(rescan.removed.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), vec![id.clone()]);
+        assert!(state.projects.is_empty());
+        assert_eq!(state.selected_thread, None);
+        state.save(&paths).unwrap();
+        assert!(!paths.project_file(&id).exists(), "not brought back by the next save");
+
+        // Removed here: its file is deleted, so the other machines drop it too.
+        let id = state.add_project(&dir).id.clone();
+        state.save(&paths).unwrap();
+        assert!(paths.project_file(&id).exists());
+        state.remove_project(&id);
+        state.save(&paths).unwrap();
+        assert!(!paths.project_file(&id).exists());
     }
 
     #[test]
