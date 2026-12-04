@@ -669,8 +669,8 @@ impl Panes {
         }
         let theme = cx.theme();
         let (fg, muted, shown) = (theme.foreground, theme.muted_foreground, theme.tab_active);
-        // Every tab floats on the see-through frame, solid: the one on show in Chrome's colour
-        // for a shown tab, the others in Chrome's header colour; hovering one lifts it to the shown colour.
+        // Every tab floats on the see-through frame, solid: the one on show stands out with
+        // `tab_active`, the others sit recessed in `tab`; hovering one lifts it to the shown colour.
         let (tab_bg, tab_fg) = (theme.tab, theme.tab_foreground);
         let mut favicon = favicon;
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
