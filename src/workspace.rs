@@ -1490,7 +1490,11 @@ impl Workspace {
         let view = cx.new(|cx| crate::history::HistoryView::new(workspace, id, window, cx));
         let title = SharedString::from(format!("{name} history"));
         let shown = view.clone();
-        window.open_dialog(cx, move |dialog, _, _| dialog.w(px(560.)).title(title.clone()).child(shown.clone()));
+        window.open_dialog(cx, move |dialog, _, _| {
+            // Enter is the view's: letting the dialog confirm too schedules a deferred focus
+            // restore to the thread we just left.
+            dialog.w(px(560.)).title(title.clone()).on_ok(|_, _, _| false).child(shown.clone())
+        });
         view.update(cx, |v, cx| v.focus(window, cx));
     }
 
@@ -2452,7 +2456,9 @@ impl Workspace {
         let view = cx.new(|cx| crate::switcher::SwitcherView::new(workspace, window, cx));
         let shown = view.clone();
         window.open_dialog(cx, move |dialog, _, _| {
-            dialog.w(px(620.)).margin_top(px(90.)).close_button(false).child(shown.clone())
+            // Enter is the view's: letting the dialog confirm too schedules a deferred focus
+            // restore to whatever was focused before, stealing focus back to an unmounted thread.
+            dialog.w(px(620.)).margin_top(px(90.)).close_button(false).on_ok(|_, _, _| false).child(shown.clone())
         });
         view.update(cx, |v, cx| v.focus(window, cx));
     }
@@ -6346,5 +6352,122 @@ mod tests {
         let fallback = workspace.read_with(cx, |w, cx| w.effective_new_project_default(cx));
         assert_eq!(fallback.account.as_deref(), Some("default"));
         assert_eq!(fresh_thread.read_with(cx, |t, _| t.account_id.clone()), "default");
+    }
+
+    #[gpui_kit::test]
+    fn switching_project_from_switcher_keeps_keybindings_working(cx: &mut TestAppContext) {
+        let (window, workspace, _, _) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (first, second) = two_projects(&workspace, cx);
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first));
+
+        // Open the switcher, move down past first project and its thread to the second project, press Enter.
+        cx.simulate_keystrokes("ctrl-space");
+        cx.update(|window, cx| window.render_frame(cx));
+        // Entries: [project 0, thread 0, project 1]
+        cx.simulate_keystrokes("down down enter");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "switched to second project");
+
+        // Let any dialog exit animation and deferred focus timers finish.
+        cx.background_executor.advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let second_thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        let focused = cx.update(|window, cx| second_thread.read(cx).prompt_focus(cx).is_focused(window));
+        assert!(focused, "focus must stay on the new project's prompt after the switcher closes");
+
+        // Keybindings must still work without clicking anywhere.
+        cx.simulate_keystrokes("ctrl-alt-n");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "ctrl-alt-n works after switching");
+
+        // Also test opening a specific thread in another project via Enter in the switcher.
+        cx.simulate_keystrokes("ctrl-space");
+        cx.update(|window, cx| window.render_frame(cx));
+        // Entries: [project 0, thread 0, project 1, thread 1]
+        cx.simulate_keystrokes("down down down enter");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "switched to second project's thread");
+
+        cx.background_executor.advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let focused = cx.update(|window, cx| second_thread.read(cx).prompt_focus(cx).is_focused(window));
+        assert!(focused, "focus must stay on the chosen thread's prompt after the switcher closes");
+
+        cx.simulate_keystrokes("ctrl-alt-n");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "ctrl-alt-n works after thread switch");
+    }
+
+    #[gpui_kit::test]
+    fn opening_thread_from_history_by_enter_keeps_keybindings_working(cx: &mut TestAppContext) {
+        let (window, workspace, _, _) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (first, second) = two_projects(&workspace, cx);
+        let first_thread_id = workspace.read_with(cx, |w, _| w.active.clone().unwrap());
+        // Push the first thread past the sidebar limit so it appears in history.
+        workspace.update(cx, |w, _| {
+            w.state.thread_mut(&first_thread_id).unwrap().title = Some("Older target thread".into());
+            for _ in 0..crate::store::SIDEBAR_THREADS {
+                w.state.new_thread(&first);
+            }
+        });
+        let latest_id = workspace.read_with(cx, |w, _| w.state.project(&first).unwrap().threads[0].id.clone());
+        workspace.update_in(cx, |w, window, cx| w.open_thread(&latest_id, window, cx));
+        assert_ne!(first_thread_id, latest_id);
+        cx.update(|window, cx| window.render_frame(cx));
+
+        workspace.update_in(cx, |w, window, cx| w.open_history(&first, window, cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_input("Older target");
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(first_thread_id));
+
+        cx.background_executor.advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let active_thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        let focused = cx.update(|window, cx| active_thread.read(cx).prompt_focus(cx).is_focused(window));
+        assert!(focused, "focus must stay on the chosen thread's prompt after history closes");
+
+        cx.simulate_keystrokes("ctrl-alt-n");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "ctrl-alt-n works after history switch");
+    }
+
+    #[gpui_kit::test]
+    fn clicking_project_in_switcher_keeps_keybindings_working(cx: &mut TestAppContext) {
+        let (window, workspace, _, _) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (first, second) = two_projects(&workspace, cx);
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first));
+
+        cx.simulate_keystrokes("ctrl-space");
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.update(|window, cx| {
+            window.click(SharedString::from(format!("switcher-{second}")), cx);
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "switched to second project");
+
+        cx.background_executor.advance_clock(std::time::Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+
+        let second_thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        let focused = cx.update(|window, cx| second_thread.read(cx).prompt_focus(cx).is_focused(window));
+        assert!(focused, "focus must stay on the new project's prompt after clicking in switcher");
+
+        cx.simulate_keystrokes("ctrl-alt-n");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "ctrl-alt-n works after click-switching");
     }
 }
