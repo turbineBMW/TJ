@@ -236,31 +236,33 @@ impl Palette {
 
     /// The palette as a gpui-kit theme. The content is the theme's own background, as in its
     /// terminal, and the see-through frame (sidebar, top bar, status column) uses the theme's
-    /// `dark_background`, as in Bubo and Rustle, without Chrome's tonal-spot tint. Chrome's
-    /// surfaces ([`chrome_colors`]) colour the solid tabs, chips and fields: the tabs not on
-    /// show, the tab on show, and the address bar's colour for fields and cards. The rest follows
-    /// Bubo's libadwaita mapping: hairlines at the lowest opacity that still reads, and a light
-    /// theme's foreground turned into ink.
+    /// `dark_background`, as in Bubo and Rustle. Solid tabs, chips, popovers and fields are
+    /// derived directly from the theme's own palette (`background`, `dark_background`,
+    /// `lighter_background` and `foreground`) so subtle off-whites and muted themes keep their
+    /// true colour cast. The rest follows Bubo's libadwaita mapping: hairlines at the lowest
+    /// opacity that still reads, and a light theme's foreground turned into ink.
     fn theme_config(&self, name: &str, font_family: Option<&str>) -> ThemeConfig {
         let c = |key: &str, fallback: &str| self.get(key, fallback);
-        let seed = c("background", "#1d1d20");
-        let window = chrome_colors(&seed, self.light);
-        let bg = seed.clone();
-        let shown_tab = window.as_ref().map_or_else(|| seed.clone(), |w| w.base.clone());
+        let bg = c("background", "#1d1d20");
         let fg = c("foreground", "#d0cfcc");
         let fg = if self.light { ink(&fg, &bg) } else { fg };
         let accent = c("accent", "blue");
         let accent = if rgb(&accent).is_some() { accent } else { c("blue", "#3584e4") };
         let sidebar = c("dark_background", "background");
-        let chrome = window.as_ref().map_or_else(|| sidebar.clone(), |w| w.header.clone());
         let raised = c("lighter_background", "background");
         let selection = c("selection", "background");
         let muted = c("muted", "dark_foreground");
-        let opacity = border_opacity(&fg, &[&bg, &sidebar, &chrome]);
         let tint = |base: &str, amount: f64| mix(base, &fg, amount).unwrap_or_else(|| base.to_string());
+        let field = tint(&bg, 0.06);
+        let chrome = if self.light { tint(&bg, 0.08) } else { tint(&sidebar, 0.06) };
+        let shown_tab = if self.light || luminance(&raised).zip(luminance(&field)).is_some_and(|(r, f)| r > f) {
+            raised.clone()
+        } else {
+            tint(&bg, 0.12)
+        };
+        let opacity = border_opacity(&fg, &[&bg, &sidebar, &chrome]);
         let border = tint(&bg, opacity as f64 / 100.0);
-        let field = window.as_ref().map_or_else(|| tint(&bg, 0.06), |w| w.omnibox.clone());
-        let tab_fg = window.as_ref().map_or_else(|| muted.clone(), |w| w.on_surface_secondary.clone());
+        let tab_fg = mix(&fg, &chrome, 0.25).unwrap_or_else(|| muted.clone());
         let alpha = |color: &str, a: u8| format!("{color}{a:02x}");
 
         let mut colors = Map::new();
@@ -302,7 +304,7 @@ impl Palette {
         set("tab.active.background", shown_tab);
         set("tab.active.foreground", fg.clone());
         set("title_bar.border", border.clone());
-        set("popover.background", if self.light { raised } else { chrome.clone() });
+        set("popover.background", if self.light { raised } else { field.clone() });
         set("popover.foreground", fg.clone());
         set("list.background", bg.clone());
         set("list.even.background", bg.clone());
@@ -338,57 +340,6 @@ impl Palette {
         }
         serde_json::from_value(config).expect("the theme config is built from known keys")
     }
-}
-
-/// Chrome's window colours for a theme colour. Omarchy gives Chromium the theme's
-/// `background` as its theme colour; Chrome takes its hue and builds Material "tonal spot"
-/// palettes from it (primary chroma 40, secondary 16, neutral 6), then picks tones from them
-/// for a themed window (`ui/color/sys_color_mixer.cc`, `AddThemedSysColorOverrides`).
-/// Achromatic seeds (`r == g == b`, such as `#000000` or `#121212`) carry no hue, so they
-/// keep chroma at 0 rather than tinting the chrome with HCT's degenerate 0° (red) hue.
-#[derive(Debug, PartialEq)]
-struct ChromeColors {
-    /// The frame behind the tabs, and the tabs not on show (`kColorSysHeader`).
-    header: String,
-    /// The tab on show, the toolbar and the page (`kColorSysBase`).
-    base: String,
-    /// The address bar (`kColorSysOmniboxContainer`).
-    omnibox: String,
-    /// Text on the tab on show (`kColorSysOnSurface`) and on the others
-    /// (`kColorSysOnSurfaceSecondary`).
-    on_surface: String,
-    on_surface_secondary: String,
-}
-
-fn chrome_colors(seed: &str, light: bool) -> Option<ChromeColors> {
-    use material_colors::{color::Rgb, hct::Hct};
-    let (r, g, b) = rgb(seed)?;
-    let achromatic = r == g && g == b;
-    let hue = if achromatic { 0.0 } else { Hct::new(Rgb::new(r, g, b)).get_hue() };
-    let tone = |chroma: f64, tone: f64| {
-        let c: Rgb = Hct::from(hue, chroma, tone).into();
-        format!("#{:02x}{:02x}{:02x}", c.red, c.green, c.blue)
-    };
-    let (primary, secondary, neutral) = if achromatic { (0.0, 0.0, 0.0) } else { (40.0, 16.0, 6.0) };
-    Some(if light {
-        // Surface4: the primary colour (tone 40) at 0x1E over the surface (neutral 99).
-        let omnibox = mix(&tone(neutral, 99.0), &tone(primary, 40.0), f64::from(0x1E) / 255.0)?;
-        ChromeColors {
-            header: tone(secondary, 90.0),
-            base: tone(neutral, 98.0),
-            omnibox,
-            on_surface: tone(neutral, 10.0),
-            on_surface_secondary: tone(secondary, 30.0),
-        }
-    } else {
-        ChromeColors {
-            header: tone(secondary, 12.0),
-            base: tone(secondary, 25.0),
-            omnibox: tone(secondary, 15.0),
-            on_surface: tone(neutral, 90.0),
-            on_surface_secondary: tone(secondary, 80.0),
-        }
-    })
 }
 
 /// `key = "value"` pairs, quotes and inline comments stripped. Keys and
@@ -764,7 +715,7 @@ pub fn watch(cx: &mut gpui_kit::App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Palette, chrome_colors, contrast, hsl, luminance, rgb, terminal_from_alacritty};
+    use super::{Palette, contrast, luminance, mix, rgb, terminal_from_alacritty};
 
     const OSAKA_JADE: &str = r##"
 mode = "dark"
@@ -777,6 +728,18 @@ green = "#549e6a"
 blue = "#509475"
 "##;
 
+    const INK_AND_SAGE: &str = r##"
+mode = "light"
+accent = "#778964"
+selection = "#dde3d2"
+muted = "#6e756d"
+background = "#f6f6f3"
+dark_background = "#ecece7"
+darker_background = "#e0e0d9"
+lighter_background = "#fbfbf9"
+foreground = "#1f2320"
+"##;
+
     #[test]
     fn a_dark_theme_maps_onto_the_window_theme() {
         let palette = Palette::resolve(OSAKA_JADE, false);
@@ -786,64 +749,85 @@ blue = "#509475"
         assert_eq!(config["font.family"], "Noto Sans");
         assert_eq!(colors["primary.background"], "#509475");
         assert_eq!(colors["selection.background"], "#5094754c");
-        // The content is the theme's background and the see-through frame is its dark_background
-        // (derived a quarter of the way to black when omitted, as in Bubo and Rustle); the solid
-        // tabs and fields use Chrome's surfaces for the theme.
-        let chrome = chrome_colors("#111c18", false).unwrap();
+        // The content is the theme's background, the see-through frame is its dark_background
+        // (derived a quarter of the way to black when omitted, as in Bubo and Rustle), and the
+        // solid tabs and fields step cleanly along the theme's own palette.
         assert_eq!(colors["background"], "#111c18");
         assert_eq!(colors["sidebar.background"], "#0d1512");
-        assert_eq!(colors["tab.active.background"], chrome.base.as_str());
-        assert_eq!(colors["tab.background"], chrome.header.as_str());
-        assert_eq!(colors["secondary.background"], chrome.omnibox.as_str());
+        assert_eq!(colors["tab.background"], mix("#0d1512", "#C1C497", 0.06).unwrap().as_str());
+        assert_eq!(colors["secondary.background"], mix("#111c18", "#C1C497", 0.06).unwrap().as_str());
+        assert_eq!(colors["tab.active.background"], mix("#111c18", "#C1C497", 0.12).unwrap().as_str());
+        let l = |key: &str| luminance(colors[key].as_str().unwrap()).unwrap();
+        assert!(l("sidebar.background") < l("tab.background"));
+        assert!(l("tab.background") < l("secondary.background"));
+        assert!(l("secondary.background") < l("tab.active.background"));
     }
 
     #[test]
-    fn transparent_frame_uses_dark_background_without_chrome_tint() {
+    fn transparent_frame_uses_dark_background() {
         let ethereal =
             "mode = \"dark\"\nbackground = \"#060B1E\"\ndark_background = \"#040816\"\nforeground = \"#ffcead\"\n";
         let palette = Palette::resolve(ethereal, false);
         let config = serde_json::to_value(palette.theme_config("Ethereal", None)).unwrap();
         let colors = &config["colors"];
-        let chrome = chrome_colors("#060B1E", false).unwrap();
-        assert_ne!(chrome.header, "#040816");
         assert_eq!(colors["sidebar.background"], "#040816");
-        assert_eq!(colors["sidebar.accent.background"], super::mix("#040816", "#ffcead", 0.10).unwrap().as_str());
+        assert_eq!(colors["sidebar.accent.background"], mix("#040816", "#ffcead", 0.10).unwrap().as_str());
     }
 
     #[test]
-    fn chrome_colors_follow_chromes_tones_for_the_theme_colour() {
-        // Dark: the frame darkest, the address bar a step up, the page and the tab on show
-        // lightest; all in the theme colour's hue.
-        let dark = chrome_colors("#111c18", false).unwrap();
-        let l = |c: &str| luminance(c).unwrap();
-        assert!(l(&dark.header) < l(&dark.omnibox) && l(&dark.omnibox) < l(&dark.base), "{dark:?}");
-        let (h, ..) = hsl(&dark.base).unwrap();
-        let (seed_h, ..) = hsl("#111c18").unwrap();
-        assert!((h - seed_h).abs() * 360.0 < 20.0, "{dark:?}");
-        // Light: the page near white, the frame a tinted step darker.
-        let light = chrome_colors("#f7efe6", true).unwrap();
-        assert!(l(&light.base) > 0.9 && l(&light.header) < l(&light.base), "{light:?}");
-        assert!(contrast(&light.on_surface, &light.base).unwrap() > 12.0, "{light:?}");
-        assert!(chrome_colors("not a colour", false).is_none());
+    fn light_paper_surfaces_keep_their_warm_cast_without_green_shift() {
+        let palette = Palette::resolve(INK_AND_SAGE, false);
+        let config = serde_json::to_value(palette.theme_config("Ink & Sage", None)).unwrap();
+        let colors = &config["colors"];
+        let l = |key: &str| luminance(colors[key].as_str().unwrap()).unwrap();
+        assert_eq!(colors["background"], "#f6f6f3");
+        assert_eq!(colors["sidebar.background"], "#ecece7");
+        assert_eq!(colors["tab.active.background"], "#fbfbf9");
+        assert_eq!(colors["popover.background"], "#fbfbf9");
+        assert!(l("tab.background") < l("secondary.background"));
+        assert!(l("secondary.background") < l("background"));
+        assert!(l("background") < l("tab.active.background"));
+        for key in ["tab.background", "secondary.background", "tab.active.background"] {
+            let hex = colors[key].as_str().unwrap();
+            let (r, g, b) = rgb(hex).unwrap();
+            assert!(r >= g && g > b, "{key} should stay warm off-white, got {hex}");
+        }
+        assert!(
+            contrast(colors["tab.foreground"].as_str().unwrap(), colors["tab.background"].as_str().unwrap()).unwrap()
+                >= 4.5
+        );
     }
 
     #[test]
-    fn achromatic_seeds_stay_neutral_in_chrome_colors() {
+    fn achromatic_themes_stay_neutral_across_surfaces() {
         let assert_neutral = |hex: &str| {
             let (r, g, b) = rgb(hex).unwrap();
             assert_eq!((r, g), (g, b), "expected neutral grey, got {hex}");
         };
-        let l = |c: &str| luminance(c).unwrap();
-
-        for (seed, light) in [("#000000", false), ("#121212", false), ("#282828", false), ("#ffffff", true)] {
-            let c = chrome_colors(seed, light).unwrap();
-            for colour in [&c.header, &c.base, &c.omnibox, &c.on_surface, &c.on_surface_secondary] {
-                assert_neutral(colour);
+        for (toml, light) in [
+            ("mode = \"dark\"\nbackground = \"#000000\"\nforeground = \"#e0e0e0\"\n", false),
+            ("mode = \"light\"\nbackground = \"#ffffff\"\nforeground = \"#111111\"\n", true),
+        ] {
+            let palette = Palette::resolve(toml, false);
+            let config = serde_json::to_value(palette.theme_config("Mono", None)).unwrap();
+            let colors = &config["colors"];
+            for key in [
+                "background",
+                "sidebar.background",
+                "tab.background",
+                "tab.active.background",
+                "tab.foreground",
+                "secondary.background",
+                "popover.background",
+            ] {
+                assert_neutral(colors[key].as_str().unwrap());
             }
+            let l = |key: &str| luminance(colors[key].as_str().unwrap()).unwrap();
             if light {
-                assert!(l(&c.header) < l(&c.base), "{c:?}");
+                assert!(l("tab.background") < l("tab.active.background"));
             } else {
-                assert!(l(&c.header) < l(&c.omnibox) && l(&c.omnibox) < l(&c.base), "{c:?}");
+                assert!(l("tab.background") < l("tab.active.background"));
+                assert!(l("background") < l("secondary.background"));
             }
         }
     }
