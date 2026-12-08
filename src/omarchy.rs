@@ -748,6 +748,7 @@ foreground = "#1f2320"
         assert_eq!(config["mode"], "dark");
         assert_eq!(config["font.family"], "Noto Sans");
         assert_eq!(colors["primary.background"], "#509475");
+        assert_eq!(colors["primary.foreground"], "#ffffff");
         assert_eq!(colors["selection.background"], "#5094754c");
         // The content is the theme's background, the see-through frame is its dark_background
         // (derived a quarter of the way to black when omitted, as in Bubo and Rustle), and the
@@ -761,6 +762,17 @@ foreground = "#1f2320"
         assert!(l("sidebar.background") < l("tab.background"));
         assert!(l("tab.background") < l("secondary.background"));
         assert!(l("secondary.background") < l("tab.active.background"));
+    }
+
+    #[test]
+    fn primary_foreground_flips_with_accent_brightness() {
+        let dark_accent = Palette::resolve("mode = \"dark\"\naccent = \"#1e66f5\"\n", false);
+        let dark_cfg = serde_json::to_value(dark_accent.theme_config("Blue", None)).unwrap();
+        assert_eq!(dark_cfg["colors"]["primary.foreground"], "#ffffff");
+
+        let bright_accent = Palette::resolve("mode = \"dark\"\naccent = \"#e9ad0c\"\n", false);
+        let bright_cfg = serde_json::to_value(bright_accent.theme_config("Gold", None)).unwrap();
+        assert_eq!(bright_cfg["colors"]["primary.foreground"], "#000000");
     }
 
     #[test]
