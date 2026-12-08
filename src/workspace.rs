@@ -5022,7 +5022,7 @@ mod tests {
             &serde_json::json!([{ "id": 5, "path": "src/cache.rs", "line": 3, "side": "RIGHT", "user": { "login": "ana" }, "body": "Don't unwrap.", "diff_hunk": "@@ -1 +1,3 @@\n+unwrap()" }]),
             String::new(),
         );
-        github.update(cx, |g, cx| g.pretend_pr(detail, cx));
+        github.update(cx, |g, cx| g.pretend_pr(detail.clone(), cx));
         // The agent's tab came to the front; bring the GitHub tab back.
         cx.simulate_keystrokes("ctrl-shift-g");
         cx.update(|window, cx| window.render_frame(cx));
@@ -5033,6 +5033,30 @@ mod tests {
         assert_eq!(labels[1], "Review · #12 · 2 comments");
         assert!(texts[1].contains("ana requested changes:\n> A few things."), "{texts:?}");
         assert!(texts[1].contains("`src/cache.rs` line 3:\n```diff\n@@ -1 +1,3 @@\n+unwrap()\n```"), "{texts:?}");
+
+        // The line comment's thread is on the conversation too, still open; the branch is
+        // up to date, so there's no Update branch.
+        cx.simulate_keystrokes("ctrl-shift-g");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.debug_bounds("github-thread-5").is_some(), "the thread shows on the conversation");
+        assert!(cx.debug_bounds("github-unresolved").is_some(), "the tab counts it as unresolved");
+        assert!(cx.debug_bounds("github-out-of-date").is_none());
+
+        // Once resolved it folds away, isn't counted, and isn't sent again; a base that moved
+        // on offers Update branch.
+        let mut detail = detail;
+        detail.review_threads = vec![crate::github::ReviewThread { id: "PRRT_1".into(), root: 5, resolved: true }];
+        detail.behind_by = 2;
+        github.update(cx, |g, cx| g.pretend_pr(detail, cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.debug_bounds("github-thread-head-5").is_some(), "the resolved thread keeps its header");
+        assert!(cx.debug_bounds("github-unresolved").is_none());
+        assert!(cx.debug_bounds("github-out-of-date").is_some(), "Update branch is offered");
+        cx.update(|window, cx| window.focus(&gpui_kit::Focusable::focus_handle(github.read(cx), cx), cx));
+        cx.simulate_keystrokes("ctrl-alt-a");
+        let (labels, texts) = thread.read_with(cx, |t, _| t.quote_parts());
+        assert_eq!(labels[2], "Review · #12 · 1 comment");
+        assert!(!texts[2].contains("Don't unwrap."), "{texts:?}");
     }
 
     #[gpui_kit::test]
