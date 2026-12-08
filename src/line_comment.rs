@@ -79,13 +79,10 @@ pub fn pending_card(
                         .on_click(remove),
                 ),
         )
-        .child(
-            div()
-                .px_3()
-                .py_2()
-                .text_sm()
-                .child(TextView::markdown(SharedString::from(format!("draft-body-{ix}")), body)),
-        )
+        .child(div().px_3().py_2().text_sm().child(TextView::markdown(
+            SharedString::from(format!("draft-body-{ix}")),
+            crate::github::comment_markdown(&body),
+        )))
         .into_any_element()
 }
 

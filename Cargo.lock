@@ -7209,6 +7209,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "image",
+ "markdown",
  "miniz_oxide 0.8.9",
  "notify",
  "polling",
