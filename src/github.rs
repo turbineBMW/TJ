@@ -547,6 +547,67 @@ pub fn title_case(text: &str) -> String {
     }
 }
 
+/// GitHub draws single line breaks inside pull request descriptions and comments as line breaks
+/// (GFM's hard-break comment mode), while CommonMark collapses soft breaks into spaces. Turn every
+/// soft break inside a Markdown text node into a CommonMark hard break (`  \n`) so `TextView`
+/// matches GitHub online without touching code blocks, inline code, tables, HTML or existing hard
+/// breaks.
+pub fn comment_markdown(source: &str) -> String {
+    if !source.contains(['\n', '\r']) {
+        return source.to_string();
+    }
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.math_flow = true;
+    let Ok(Ok(ast)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| markdown::to_mdast(source, &options)))
+    else {
+        return source.to_string();
+    };
+    let mut insert_at = Vec::new();
+    collect_soft_breaks(&ast, source, &mut insert_at);
+    if insert_at.is_empty() {
+        return source.to_string();
+    }
+    insert_at.sort_unstable();
+    insert_at.dedup();
+    let mut out = String::with_capacity(source.len() + insert_at.len() * 2);
+    let mut last = 0;
+    for at in insert_at {
+        out.push_str(&source[last..at]);
+        out.push_str("  ");
+        last = at;
+    }
+    out.push_str(&source[last..]);
+    out
+}
+
+fn collect_soft_breaks(node: &markdown::mdast::Node, source: &str, out: &mut Vec<usize>) {
+    if let markdown::mdast::Node::Text(_) = node {
+        if let Some(pos) = node.position()
+            && let Some(slice) = source.get(pos.start.offset..pos.end.offset)
+        {
+            let bytes = slice.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\r' {
+                    out.push(pos.start.offset + i);
+                    i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                } else if bytes[i] == b'\n' {
+                    out.push(pos.start.offset + i);
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        return;
+    }
+    if let Some(children) = node.children() {
+        for child in children {
+            collect_soft_breaks(child, source, out);
+        }
+    }
+}
+
 /// Something said on a pull request: a comment, or a review with its verdict.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimelineItem {
@@ -1866,5 +1927,55 @@ diff --git a/y.rs b/y.rs\n--- a/y.rs\n+++ b/y.rs\n@@ -10,3 +12,4 @@ fn f()\n ctx
         assert!(err.to_string().contains("uncommitted"), "{err}");
         assert_eq!(local_status(&clone).unwrap().branch.as_deref(), Some("dirty"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn comment_markdown_preserves_soft_breaks_like_github() {
+        // The 80/20 block from a pull request description: single newlines between lines become
+        // hard breaks, with both LF and CRLF endings.
+        let body =
+            "## 80/20\n\n✅ Merging: **one `StoredFileViewer`**.\n🧪 Tested: **14 tests**.\n⚠️ Risk: **shared code**.";
+        assert_eq!(
+            comment_markdown(body),
+            "## 80/20\n\n✅ Merging: **one `StoredFileViewer`**.  \n🧪 Tested: **14 tests**.  \n⚠️ Risk: **shared code**."
+        );
+        assert_eq!(comment_markdown("line 1\r\nline 2\r\nline 3"), "line 1  \r\nline 2  \r\nline 3");
+
+        // Inline spans on adjacent lines, or spanning lines.
+        assert_eq!(comment_markdown("**a**\n**b**"), "**a**  \n**b**");
+        assert_eq!(comment_markdown("`a`\n`b`"), "`a`  \n`b`");
+        assert_eq!(comment_markdown("**first\nsecond**"), "**first  \nsecond**");
+
+        // Blockquotes and wrapped list items preserve their inner line breaks without breaking
+        // list item boundaries.
+        assert_eq!(comment_markdown("> first\n> second"), "> first  \n> second");
+        assert_eq!(comment_markdown("- first\n  continued\n- second"), "- first  \n  continued\n- second");
+
+        // Existing hard breaks aren't doubled; code blocks, inline code, tables, HTML blocks and
+        // math blocks stay untouched.
+        assert_eq!(comment_markdown("a  \nb"), "a  \nb");
+        assert_eq!(comment_markdown("a\\\nb"), "a\\\nb");
+        assert_eq!(comment_markdown("```rust\nlet a = 1;\nlet b = 2;\n```"), "```rust\nlet a = 1;\nlet b = 2;\n```");
+        assert_eq!(comment_markdown("See `a\nb` here."), "See `a\nb` here.");
+        assert_eq!(comment_markdown("| A | B |\n| - | - |\n| 1 | 2 |"), "| A | B |\n| - | - |\n| 1 | 2 |");
+        assert_eq!(
+            comment_markdown("<details>\n<summary>More</summary>\n\nline 1\nline 2\n</details>"),
+            "<details>\n<summary>More</summary>\n\nline 1  \nline 2\n</details>"
+        );
+        assert_eq!(comment_markdown("$$\nx = 1\ny = 2\n$$"), "$$\nx = 1\ny = 2\n$$");
+    }
+
+    #[gpui_kit::test]
+    fn comment_markdown_renders_each_80_20_item_on_its_own_line(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let body =
+            "## 80/20\n\n✅ Merging: **one `StoredFileViewer`**.\n🧪 Tested: **14 tests**.\n⚠️ Risk: **shared code**.";
+        let state = cx.new(|cx| gpui_kit::component::text::TextViewState::markdown(&comment_markdown(body), cx));
+        cx.run_until_parked();
+        let rendered = state.read_with(cx, |s, _| s.rendered_text().as_str().to_string());
+        assert!(
+            rendered.contains("✅ Merging: one StoredFileViewer.\n🧪 Tested: 14 tests.\n⚠️ Risk: shared code."),
+            "expected each 80/20 item on its own line, got:\n{rendered:?}"
+        );
     }
 }

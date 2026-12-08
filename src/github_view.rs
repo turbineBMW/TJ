@@ -163,6 +163,34 @@ struct Flash {
     at: Instant,
 }
 
+/// The open pull request's Markdown bodies with GitHub-style soft line breaks turned into hard
+/// breaks, computed once per load instead of on every frame.
+#[derive(Default)]
+struct FormattedBodies {
+    description: SharedString,
+    timeline: Vec<SharedString>,
+    line_comments: Arc<HashMap<u64, SharedString>>,
+}
+
+impl FormattedBodies {
+    fn from_detail(detail: &PrDetail) -> Self {
+        let description = if detail.body.trim().is_empty() {
+            SharedString::from("_No description provided._")
+        } else {
+            SharedString::from(github::comment_markdown(&detail.body))
+        };
+        let timeline = detail.timeline.iter().map(|i| SharedString::from(github::comment_markdown(&i.body))).collect();
+        let line_comments = Arc::new(
+            detail
+                .line_comments
+                .iter()
+                .map(|c| (c.id, SharedString::from(github::comment_markdown(&c.body))))
+                .collect(),
+        );
+        Self { description, timeline, line_comments }
+    }
+}
+
 pub struct GitHubView {
     root: PathBuf,
     /// The pull requests sent to other repositories: the Other repos page.
@@ -186,6 +214,7 @@ pub struct GitHubView {
     loaded_at: Option<Instant>,
     selected: Option<u64>,
     detail: Option<PrDetail>,
+    bodies: FormattedBodies,
     detail_loading: bool,
     section: Section,
     run_filter: RunFilter,
@@ -299,6 +328,7 @@ impl GitHubView {
             loaded_at: None,
             selected: None,
             detail: None,
+            bodies: FormattedBodies::default(),
             detail_loading: false,
             section: Section::Conversation,
             run_filter: RunFilter::All,
@@ -420,6 +450,16 @@ impl GitHubView {
         self.show_page(Page::PullRequests, cx)
     }
 
+    fn set_detail(&mut self, detail: PrDetail) {
+        self.bodies = FormattedBodies::from_detail(&detail);
+        self.detail = Some(detail);
+    }
+
+    fn clear_detail(&mut self) {
+        self.detail = None;
+        self.bodies = FormattedBodies::default();
+    }
+
     /// As if this pull request were open on the Pull requests page.
     #[cfg(test)]
     pub fn pretend_pr(&mut self, detail: PrDetail, cx: &mut Context<Self>) {
@@ -427,7 +467,7 @@ impl GitHubView {
         self.selected = Some(detail.pr.number);
         self.prs = vec![detail.pr.clone()];
         self.loaded_at = Some(Instant::now());
-        self.detail = Some(detail);
+        self.set_detail(detail);
         self.list_page = false;
         cx.notify();
     }
@@ -690,7 +730,7 @@ impl GitHubView {
                         this.want_avatars(people, cx);
                         // GitHub works mergeability out lazily; ask again shortly.
                         let unknown = detail.pr.state == PrState::Open && detail.mergeable == "UNKNOWN";
-                        this.detail = Some(detail);
+                        this.set_detail(detail);
                         if unknown {
                             cx.spawn(async move |this, cx| {
                                 cx.background_executor().timer(Duration::from_secs(3)).await;
@@ -1013,7 +1053,7 @@ impl GitHubView {
     fn select(&mut self, number: u64, cx: &mut Context<Self>) {
         if self.selected != Some(number) {
             self.selected = Some(number);
-            self.detail = None;
+            self.clear_detail();
             self.drafts.clear();
             self.compose = None;
             self.current_file = 0;
@@ -1122,7 +1162,7 @@ impl GitHubView {
             self.list_page = true;
             self.prs.clear();
             self.selected = None;
-            self.detail = None;
+            self.clear_detail();
             self.load_prs(cx);
         }
     }
@@ -1141,7 +1181,7 @@ impl GitHubView {
         cx.emit(GitHubEvent::AccountChosen(login));
         self.prs.clear();
         self.selected = None;
-        self.detail = None;
+        self.clear_detail();
         self.runs.clear();
         self.run_selected = None;
         self.jobs = None;
@@ -2328,49 +2368,50 @@ impl GitHubView {
     fn render_conversation(&self, detail: &PrDetail, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let now = chrono::Utc::now();
         let pr = &detail.pr;
-        let entry =
-            |id: String,
-             author: &str,
-             at: &str,
-             badge: Option<AnyElement>,
-             body: &str,
-             accent: Option<Hsla>,
-             action: Option<AnyElement>| {
-                h_flex().gap_3().items_start().child(self.avatar(author, 32., c)).child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(accent.map(|a| a.opacity(0.45)).unwrap_or(c.border))
-                        .overflow_hidden()
-                        .child(
-                            h_flex()
-                                .gap_2()
+        let entry = |id: String,
+                     author: &str,
+                     at: &str,
+                     badge: Option<AnyElement>,
+                     body: SharedString,
+                     accent: Option<Hsla>,
+                     action: Option<AnyElement>| {
+            h_flex().gap_3().items_start().child(self.avatar(author, 32., c)).child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(accent.map(|a| a.opacity(0.45)).unwrap_or(c.border))
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .px_3()
+                            .py_1p5()
+                            .bg(accent.map(|a| a.opacity(0.10)).unwrap_or(c.card))
+                            .text_sm()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(author.to_string()))
+                            .child(div().text_color(c.muted).child(github::ago(at, now)))
+                            .children(badge)
+                            .when_some(action, |el, action| el.child(div().flex_1()).child(action)),
+                    )
+                    .when(!body.trim().is_empty(), |el| {
+                        el.child(
+                            div()
                                 .px_3()
-                                .py_1p5()
-                                .bg(accent.map(|a| a.opacity(0.10)).unwrap_or(c.card))
+                                .py_2()
                                 .text_sm()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(author.to_string()))
-                                .child(div().text_color(c.muted).child(github::ago(at, now)))
-                                .children(badge)
-                                .when_some(action, |el, action| el.child(div().flex_1()).child(action)),
+                                .child(TextView::markdown(SharedString::from(id), body).selectable(true)),
                         )
-                        .when(!body.trim().is_empty(), |el| {
-                            el.child(
-                                div().px_3().py_2().text_sm().child(
-                                    TextView::markdown(SharedString::from(id), body.to_string()).selectable(true),
-                                ),
-                            )
-                        }),
-                )
-            };
+                    }),
+            )
+        };
         let description = entry(
             format!("github-body-{}", pr.number),
             &pr.author,
             &detail.created_at,
             Some(pill("Author", c.muted).into_any_element()),
-            if detail.body.trim().is_empty() { "_No description provided._" } else { &detail.body },
+            self.bodies.description.clone(),
             None,
             None,
         );
@@ -2398,7 +2439,13 @@ impl GitHubView {
                 .map(|button| {
                     div().debug_selector(move || format!("github-address-{ix}")).child(button).into_any_element()
                 });
-            entry(format!("github-item-{}-{ix}", pr.number), &item.author, &item.at, badge, &item.body, accent, action)
+            let body = self
+                .bodies
+                .timeline
+                .get(ix)
+                .cloned()
+                .unwrap_or_else(|| SharedString::from(github::comment_markdown(&item.body)));
+            entry(format!("github-item-{}-{ix}", pr.number), &item.author, &item.at, badge, body, accent, action)
         });
         let open = matches!(pr.state, PrState::Open | PrState::Draft);
         div().id("github-conversation").size_full().overflow_y_scroll().child(
@@ -2831,6 +2878,7 @@ impl GitHubView {
         let file_count = paths.len();
         let headers = self.headers_seen.clone();
         let expand = this.clone();
+        let line_bodies = self.bodies.line_comments.clone();
         let diff = Diff::new(&self.diff)
             .syntax_highlight(true)
             .render_header_suffix(move |file, _, _| {
@@ -2939,7 +2987,9 @@ impl GitHubView {
                                         div().text_sm().child(
                                             TextView::markdown(
                                                 SharedString::from(format!("lc-{}", comment.id)),
-                                                comment.body.clone(),
+                                                line_bodies.get(&comment.id).cloned().unwrap_or_else(|| {
+                                                    SharedString::from(github::comment_markdown(&comment.body))
+                                                }),
                                             )
                                             .selectable(true),
                                         ),
