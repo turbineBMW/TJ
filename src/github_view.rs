@@ -234,6 +234,8 @@ pub struct GitHubView {
     diff: Entity<DiffState>,
     drafts: Vec<DraftComment>,
     compose: Option<Compose>,
+    /// Resolved line comment threads opened up on the conversation (by first comment).
+    threads_open: HashSet<u64>,
     comment_box: Entity<TextareaState>,
     review_box: Entity<TextareaState>,
     merge_method: MergeMethod,
@@ -345,6 +347,7 @@ impl GitHubView {
             diff,
             drafts: Vec::new(),
             compose: None,
+            threads_open: HashSet::new(),
             comment_box,
             review_box,
             merge_method: MergeMethod::Squash,
@@ -932,13 +935,14 @@ impl GitHubView {
             Page::PullRequests => {
                 let Some(detail) = &self.detail else { return };
                 let me = self.account.as_ref().map(|(login, _)| login.as_str());
-                let threads = crate::fix_prompt::threads(&detail.line_comments);
+                // Resolved threads are done with.
+                let threads = detail.unresolved_threads();
                 match crate::fix_prompt::all_feedback(&detail.pr, &detail.timeline, &threads, me, self.local_branch()) {
                     Some((label, text)) => {
                         cx.emit(GitHubEvent::SendToThread { icon: IconName::MessageSquareReply, label, text })
                     }
                     None => {
-                        self.say(false, "No review feedback from others on this pull request.");
+                        self.say(false, "No open review feedback from others on this pull request.");
                         cx.notify();
                     }
                 }
@@ -950,7 +954,7 @@ impl GitHubView {
     /// "Address in thread" on a line comment's thread, by its first comment.
     fn address_thread(&mut self, root: u64, cx: &mut Context<Self>) {
         let Some(detail) = &self.detail else { return };
-        let threads = crate::fix_prompt::threads(&detail.line_comments);
+        let threads = detail.threads();
         let Some(thread) = threads.iter().find(|t| t[0].id == root) else { return };
         let (label, text) = crate::fix_prompt::review_thread(&detail.pr, thread, self.local_branch());
         cx.emit(GitHubEvent::SendToThread { icon: IconName::MessageSquareReply, label, text });
@@ -1440,6 +1444,61 @@ impl GitHubView {
                 this.load_detail(number, cx);
                 this.load_prs(cx);
                 this.load_local(cx);
+            },
+            cx,
+        );
+    }
+
+    /// Merge the base branch into the pull request's branch on GitHub (its Update branch).
+    fn update_branch(&mut self, cx: &mut Context<Self>) {
+        let (Some(remote), Some(token), Some(detail)) = (self.remote.clone(), self.token(), self.detail.as_ref())
+        else {
+            return;
+        };
+        let (number, sha) = (detail.pr.number, detail.head_sha.clone());
+        let (base, head) = (detail.pr.base.clone(), detail.pr.head.clone());
+        self.run(
+            "Updating branch…",
+            move || github::update_branch(&token, &remote, number, &sha),
+            move |this, _, cx| {
+                this.say(true, format!("Merging {base} into {head} on GitHub."));
+                // GitHub makes the merge commit in the background: read again once it has, and
+                // fetch, so Pull counts it.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
+                    let _ = this.update(cx, |this: &mut Self, cx| {
+                        if this.selected == Some(number) {
+                            this.refresh(true, cx);
+                        }
+                    });
+                })
+                .detach();
+            },
+            cx,
+        );
+    }
+
+    /// Resolve a line comment thread (by its first comment), or open it again.
+    fn set_resolved(&mut self, root: u64, resolved: bool, cx: &mut Context<Self>) {
+        let (Some(token), Some(detail)) = (self.token(), self.detail.as_ref()) else { return };
+        let Some(thread) = detail.thread_state(root) else {
+            self.say(false, "GitHub hasn't said which thread this is yet. Refresh and try again.");
+            cx.notify();
+            return;
+        };
+        let (id, number) = (thread.id.clone(), detail.pr.number);
+        self.run(
+            if resolved { "Resolving…" } else { "Unresolving…" },
+            move || github::set_resolved(&token, &id, resolved),
+            move |this, _, cx| {
+                if let Some(t) = this.detail.as_mut().and_then(|d| d.review_threads.iter_mut().find(|t| t.root == root))
+                {
+                    t.resolved = resolved;
+                }
+                this.threads_open.remove(&root);
+                if this.selected == Some(number) {
+                    this.load_detail(number, cx);
+                }
             },
             cx,
         );
@@ -2206,7 +2265,9 @@ impl GitHubView {
                     cx.notify();
                 }))
         };
-        let conversation_count = detail.timeline.len();
+        let threads = detail.threads();
+        let unresolved = threads.iter().filter(|t| !detail.is_resolved(t[0].id)).count();
+        let conversation_count = detail.timeline.len() + threads.len();
         let tabs = h_flex()
             .flex_wrap()
             .px_5()
@@ -2220,6 +2281,16 @@ impl GitHubView {
                 format!("Conversation {conversation_count}"),
                 cx,
             ))
+            .when(unresolved > 0, |el| {
+                el.child(
+                    div()
+                        .id("github-unresolved")
+                        .debug_selector(|| "github-unresolved".into())
+                        .test_support()
+                        .self_center()
+                        .child(pill(&format!("{unresolved} unresolved"), c.yellow)),
+                )
+            })
             .child(tab(
                 "github-tab-files",
                 Section::Files,
@@ -2416,7 +2487,21 @@ impl GitHubView {
             None,
         );
         let me = self.account.as_ref().map(|(login, _)| login.as_str());
-        let timeline = detail.timeline.iter().enumerate().map(|(ix, item)| {
+        // Comments and reviews, and the line comment threads where they started, as GitHub
+        // shows them.
+        enum Entry<'a> {
+            Item(usize, &'a github::TimelineItem),
+            Thread(Vec<LineComment>),
+        }
+        let mut entries: Vec<(String, Entry)> =
+            detail.timeline.iter().enumerate().map(|(ix, item)| (item.at.clone(), Entry::Item(ix, item))).collect();
+        entries.extend(detail.threads().into_iter().map(|t| (t[0].at.clone(), Entry::Thread(t))));
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let timeline = entries.into_iter().map(|(_, e)| {
+            let (ix, item) = match e {
+                Entry::Item(ix, item) => (ix, item),
+                Entry::Thread(thread) => return self.render_thread(detail, thread, c, cx),
+            };
             let (badge, accent) = match item.review.as_deref() {
                 Some("APPROVED") => (Some(review_badge(IconName::CircleCheck, "approved", c.green)), Some(c.green)),
                 Some("CHANGES_REQUESTED") => {
@@ -2446,6 +2531,7 @@ impl GitHubView {
                 .cloned()
                 .unwrap_or_else(|| SharedString::from(github::comment_markdown(&item.body)));
             entry(format!("github-item-{}-{ix}", pr.number), &item.author, &item.at, badge, body, accent, action)
+                .into_any_element()
         });
         let open = matches!(pr.state, PrState::Open | PrState::Draft);
         div().id("github-conversation").size_full().overflow_y_scroll().child(
@@ -2508,6 +2594,226 @@ impl GitHubView {
                     )
                 }),
         )
+    }
+
+    /// A line comment thread on the conversation: where it is, the diff lines above it, the
+    /// comments, and Reply, Resolve and Address in thread. A resolved one folds to its header.
+    fn render_thread(
+        &self,
+        detail: &PrDetail,
+        thread: Vec<LineComment>,
+        c: &Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now = chrono::Utc::now();
+        let root = thread[0].clone();
+        let root_id = root.id;
+        let resolved = detail.is_resolved(root_id);
+        let known = detail.thread_state(root_id).is_some();
+        let folded = resolved && !self.threads_open.contains(&root_id);
+        let busy = self.busy.is_some();
+        let place = match root.line {
+            Some(line) => format!("{} line {line}", root.path),
+            None => root.path.clone(),
+        };
+        let header = h_flex()
+            .id(SharedString::from(format!("github-thread-head-{root_id}")))
+            .debug_selector(move || format!("github-thread-head-{root_id}"))
+            .test_support()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .bg(c.card)
+            .text_sm()
+            .when(resolved, |el| {
+                el.cursor_pointer().hover(|el| el.bg(c.fg.opacity(0.04))).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if !this.threads_open.remove(&root_id) {
+                            this.threads_open.insert(root_id);
+                        }
+                        cx.notify();
+                    },
+                ))
+            })
+            .when(resolved, |el| {
+                el.child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).small())
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .font_family(c.mono.clone())
+                    .text_xs()
+                    .child(place),
+            )
+            .when(root.line.is_none(), |el| el.child(pill("Outdated", c.yellow)))
+            .child(if resolved { pill("Resolved", c.green) } else { pill("Unresolved", c.yellow) })
+            .when(folded, |el| {
+                let n = thread.len();
+                el.child(div().text_xs().text_color(c.muted).child(if n == 1 {
+                    "1 comment".to_string()
+                } else {
+                    format!("{n} comments")
+                }))
+            });
+        // The last few diff lines above the comment, as GitHub quotes them.
+        let hunk_lines: Vec<&str> = root.diff_hunk.lines().filter(|l| !l.starts_with("@@")).collect();
+        let has_hunk = !hunk_lines.is_empty();
+        let hunk = hunk_lines[hunk_lines.len().saturating_sub(4)..].iter().map(|line| {
+            let color = match line.chars().next() {
+                Some('+') => Some(c.green),
+                Some('-') => Some(c.red),
+                _ => None,
+            };
+            div()
+                .px_3()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .when_some(color, |el, color| el.bg(color.opacity(0.12)))
+                .child(line.to_string())
+        });
+        let comments = thread.iter().map(|comment| {
+            v_flex()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .border_t_1()
+                .border_color(c.border)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .child(self.avatar(&comment.author, 20., c))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(comment.author.clone()))
+                        .child(div().text_color(c.muted).child(github::ago(&comment.at, now))),
+                )
+                .child(
+                    div().text_sm().child(
+                        TextView::markdown(
+                            SharedString::from(format!("conv-lc-{}", comment.id)),
+                            self.bodies
+                                .line_comments
+                                .get(&comment.id)
+                                .cloned()
+                                .unwrap_or_else(|| SharedString::from(github::comment_markdown(&comment.body))),
+                        )
+                        .selectable(true),
+                    ),
+                )
+        });
+        let replying = self.compose.as_ref().filter(|c| c.reply_to == Some(root_id)).map(|c| c.input.clone());
+        let reply_box = replying.clone().map(|input| {
+            let cancel = Button::new(SharedString::from(format!("conv-compose-cancel-{root_id}")))
+                .xsmall()
+                .ghost()
+                .label("Cancel")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.compose = None;
+                    cx.notify();
+                }));
+            let send = Button::new(SharedString::from(format!("conv-compose-reply-{root_id}")))
+                .xsmall()
+                .primary()
+                .label("Reply")
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| this.finish_compose(false, cx)));
+            div().border_t_1().border_color(c.border).child(crate::line_comment::compose_card(
+                &input,
+                None,
+                [cancel, send],
+                cx,
+            ))
+        });
+        let me = self.account.as_ref().map(|(login, _)| login.as_str());
+        let from_others = thread.iter().any(|comment| Some(comment.author.as_str()) != me);
+        let actions = h_flex()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .border_t_1()
+            .border_color(c.border)
+            .when(replying.is_none(), |el| {
+                let root = root.clone();
+                el.child(
+                    Button::new(SharedString::from(format!("conv-reply-{root_id}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Reply)
+                        .label("Reply")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let line = root.line.unwrap_or(1);
+                            this.open_compose(
+                                root.path.clone(),
+                                root.side.clone(),
+                                line,
+                                line,
+                                Some(root.id),
+                                window,
+                                cx,
+                            )
+                        })),
+                )
+            })
+            .when(known, |el| {
+                el.child(
+                    Button::new(SharedString::from(format!("conv-resolve-{root_id}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(if resolved { IconName::Undo2 } else { IconName::CircleCheck })
+                        .label(if resolved { "Unresolve" } else { "Resolve conversation" })
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_resolved(root_id, !resolved, cx))),
+                )
+            })
+            .child(div().flex_1())
+            .when(from_others && !resolved, |el| {
+                el.child(
+                    Button::new(SharedString::from(format!("conv-address-{root_id}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::MessageSquareReply)
+                        .label("Address in thread")
+                        .tooltip("Send this thread to the agent")
+                        .on_click(cx.listener(move |this, _, _, cx| this.address_thread(root_id, cx))),
+                )
+            });
+        h_flex()
+            .gap_3()
+            .items_start()
+            .child(self.avatar(&root.author, 32., c))
+            .child(
+                v_flex()
+                    .id(SharedString::from(format!("github-thread-{root_id}")))
+                    .debug_selector(move || format!("github-thread-{root_id}"))
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(if resolved { c.border } else { c.yellow.opacity(0.45) })
+                    .overflow_hidden()
+                    .child(header)
+                    .when(!folded, |el| {
+                        el.when(has_hunk, |el| {
+                            el.child(
+                                v_flex()
+                                    .py_1()
+                                    .border_t_1()
+                                    .border_color(c.border)
+                                    .font_family(c.mono.clone())
+                                    .text_xs()
+                                    .children(hunk),
+                            )
+                        })
+                        .children(comments)
+                        .children(reply_box)
+                        .child(actions)
+                    }),
+            )
+            .into_any_element()
     }
 
     fn render_merge_box(&self, detail: &PrDetail, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2662,6 +2968,47 @@ impl GitHubView {
                         })),
                 )
         });
+        // GitHub offers this whenever the base has moved on, not only when it must be brought in.
+        let conflicting = detail.mergeable == "CONFLICTING" || detail.merge_state == "DIRTY";
+        let update =
+            (matches!(pr.state, PrState::Open | PrState::Draft) && detail.behind_by > 0 && !conflicting).then(|| {
+                let n = detail.behind_by;
+                h_flex()
+                    .id("github-out-of-date")
+                    .debug_selector(|| "github-out-of-date".into())
+                    .test_support()
+                    .gap_3()
+                    .px_4()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(c.border)
+                    .child(Icon::new(IconName::TriangleAlert).small().text_color(c.yellow))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("This branch is out-of-date with the base branch"),
+                            )
+                            .child(div().text_sm().text_color(c.muted).child(format!(
+                                "{} has {n} commit{} this branch doesn't. Merge them in on GitHub.",
+                                pr.base,
+                                if n == 1 { "" } else { "s" }
+                            ))),
+                    )
+                    .child(
+                        Button::new("github-update-branch")
+                            .outline()
+                            .icon(IconName::GitMerge)
+                            .label("Update branch")
+                            .tooltip(format!("Merge {} into {} on GitHub", pr.base, pr.head))
+                            .disabled(self.busy.is_some())
+                            .on_click(cx.listener(|this, _, _, cx| this.update_branch(cx))),
+                    )
+            });
         let ready = (pr.state == PrState::Draft).then(|| {
             h_flex().px_4().py_3().border_t_1().border_color(c.border).child(
                 Button::new("github-ready")
@@ -2716,6 +3063,7 @@ impl GitHubView {
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(tone).child(headline))
                             .when(!note.is_empty(), |el| el.child(div().text_sm().text_color(c.muted).child(note))),
                     )
+                    .children(update)
                     .children(merge_controls)
                     .children(ready),
             )
@@ -2725,9 +3073,10 @@ impl GitHubView {
         let _ = window;
         let this = cx.entity().downgrade();
         // Line comments in threads, under the line they're on (outdated ones under the file).
-        let threads = crate::fix_prompt::threads(&detail.line_comments);
+        let threads = detail.threads();
         enum Note {
-            Thread(Vec<LineComment>),
+            /// With whether it's resolved (`None` when GitHub didn't say).
+            Thread(Vec<LineComment>, Option<bool>),
             Draft(usize, DraftComment),
             Compose(Entity<TextareaState>, bool),
             /// The review box, at the end of the diff.
@@ -2744,7 +3093,8 @@ impl GitHubView {
                 ),
                 None => DiffAnnotation::file(id, first.path.clone()),
             };
-            notes.push((annotation, Note::Thread(thread)));
+            let resolved = detail.thread_state(first.id).map(|t| t.resolved);
+            notes.push((annotation, Note::Thread(thread, resolved)));
         }
         for (ix, draft) in self.drafts.iter().enumerate() {
             let id = SharedString::from(format!("draft-{ix}"));
@@ -2954,13 +3304,16 @@ impl GitHubView {
                         .font_family(cx.theme().font_family.clone())
                 };
                 match note {
-                    Note::Thread(thread) => {
+                    Note::Thread(thread, resolved) => {
                         let root = thread[0].clone();
                         let root_id = root.id;
                         let outdated = root.line.is_none();
+                        let resolved = *resolved;
+                        let done = resolved == Some(true);
                         let this = this.clone();
                         let address = this.clone();
-                        frame(c.blue)
+                        let resolve = this.clone();
+                        frame(if done { c.green } else { c.blue })
                             .children(thread.iter().map(|comment| {
                                 v_flex()
                                     .px_3()
@@ -2981,7 +3334,8 @@ impl GitHubView {
                                                     .text_color(c.muted)
                                                     .child(github::ago(&comment.at, chrono::Utc::now())),
                                             )
-                                            .when(outdated, |el| el.child(pill("Outdated", c.yellow))),
+                                            .when(outdated, |el| el.child(pill("Outdated", c.yellow)))
+                                            .when(done, |el| el.child(pill("Resolved", c.green))),
                                     )
                                     .child(
                                         div().text_sm().child(
@@ -3022,6 +3376,20 @@ impl GitHubView {
                                                 });
                                             }),
                                     )
+                                    .when_some(resolved, |el, resolved| {
+                                        el.child(
+                                            Button::new(SharedString::from(format!("resolve-{root_id}")))
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(if resolved { IconName::Undo2 } else { IconName::CircleCheck })
+                                                .label(if resolved { "Unresolve" } else { "Resolve" })
+                                                .disabled(busy)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = resolve
+                                                        .update(cx, |v, cx| v.set_resolved(root_id, !resolved, cx));
+                                                }),
+                                        )
+                                    })
                                     .child(
                                         Button::new(SharedString::from(format!("address-{root_id}")))
                                             .xsmall()

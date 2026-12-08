@@ -656,7 +656,41 @@ pub struct PrDetail {
     pub timeline: Vec<TimelineItem>,
     pub commits: Vec<Commit>,
     pub line_comments: Vec<LineComment>,
+    /// Which line comment threads are resolved, by their first comment.
+    pub review_threads: Vec<ReviewThread>,
+    /// How many commits the base branch has that the head doesn't (0 when unknown).
+    pub behind_by: u64,
     pub patch: String,
+}
+
+/// A line comment thread as GitHub's review threads see it, keyed by its first comment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReviewThread {
+    /// The GraphQL node id, for resolving it.
+    pub id: String,
+    /// The id of its first comment (`LineComment::id`).
+    pub root: u64,
+    pub resolved: bool,
+}
+
+impl PrDetail {
+    pub fn thread_state(&self, root: u64) -> Option<&ReviewThread> {
+        self.review_threads.iter().find(|t| t.root == root)
+    }
+
+    pub fn is_resolved(&self, root: u64) -> bool {
+        self.thread_state(root).is_some_and(|t| t.resolved)
+    }
+
+    /// The line comment threads, first comment and replies, in the order they started.
+    pub fn threads(&self) -> Vec<Vec<LineComment>> {
+        crate::fix_prompt::threads(&self.line_comments)
+    }
+
+    /// The threads nobody has resolved yet.
+    pub fn unresolved_threads(&self) -> Vec<Vec<LineComment>> {
+        self.threads().into_iter().filter(|t| !self.is_resolved(t[0].id)).collect()
+    }
 }
 
 const DETAIL_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,state,isCrossRepository,reviewDecision,statusCheckRollup,additions,deletions,changedFiles,comments,labels,updatedAt,url,body,createdAt,mergeable,mergeStateStatus,reviews,commits,headRefOid";
@@ -666,8 +700,113 @@ pub fn pull_request(token: &str, remote: &Remote, number: u64) -> anyhow::Result
     let out = run_gh(Some(token), &["pr", "view", &n, "-R", &slug, "--json", DETAIL_FIELDS], None)?;
     let v: Value = serde_json::from_str(&out)?;
     let patch = run_gh(Some(token), &["pr", "diff", &n, "-R", &slug, "--color", "never"], None).unwrap_or_default();
-    let comments = api(token, "GET", &format!("repos/{slug}/pulls/{number}/comments?per_page=100"), None)?;
-    Ok(parse_detail(&v, &comments, patch))
+    let comments = api_pages(token, &format!("repos/{slug}/pulls/{number}/comments"))?;
+    let mut detail = parse_detail(&v, &comments, patch);
+    // Both are extras: without them every thread shows as open and there's no Update branch.
+    detail.review_threads = review_threads(token, remote, number).unwrap_or_default();
+    if matches!(detail.pr.state, PrState::Open | PrState::Draft) && !detail.head_sha.is_empty() {
+        detail.behind_by = behind_by(token, remote, &detail.pr.base, &detail.head_sha).unwrap_or(0);
+    }
+    Ok(detail)
+}
+
+/// Every page of a REST list, as one array.
+fn api_pages(token: &str, path: &str) -> anyhow::Result<Value> {
+    const PER_PAGE: usize = 100;
+    let mut all = Vec::new();
+    for page in 1.. {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let v = api(token, "GET", &format!("{path}{sep}per_page={PER_PAGE}&page={page}"), None)?;
+        let items = match v {
+            Value::Array(items) => items,
+            _ => break,
+        };
+        let full = items.len() == PER_PAGE;
+        all.extend(items);
+        if !full || page >= 50 {
+            break;
+        }
+    }
+    Ok(Value::Array(all))
+}
+
+const THREADS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id isResolved comments(first: 1) { nodes { databaseId } } }
+      }
+    }
+  }
+}";
+
+/// Whether each line comment thread is resolved (GraphQL only; REST doesn't say).
+pub fn review_threads(token: &str, remote: &Remote, number: u64) -> anyhow::Result<Vec<ReviewThread>> {
+    let mut threads = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..20 {
+        let query = format!("query={THREADS_QUERY}");
+        let (owner, name, num) =
+            (format!("owner={}", remote.owner), format!("name={}", remote.repo), format!("number={number}"));
+        let mut args = vec!["api", "graphql", "-f", &query, "-f", &owner, "-f", &name, "-F", &num];
+        let cursor = after.as_ref().map(|a| format!("after={a}"));
+        if let Some(cursor) = &cursor {
+            args.extend(["-f", cursor]);
+        }
+        let v: Value = serde_json::from_str(&run_gh(Some(token), &args, None)?)?;
+        let page = &v["data"]["repository"]["pullRequest"]["reviewThreads"];
+        threads.extend(parse_review_threads(page));
+        match (page["pageInfo"]["hasNextPage"].as_bool(), page["pageInfo"]["endCursor"].as_str()) {
+            (Some(true), Some(end)) => after = Some(end.to_string()),
+            _ => break,
+        }
+    }
+    Ok(threads)
+}
+
+pub fn parse_review_threads(page: &Value) -> Vec<ReviewThread> {
+    page["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            Some(ReviewThread {
+                id: t["id"].as_str()?.to_string(),
+                root: t["comments"]["nodes"][0]["databaseId"].as_u64()?,
+                resolved: t["isResolved"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// Resolve a line comment thread, or open it again.
+pub fn set_resolved(token: &str, thread_id: &str, resolved: bool) -> anyhow::Result<()> {
+    let mutation = if resolved { "resolveReviewThread" } else { "unresolveReviewThread" };
+    let query =
+        format!("query=mutation($id: ID!) {{ {mutation}(input: {{threadId: $id}}) {{ thread {{ isResolved }} }} }}");
+    let id = format!("id={thread_id}");
+    run_gh(Some(token), &["api", "graphql", "-f", &query, "-f", &id], None)?;
+    Ok(())
+}
+
+/// How many commits `base` has that `head_sha` doesn't.
+pub fn behind_by(token: &str, remote: &Remote, base: &str, head_sha: &str) -> anyhow::Result<u64> {
+    // Page 2 leaves out the changed files, which page 1 lists in full (a megabyte, on a big
+    // pull request); the counts come on every page.
+    let v = api(token, "GET", &format!("repos/{}/compare/{base}...{head_sha}?per_page=1&page=2", remote.slug()), None)?;
+    Ok(v["behind_by"].as_u64().unwrap_or(0))
+}
+
+/// Merge the base branch into the pull request's branch on GitHub, like its Update branch
+/// button. Refuses if the branch moved since `head_sha` was read.
+pub fn update_branch(token: &str, remote: &Remote, number: u64, head_sha: &str) -> anyhow::Result<()> {
+    let mut body = json!({});
+    if !head_sha.is_empty() {
+        body["expected_head_sha"] = json!(head_sha);
+    }
+    api(token, "PUT", &format!("repos/{}/pulls/{number}/update-branch", remote.slug()), Some(&body))?;
+    Ok(())
 }
 
 pub fn parse_detail(v: &Value, line_comments: &Value, patch: String) -> PrDetail {
@@ -720,6 +859,8 @@ pub fn parse_detail(v: &Value, line_comments: &Value, patch: String) -> PrDetail
         timeline,
         commits,
         line_comments: parse_line_comments(line_comments),
+        review_threads: Vec::new(),
+        behind_by: 0,
         patch,
     }
 }
@@ -1614,6 +1755,29 @@ diff --git a/y.rs b/y.rs\n--- a/y.rs\n+++ b/y.rs\n@@ -10,3 +12,4 @@ fn f()\n ctx
     }
 
     #[test]
+    fn review_threads_say_which_line_comments_are_resolved() {
+        let page: Value = serde_json::from_str(
+            r#"{"nodes":[
+              {"id":"PRRT_a","isResolved":true,"comments":{"nodes":[{"databaseId":5}]}},
+              {"id":"PRRT_b","isResolved":false,"comments":{"nodes":[{"databaseId":9}]}},
+              {"id":"PRRT_c","isResolved":false,"comments":{"nodes":[]}}]}"#,
+        )
+        .unwrap();
+        let comments: Value = serde_json::from_str(
+            r#"[{"id":5,"path":"a.rs","line":1,"body":"one"},{"id":6,"path":"a.rs","line":1,"body":"re","in_reply_to_id":5},
+               {"id":9,"path":"b.rs","line":2,"body":"two"},{"id":12,"path":"c.rs","line":3,"body":"three"}]"#,
+        )
+        .unwrap();
+        let mut detail = parse_detail(&Value::Null, &comments, String::new());
+        detail.review_threads = parse_review_threads(&page);
+        assert_eq!(detail.review_threads.len(), 2, "a thread with no comment is left out");
+        assert!(detail.is_resolved(5) && !detail.is_resolved(9) && !detail.is_resolved(12));
+        assert_eq!(detail.threads().len(), 3);
+        let open: Vec<u64> = detail.unresolved_threads().iter().map(|t| t[0].id).collect();
+        assert_eq!(open, vec![9, 12], "a thread GitHub didn't mention counts as open");
+    }
+
+    #[test]
     fn a_review_sends_line_comments_and_ranges() {
         let drafts = vec![
             DraftComment { path: "a.rs".into(), side: "RIGHT".into(), start_line: 3, line: 3, body: "one".into() },
@@ -1767,6 +1931,14 @@ diff --git a/y.rs b/y.rs\n--- a/y.rs\n+++ b/y.rs\n@@ -10,3 +12,4 @@ fn f()\n ctx
             let detail = pull_request(&token, &remote, pr.number).unwrap();
             eprintln!("#{}: {} commits, {} bytes of patch", pr.number, detail.commits.len(), detail.patch.len());
             assert!(!detail.patch.is_empty());
+            let resolved = detail.review_threads.iter().filter(|t| t.resolved).count();
+            let behind = behind_by(&token, &remote, &pr.base, &detail.head_sha).unwrap();
+            eprintln!(
+                "{} threads ({} known to GitHub, {resolved} resolved); head is {behind} behind {}",
+                detail.threads().len(),
+                detail.review_threads.len(),
+                pr.base
+            );
         }
         let status = local_status(&root).unwrap();
         eprintln!("branch {:?}, ahead {}, behind {}", status.branch, status.ahead, status.behind);
