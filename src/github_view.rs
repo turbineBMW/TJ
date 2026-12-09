@@ -1137,8 +1137,9 @@ impl GitHubView {
     /// The button back to the list, when the pull request has the narrow tab to itself.
     fn back_to_list(&self, cx: &mut Context<Self>) -> Option<Button> {
         self.narrow().then(|| {
-            let label = if self.page == Page::Actions { "Workflow runs" } else { "Pull requests" };
-            Button::new("github-back").small().ghost().icon(IconName::ArrowLeft).label(label).on_click(cx.listener(
+            let tip =
+                if self.page == Page::Actions { "Back to workflow runs (Esc)" } else { "Back to pull requests (Esc)" };
+            Button::new("github-back").xsmall().ghost().icon(IconName::ArrowLeft).tooltip(tip).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.list_page = true;
                     cx.notify();
@@ -1733,24 +1734,25 @@ impl GitHubView {
             .into_any_element()
     }
 
-    /// The band across the top: repository, account, branch, and the sync buttons.
+    /// The band across the top: repository, account, page tabs, branch, and sync buttons.
     fn render_header(&self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let remote = self.remote.clone();
         let slug_owner = remote.as_ref().map(|r| r.owner.clone()).unwrap_or_default();
         let slug_repo = remote.as_ref().map(|r| r.repo.clone()).unwrap_or_default();
         let login = self.account.as_ref().map(|(l, _)| l.clone()).unwrap_or_default();
         let this = cx.entity();
+        let narrow = self.narrow();
 
         let account_menu = {
             let (accounts, chosen, this) = (self.accounts.clone(), self.chosen.clone(), this.clone());
             Button::new("github-account")
-                .small()
+                .xsmall()
                 .ghost()
                 .child(
                     h_flex()
                         .gap_1p5()
-                        .child(self.avatar(&login, 18., c))
-                        .child(div().text_sm().child(format!("@{login}")))
+                        .child(self.avatar(&login, 16., c))
+                        .child(div().text_xs().child(format!("@{login}")))
                         .when(self.chosen.is_none(), |el| el.child(div().text_xs().text_color(c.muted).child("auto")))
                         .child(Icon::new(IconName::ChevronDown).xsmall().text_color(c.muted)),
                 )
@@ -1781,13 +1783,21 @@ impl GitHubView {
         let branch_menu = {
             let (branches, current, this) = (self.branches.clone(), local.branch.clone(), this.clone());
             Button::new("github-branch")
-                .small()
+                .xsmall()
                 .ghost()
                 .child(
                     h_flex()
-                        .gap_1p5()
-                        .child(Icon::new(IconName::GitBranch).small().text_color(c.accent))
-                        .child(div().text_sm().max_w(px(220.)).overflow_hidden().text_ellipsis().child(branch_label))
+                        .gap_1()
+                        .child(Icon::new(IconName::GitBranch).xsmall().text_color(c.accent))
+                        .child(
+                            div()
+                                .text_xs()
+                                .max_w(px(if narrow { 120. } else { 220. }))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(branch_label),
+                        )
                         .when(local.dirty > 0, |el| {
                             el.child(
                                 div()
@@ -1826,7 +1836,7 @@ impl GitHubView {
         let ahead = local.ahead;
         let can_push = local.branch.is_some() && (ahead > 0 || local.upstream.is_none());
         let pull = Button::new("github-pull")
-            .small()
+            .xsmall()
             .icon(IconName::ArrowDownToLine)
             .label(if behind > 0 { format!("Pull {behind}") } else { "Pull".into() })
             .map(|b| if behind > 0 { b.primary() } else { b.outline() })
@@ -1839,7 +1849,7 @@ impl GitHubView {
             .on_click(cx.listener(|this, _, _, cx| this.pull(cx)));
         let push = can_push.then(|| {
             Button::new("github-push")
-                .small()
+                .xsmall()
                 .outline()
                 .icon(IconName::ArrowUpFromLine)
                 .label(if ahead > 0 { format!("Push {ahead}") } else { "Publish".into() })
@@ -1857,9 +1867,10 @@ impl GitHubView {
                 .id(id)
                 .debug_selector(move || id.into())
                 .test_support()
+                .flex_none()
                 .gap_1p5()
-                .px_3()
-                .py_2()
+                .px_2()
+                .py_1p5()
                 .text_sm()
                 .cursor_pointer()
                 .border_b_2()
@@ -1888,7 +1899,9 @@ impl GitHubView {
         let running = self.runs.iter().filter(|r| r.state.active()).count();
         let tracked_tab = self.tracked_tab_shown(cx);
         let tabs = h_flex()
+            .flex_none()
             .gap_1()
+            .items_center()
             // The picked tab's underline sits on the band's bottom border.
             .mb(px(-1.))
             .child(page_tab("github-page-prs", Page::PullRequests, IconName::GitPullRequest, "Pull requests", open_prs))
@@ -1907,7 +1920,7 @@ impl GitHubView {
                 let this = this.clone();
                 let more =
                     Button::new("github-more")
-                        .small()
+                        .xsmall()
                         .ghost()
                         .icon(IconName::EllipsisVertical)
                         .tooltip("More")
@@ -1917,14 +1930,14 @@ impl GitHubView {
                                 this.update(cx, |v, cx| v.add_other_repo_pr(window, cx))
                             }))
                         });
-                el.child(div().flex_1()).child(div().debug_selector(|| "github-more".into()).child(more))
+                el.child(div().debug_selector(|| "github-more".into()).pb_0p5().child(more))
             });
 
         v_flex()
             .flex_none()
             .px_4()
-            .pt_3()
-            .gap_2()
+            .pt_2()
+            .gap_1()
             .border_b_1()
             .border_color(c.border)
             // The content's rounded top corners, so the tint follows them like the other tabs.
@@ -1936,43 +1949,50 @@ impl GitHubView {
             ))
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap_2()
+                    .items_center()
                     .child(
-                        div()
-                            .size(px(34.))
-                            .flex_none()
-                            .rounded_lg()
-                            .bg(c.fg.opacity(0.08))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(IconName::Github).text_color(c.fg)),
-                    )
-                    .child(
-                        v_flex()
+                        h_flex()
+                            .flex_1()
                             .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(Icon::new(IconName::Github).small().text_color(c.muted))
                             .child(
                                 h_flex()
+                                    .min_w_0()
                                     .gap_1()
-                                    .text_lg()
-                                    .child(div().text_color(c.muted).child(format!("{slug_owner} /")))
-                                    .child(div().font_weight(FontWeight::BOLD).child(slug_repo))
-                                    .when(self.info.private, |el| el.child(pill("Private", c.muted))),
+                                    .text_sm()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_color(c.muted)
+                                            .child(format!("{slug_owner} /")),
+                                    )
+                                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(slug_repo)),
                             )
-                            .children(self.info.description.clone().map(|d| {
-                                div()
-                                    .text_xs()
-                                    .text_color(c.muted)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(d)
-                            })),
+                            .when(self.info.private, |el| el.child(pill("Private", c.muted)))
+                            .when(!narrow, |el| {
+                                el.children(self.info.description.clone().map(|d| {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(c.muted)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(format!("· {d}"))
+                                }))
+                            }),
                     )
-                    .child(div().flex_1())
                     .when_some(busy, |el, busy| {
                         el.child(
                             h_flex()
+                                .flex_none()
                                 .gap_1p5()
                                 .text_xs()
                                 .text_color(c.muted)
@@ -1980,19 +2000,10 @@ impl GitHubView {
                                 .child(busy),
                         )
                     })
-                    .child(account_menu),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(branch_menu)
-                    .when(local.upstream.is_some(), |el| el.child(sync_counts(ahead, behind, c)))
-                    .child(div().flex_1())
-                    .child(pull)
-                    .children(push)
+                    .child(account_menu)
                     .child(
                         Button::new("github-refresh")
-                            .small()
+                            .xsmall()
                             .ghost()
                             .icon(IconName::RefreshCw)
                             .tooltip("Fetch and reload (F5)")
@@ -2002,7 +2013,7 @@ impl GitHubView {
                     .when_some(web, |el, url| {
                         el.child(
                             Button::new("github-open-web")
-                                .small()
+                                .xsmall()
                                 .ghost()
                                 .icon(IconName::ExternalLink)
                                 .tooltip("Open on GitHub")
@@ -2017,15 +2028,15 @@ impl GitHubView {
                         .id("github-flash")
                         .gap_2()
                         .px_3()
-                        .py_1p5()
+                        .py_1()
                         .rounded_lg()
                         .bg(color.opacity(0.12))
                         .border_1()
                         .border_color(color.opacity(0.35))
-                        .text_sm()
+                        .text_xs()
                         .child(
                             Icon::new(if flash.ok { IconName::CircleCheck } else { IconName::CircleAlert })
-                                .small()
+                                .xsmall()
                                 .text_color(color),
                         )
                         .child(div().flex_1().min_w_0().child(flash.text))
@@ -2043,7 +2054,19 @@ impl GitHubView {
                         ),
                 )
             })
-            .child(tabs)
+            .child(
+                h_flex().gap_2().items_center().child(tabs).child(div().flex_1()).child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1p5()
+                        .pb_0p5()
+                        .items_center()
+                        .child(branch_menu)
+                        .when(local.upstream.is_some(), |el| el.child(sync_counts(ahead, behind, narrow, c)))
+                        .child(pull)
+                        .children(push),
+                ),
+            )
     }
 
     fn render_list(&self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2246,8 +2269,8 @@ impl GitHubView {
                 .id(id)
                 .test_support()
                 .gap_1p5()
-                .px_3()
-                .py_2()
+                .px_2p5()
+                .py_1p5()
                 .text_sm()
                 .cursor_pointer()
                 .border_b_2()
@@ -2270,7 +2293,7 @@ impl GitHubView {
         let conversation_count = detail.timeline.len() + threads.len();
         let tabs = h_flex()
             .flex_wrap()
-            .px_5()
+            .px_4()
             .gap_1()
             .border_b_1()
             .border_color(c.border)
@@ -2336,7 +2359,7 @@ impl GitHubView {
             .child(
                 h_flex()
                     .gap_1()
-                    .text_sm()
+                    .text_xs()
                     .child(div().text_color(c.green).child(format!("+{}", pr.additions)))
                     .child(div().text_color(c.red).child(format!("−{}", pr.deletions)))
                     .child(diff_blocks(pr.additions, pr.deletions, c)),
@@ -2344,34 +2367,26 @@ impl GitHubView {
 
         let url = pr.url.clone();
         let back = self.back_to_list(cx);
+        let title_text = format!("{} #{}", pr.title, pr.number);
+        let title = StyledText::new(title_text.clone()).with_highlights([(
+            pr.title.len()..title_text.len(),
+            HighlightStyle { color: Some(c.muted), font_weight: Some(FontWeight::NORMAL), ..Default::default() },
+        )]);
         let header = v_flex()
-            .px_5()
-            .pt_4()
-            .pb_3()
-            .gap_2()
-            .when_some(back, |el, back| el.child(h_flex().ml(px(-10.)).child(back)))
+            .px_4()
+            .pt_2p5()
+            .pb_1p5()
+            .gap_1p5()
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap_2()
                     .items_start()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(pr.title.clone())
-                            .child(
-                                div()
-                                    .text_color(c.muted)
-                                    .font_weight(FontWeight::NORMAL)
-                                    .child(format!(" #{}", pr.number)),
-                            ),
-                    )
+                    .when_some(back, |el, back| el.child(div().ml(px(-6.)).child(back)))
+                    .child(div().flex_1().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).child(title))
                     .when(open, |el| {
                         el.child(
                             Button::new("github-checkout")
-                                .small()
+                                .xsmall()
                                 .map(|b| if checked_out { b.ghost() } else { b.outline() })
                                 .icon(if checked_out { IconName::Check } else { IconName::GitBranch })
                                 .label(if checked_out { "Checked out" } else { "Check out" })
@@ -2382,7 +2397,7 @@ impl GitHubView {
                     })
                     .child(
                         Button::new("github-pr-web")
-                            .small()
+                            .xsmall()
                             .ghost()
                             .icon(IconName::ExternalLink)
                             .tooltip("Open on GitHub")
@@ -2391,34 +2406,35 @@ impl GitHubView {
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_1p5()
                     .flex_wrap()
-                    .text_sm()
+                    .text_xs()
                     .text_color(c.muted)
                     .child(
                         h_flex()
-                            .gap_1p5()
-                            .px_2p5()
-                            .py_1()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
                             .rounded_full()
                             .bg(color)
                             .text_color(c.bg)
                             .font_weight(FontWeight::MEDIUM)
-                            .child(Icon::new(icon).small())
+                            .child(Icon::new(icon).xsmall())
                             .child(pr.state.label()),
                     )
-                    .child(self.avatar(&pr.author, 18., c))
+                    .child(self.avatar(&pr.author, 16., c))
                     .child(div().text_color(c.fg).font_weight(FontWeight::MEDIUM).child(pr.author.clone()))
-                    .child(if pr.state == PrState::Merged { "merged" } else { "wants to merge" })
+                    .child("·")
+                    .child(branch_chip(&pr.head, c))
+                    .child("→")
+                    .child(branch_chip(&pr.base, c))
+                    .child("·")
                     .child(format!(
-                        "{} commit{} into",
+                        "{} commit{}",
                         detail.commits.len(),
                         if detail.commits.len() == 1 { "" } else { "s" }
                     ))
-                    .child(branch_chip(&pr.base, c))
-                    .child("from")
-                    .child(branch_chip(&pr.head, c))
-                    .child(format!("· opened {}", github::ago(&detail.created_at, now))),
+                    .child(format!("· {}", github::ago(&detail.created_at, now))),
             );
 
         let body = match self.section {
@@ -2537,9 +2553,9 @@ impl GitHubView {
         div().id("github-conversation").size_full().overflow_y_scroll().child(
             v_flex()
                 .max_w(px(920.))
-                .px_5()
-                .py_4()
-                .gap_4()
+                .px_4()
+                .py_3()
+                .gap_3()
                 .child(description)
                 .children(timeline)
                 .child(self.render_merge_box(detail, c, cx))
@@ -3684,7 +3700,7 @@ impl GitHubView {
     fn render_commits(&self, detail: &PrDetail, c: &Colors) -> impl IntoElement {
         let now = chrono::Utc::now();
         let url = detail.pr.url.clone();
-        div().id("github-commits").size_full().overflow_y_scroll().child(v_flex().max_w(px(920.)).px_5().py_4().child(
+        div().id("github-commits").size_full().overflow_y_scroll().child(v_flex().max_w(px(920.)).px_4().py_3().child(
             v_flex().rounded_lg().border_1().border_color(c.border).overflow_hidden().children(
                 detail.commits.iter().enumerate().map(|(ix, commit)| {
                     let link = format!("{url}/commits/{}", commit.sha);
@@ -3901,39 +3917,31 @@ impl GitHubView {
         let end = if run.state.active() { "" } else { run.updated_at.as_str() };
         let action = |id: &'static str, icon: IconName, label: &'static str| {
             Button::new(id)
-                .small()
+                .xsmall()
                 .outline()
                 .icon(icon)
                 .label(label)
                 .disabled(busy || !can_push)
                 .when(!can_push, |b| b.tooltip(no_push))
         };
+        let title_text = format!("{} {} #{}", run.title, run.workflow, run.number);
+        let title = StyledText::new(title_text.clone()).with_highlights([(
+            run.title.len()..title_text.len(),
+            HighlightStyle { color: Some(c.muted), font_weight: Some(FontWeight::NORMAL), ..Default::default() },
+        )]);
         let header = v_flex()
-            .px_5()
-            .pt_4()
-            .pb_3()
-            .gap_2()
+            .px_4()
+            .pt_2p5()
+            .pb_2()
+            .gap_1p5()
             .border_b_1()
             .border_color(c.border)
-            .when_some(back, |el, back| el.child(h_flex().ml(px(-10.)).child(back)))
             .child(
                 h_flex()
                     .gap_2()
                     .items_start()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(run.title.clone())
-                            .child(
-                                div()
-                                    .text_color(c.muted)
-                                    .font_weight(FontWeight::NORMAL)
-                                    .child(format!(" {} #{}", run.workflow, run.number)),
-                            ),
-                    )
+                    .when_some(back, |el, back| el.child(div().ml(px(-6.)).child(back)))
+                    .child(div().flex_1().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).child(title))
                     .when(run.state.active(), |el| {
                         el.child(
                             action("github-run-cancel", IconName::CircleStop, "Cancel")
@@ -3954,7 +3962,7 @@ impl GitHubView {
                     })
                     .child(
                         Button::new("github-run-web")
-                            .small()
+                            .xsmall()
                             .ghost()
                             .icon(IconName::ExternalLink)
                             .tooltip("Open on GitHub")
@@ -3963,26 +3971,26 @@ impl GitHubView {
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_1p5()
                     .flex_wrap()
-                    .text_sm()
+                    .text_xs()
                     .text_color(c.muted)
                     .child(
                         h_flex()
-                            .gap_1p5()
-                            .px_2p5()
-                            .py_1()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
                             .rounded_full()
                             .bg(tone)
                             .text_color(c.bg)
                             .font_weight(FontWeight::MEDIUM)
-                            .child(run_look(run.state, c).1.small())
+                            .child(run_look(run.state, c).1.xsmall())
                             .child(run.state.label()),
                     )
                     .child(github::title_case(&run.event))
                     .when(!run.branch.is_empty(), |el| el.child("on").child(branch_chip(&run.branch, c)))
-                    .child("by")
-                    .child(self.avatar(&run.actor, 18., c))
+                    .child("·")
+                    .child(self.avatar(&run.actor, 16., c))
                     .child(div().text_color(c.fg).font_weight(FontWeight::MEDIUM).child(run.actor.clone()))
                     .child(
                         div()
@@ -3993,12 +4001,8 @@ impl GitHubView {
                             .font_family(c.mono.clone())
                             .child(run.sha.chars().take(7).collect::<String>()),
                     )
-                    .child(format!("· started {}", github::ago(&run.started_at, now)))
-                    .child(format!(
-                        "· {} {}",
-                        if run.state.active() { "running for" } else { "took" },
-                        github::duration(&run.started_at, end, now)
-                    ))
+                    .child(format!("· {}", github::ago(&run.started_at, now)))
+                    .child(format!("· {}", github::duration(&run.started_at, end, now)))
                     .when(run.attempt > 1, |el| el.child(pill(&format!("Attempt {}", run.attempt), c.muted))),
             );
 
@@ -4010,8 +4014,8 @@ impl GitHubView {
             }
             Some(jobs) => v_flex()
                 .max_w(px(920.))
-                .px_5()
-                .py_4()
+                .px_4()
+                .py_3()
                 .gap_3()
                 .children(jobs.iter().map(|job| self.render_job(job, now, c, cx)))
                 .into_any_element(),
@@ -4478,11 +4482,13 @@ fn step_in(ids: impl Iterator<Item = u64>, at: Option<u64>, step: isize) -> Opti
 }
 
 /// How far the branch is from its upstream: `↓ 3  ↑ 1`, or a check when level.
-fn sync_counts(ahead: u64, behind: u64, c: &Colors) -> Div {
+fn sync_counts(ahead: u64, behind: u64, compact: bool, c: &Colors) -> Div {
     let level = ahead == 0 && behind == 0;
-    h_flex().gap_2().px_2().py_0p5().rounded_full().bg(c.card).text_xs().map(|el| {
+    h_flex().gap_1p5().px_1p5().py_0p5().rounded_full().bg(c.card).text_xs().map(|el| {
         if level {
-            el.text_color(c.green).child(Icon::new(IconName::Check).xsmall()).child("Up to date")
+            el.text_color(c.green)
+                .child(Icon::new(IconName::Check).xsmall())
+                .when(!compact, |el| el.child("Up to date"))
         } else {
             el.when(behind > 0, |el| el.child(div().text_color(c.yellow).child(format!("↓ {behind}"))))
                 .when(ahead > 0, |el| el.child(div().text_color(c.accent).child(format!("↑ {ahead}"))))
