@@ -251,6 +251,52 @@ pub enum ThreadAction {
 
 impl EventEmitter<ThreadAction> for ThreadView {}
 
+/// Rich-text style for a user message bubble filled with the app's accent (`theme.primary`).
+///
+/// `gpui_base::TextView`'s built-in `inherit_text_color` only adapts links, selection, code,
+/// quotes and borders when the bubble's ink is inverted in lightness from `theme.foreground`.
+/// When the accent's readable ink matches the page's polarity (white text on a dark-theme blue
+/// accent, or black text on a light-theme yellow accent), `theme.link` and `theme.selection`
+/// are both the accent itself and would vanish on the bubble. Deriving every role from
+/// `theme.primary_foreground` keeps all Markdown readable on every accent in light and dark themes.
+fn user_bubble_text_style(theme: &gpui_kit::component::Theme) -> gpui_kit::base::TextViewStyle {
+    let fg = theme.primary_foreground;
+    let code_bg = fg.opacity(0.12);
+    let radius = theme.semantic_tokens().radius.md;
+    let mut rounded = StyleRefinement::default();
+    rounded.corner_radii.top_left = Some(radius.into());
+    rounded.corner_radii.top_right = Some(radius.into());
+    rounded.corner_radii.bottom_left = Some(radius.into());
+    rounded.corner_radii.bottom_right = Some(radius.into());
+    let table = rounded.clone().bg(transparent_black());
+    let table_head = StyleRefinement::default().bg(code_bg).text_color(fg);
+    // `is_dark` describes the surface behind this text: light ink means a dark accent fill.
+    let dark_surface = fg.l > 0.5;
+    gpui_kit::base::TextViewStyle::default()
+        .with_foreground(fg)
+        .with_muted_foreground(fg.opacity(0.7))
+        .with_link(fg)
+        .with_selection(fg.opacity(0.25))
+        .with_code_background(code_bg)
+        .with_border(fg.opacity(0.2))
+        .with_code_block(rounded)
+        .with_table(table)
+        .with_table_head(table_head)
+        .with_table_row_hover(fg.opacity(0.08))
+        .with_inline_code(HighlightStyle { background_color: Some(code_bg), ..Default::default() })
+        .with_dark(dark_surface)
+}
+
+type CodeBlockHighlighter =
+    dyn Fn(&gpui_kit::base::text::CodeBlock) -> Vec<(std::ops::Range<usize>, HighlightStyle)> + Send + Sync;
+
+/// A shared no-op syntax highlighter for fenced code blocks inside an accent-filled user bubble,
+/// where page-theme syntax colours can clash or vanish. Sharing one `Arc` avoids per-frame reflows.
+fn no_code_highlight() -> Arc<CodeBlockHighlighter> {
+    static NONE: std::sync::OnceLock<Arc<CodeBlockHighlighter>> = std::sync::OnceLock::new();
+    NONE.get_or_init(|| Arc::new(|_| Vec::new())).clone()
+}
+
 /// The buttons in the corner of a reply's code block: Copy, and on a shell block, Run in
 /// terminal, which opens a terminal with the command typed but not run.
 fn code_block_buttons(block: &gpui_kit::base::text::CodeBlock, thread: WeakEntity<ThreadView>) -> AnyElement {
@@ -3570,7 +3616,8 @@ impl ThreadView {
                         .px_3()
                         .py_2()
                         .rounded_lg()
-                        .bg(secondary)
+                        .bg(accent)
+                        .text_color(accent_fg)
                         .when(!images.is_empty(), |el| {
                             el.child(h_flex().flex_wrap().gap_2().children(images.iter().map(|image| {
                                 // A fixed height lets the width follow the picture, so tall ones
@@ -3578,7 +3625,12 @@ impl ThreadView {
                                 gpui_kit::img(image.clone()).h(px(160.)).max_w(px(280.)).rounded_md()
                             })))
                         })
-                        .child(TextView::new(body).selectable(true)),
+                        .child(
+                            gpui_kit::base::TextView::new(body)
+                                .selectable(true)
+                                .style(user_bubble_text_style(theme))
+                                .shared_code_block_highlighter(no_code_highlight()),
+                        ),
                 )
                 .into_any_element(),
             Row::Assistant(row) => {
@@ -7191,5 +7243,59 @@ mod tests {
             );
         });
         assert_ne!(thread.read_with(cx, |t, _| t.status_signature()), before, "edited files update status signature");
+    }
+
+    #[gpui_kit::test]
+    fn user_bubble_text_style_adapts_every_role_to_accent_ink(cx: &mut TestAppContext) {
+        use gpui_kit::component::ActiveTheme as _;
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+
+        // Dark accent with white ink on a dark theme: ink matches page polarity, yet links,
+        // selection and code must still derive from `primary_foreground`, never `primary`.
+        let dark_accent: gpui_kit::Hsla = gpui_kit::rgb(0x3584e4).into();
+        let white: gpui_kit::Hsla = gpui_kit::rgb(0xffffff).into();
+        let black: gpui_kit::Hsla = gpui_kit::rgb(0x000000).into();
+        cx.update(|_, cx| {
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.primary = dark_accent;
+                theme.primary_foreground = white;
+                theme.link = dark_accent;
+                theme.selection = dark_accent.opacity(0.3);
+            });
+            let style = super::user_bubble_text_style(cx.theme());
+            assert_eq!(style.foreground(), white);
+            assert_eq!(style.link(), white);
+            assert_eq!(style.selection(), white.opacity(0.25));
+            assert_eq!(style.muted_foreground(), white.opacity(0.7));
+            assert_eq!(style.code_background(), white.opacity(0.12));
+            assert_eq!(style.inline_code().background_color, Some(white.opacity(0.12)));
+            assert_eq!(style.border(), white.opacity(0.2));
+            assert!(style.is_dark(), "white ink sits on a dark accent fill");
+        });
+
+        // Bright accent with black ink: every derived role flips to dark ink too.
+        let bright_accent: gpui_kit::Hsla = gpui_kit::rgb(0xe9ad0c).into();
+        cx.update(|_, cx| {
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.primary = bright_accent;
+                theme.primary_foreground = black;
+                theme.link = bright_accent;
+                theme.selection = bright_accent.opacity(0.3);
+            });
+            let style = super::user_bubble_text_style(cx.theme());
+            assert_eq!(style.foreground(), black);
+            assert_eq!(style.link(), black);
+            assert_eq!(style.selection(), black.opacity(0.25));
+            assert_eq!(style.muted_foreground(), black.opacity(0.7));
+            assert_eq!(style.code_background(), black.opacity(0.12));
+            assert!(!style.is_dark(), "black ink sits on a light accent fill");
+        });
+
+        // Render a user message with rich Markdown (link, inline code, fenced block) without panicking.
+        thread.update(cx, |t, cx| {
+            t.send("Check [docs](https://example.com), `foo`, and:\n```rust\nlet x = 1;\n```", cx);
+        });
+        cx.update(|window, cx| window.render_frame(cx));
     }
 }
