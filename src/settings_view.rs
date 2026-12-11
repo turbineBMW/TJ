@@ -1402,7 +1402,8 @@ impl SettingsView {
                 .text_color(muted)
                 .child(
                     "The jobs TJ runs in the background, each on a model of your choosing. A call counts against \
-                     the limits of the account it runs on. Antigravity's run in plan mode, and TJ deletes the \
+                     the limits of the account it runs on. Automatic uses Codex on Codex threads and Haiku elsewhere. \
+                     Codex jobs use ephemeral read-only sessions. Antigravity runs in plan mode, and TJ deletes the \
                      conversation each one saves.",
                 )
                 .into_any_element(),
@@ -1413,7 +1414,11 @@ impl SettingsView {
             let control = Button::new(SharedString::from(format!("helper-{}", job.id())))
                 .small()
                 .outline()
-                .label(crate::helper::describe(&current, &options, &accounts))
+                .label(if current == crate::helper::Choice::default() {
+                    "Automatic".to_string()
+                } else {
+                    crate::helper::describe(&current, &options, &accounts)
+                })
                 .icon(IconName::ChevronDown)
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                     let mut menu = menu.scrollable(true).max_h(px(360.));
@@ -1428,15 +1433,19 @@ impl SettingsView {
                         }
                         let (view, choice) = (view.clone(), option.choice.clone());
                         menu = menu.item(
-                            PopupMenuItem::new(option.name.clone()).checked(option.choice == current).on_click(
-                                move |_, _, cx| {
-                                    let choice = choice.clone();
-                                    let _ = view.update(cx, |v, cx| {
-                                        v.pick(RowKind::Helper(ix), cx);
-                                        v.change(cx, |s| s.set_helper(job, choice));
-                                    });
-                                },
-                            ),
+                            PopupMenuItem::new(if option.choice == crate::helper::Choice::default() {
+                                "Automatic".to_string()
+                            } else {
+                                option.name.clone()
+                            })
+                            .checked(option.choice == current)
+                            .on_click(move |_, _, cx| {
+                                let choice = choice.clone();
+                                let _ = view.update(cx, |v, cx| {
+                                    v.pick(RowKind::Helper(ix), cx);
+                                    v.change(cx, |s| s.set_helper(job, choice));
+                                });
+                            }),
                         );
                     }
                     menu

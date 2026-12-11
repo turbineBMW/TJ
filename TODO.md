@@ -10,7 +10,8 @@ What's missing or rough, roughly in priority order. ROADMAP.md has the direction
 - [x] **Attachments and `@file` mentions** in the prompt box: an `@` file picker with chips, and images pasted, dropped or picked.
 - [x] **Account-switch handoff** sends a summary for long conversations (word for word when short), and survives a restart.
 - [x] **Antigravity** through an ACP client (`src/agent/acp.rs`).
-- [ ] **Other agent backends** (Codex, pi, Gemini CLI): ACP agents can reuse `src/agent/acp.rs`.
+- [x] **Codex** through `codex-acp`, including reasoning effort, permissions, resume, usage and helper jobs.
+- [ ] **Other agent backends** (pi, Gemini CLI): ACP agents can reuse `src/agent/acp.rs`.
 
 ## Keyboard
 

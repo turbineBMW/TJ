@@ -2,7 +2,7 @@
 //!
 //! A backend runs one agent session and reports what happens as [`AgentEvent`]s on a
 //! channel; the UI drives it through [`AgentSession`]. The backends are Claude Code
-//! ([`claude`]) and agents that speak ACP, Antigravity so far ([`acp`]); [`ScriptedAgent`]
+//! ([`claude`]) and agents that speak ACP, Codex and Antigravity ([`acp`]); [`ScriptedAgent`]
 //! replays canned events for demos and tests.
 
 pub mod acp;
@@ -17,7 +17,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Which coding agent runs a thread. Claude and Antigravity have backends; the others are
+/// Which coding agent runs a thread. Claude, Codex and Antigravity have backends; the others are
 /// the agents T3 Code supports, listed so a thread can name one (and show its mark) once TJ
 /// grows a backend for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -37,6 +37,10 @@ pub enum AgentKind {
 }
 
 impl AgentKind {
+    pub fn supports_usage_refresh(self) -> bool {
+        matches!(self, Self::Claude | Self::Antigravity | Self::Codex)
+    }
+
     #[cfg(test)]
     pub const ALL: [AgentKind; 10] = [
         Self::Claude,
@@ -127,6 +131,15 @@ impl ModeChoice {
     pub fn defaults(agent: AgentKind) -> Vec<Self> {
         match agent {
             AgentKind::Antigravity => acp::antigravity_modes(),
+            AgentKind::Codex => acp::mode_choices(
+                &serde_json::json!({"availableModes": [
+                    {"id":"read-only","name":"Read only"},
+                    {"id":"workspace-write","name":"Workspace write"},
+                    {"id":"agent","name":"Auto review"},
+                    {"id":"full-access","name":"Full access"}
+                ]}),
+                agent.label(),
+            ),
             _ => PermissionMode::ALL
                 .into_iter()
                 .map(|mode| Self { mode, name: mode.label().into(), description: String::new() })
