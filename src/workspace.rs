@@ -91,6 +91,8 @@ gpui_kit::actions!(
         ToggleStatus,
         NextProject,
         PreviousProject,
+        NextThread,
+        PreviousThread,
         AddProject,
         NewThread,
         OpenSwitcher,
@@ -2560,6 +2562,30 @@ impl Workspace {
         self.open_project(&id, window, cx);
     }
 
+    /// Show the next (`step` 1) or previous (-1) thread listed in the sidebar for the active
+    /// project, wrapping round.
+    fn step_thread(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.active_project() else { return };
+        let (shown, _) = store::split_threads(&project.threads, |t| self.pinned(t, cx));
+        let count = shown.len() as isize;
+        if count == 0 {
+            return;
+        }
+        let current = self.active.as_deref().and_then(|id| shown.iter().position(|t| t.id == id)).map(|ix| ix as isize);
+        let next = match current {
+            Some(ix) => (ix + step).rem_euclid(count),
+            None if step >= 0 => 0,
+            None => count - 1,
+        };
+        let id = shown[next as usize].id.clone();
+        if self.active.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        let project_id = project.id.clone();
+        self.scroll_to_project(&project_id);
+        self.open_thread(&id, window, cx);
+    }
+
     /// A new thread in the project on show: its start screen, with the prompt box focused.
     fn new_thread_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project =
@@ -3908,6 +3934,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleStatus, window, cx| this.toggle_status(window, cx)))
             .on_action(cx.listener(|this, _: &NextProject, window, cx| this.step_project(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousProject, window, cx| this.step_project(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &NextThread, window, cx| this.step_thread(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousThread, window, cx| this.step_thread(-1, window, cx)))
             .on_action(cx.listener(|this, _: &AddProject, window, cx| this.add_project_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| this.new_thread_here(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| this.open_switcher(window, cx)))
@@ -5686,6 +5714,77 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn ctrl_alt_j_and_k_cycle_sidebar_threads_in_the_active_project(cx: &mut TestAppContext) {
+        let (window, workspace, _, _) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (first, second) = two_projects(&workspace, cx);
+        // Add a thread in the second project so we verify cycling never crosses projects.
+        workspace.update(cx, |w, _| {
+            w.state.new_thread(&second);
+        });
+        // Add enough threads to push the oldest past SIDEBAR_THREADS (5) into history, plus one archived.
+        let (shown_ids, archived_id, history_id, pinned_history_id) = workspace.update(cx, |w, _| {
+            let oldest = w.state.project(&first).unwrap().threads[0].id.clone();
+            let pinned_old = w.state.new_thread(&first).unwrap();
+            let archived = w.state.new_thread(&first).unwrap();
+            w.state.thread_mut(&archived).unwrap().archived = true;
+            for _ in 0..crate::store::SIDEBAR_THREADS {
+                w.state.new_thread(&first);
+            }
+            // Mark the older thread unseen so the sidebar pins it after the first five.
+            w.state.thread_mut(&pinned_old).unwrap().unseen = Some(crate::attention::Attention {
+                kind: crate::attention::AttentionKind::Finished,
+                detail: String::new(),
+                at: 0,
+            });
+            let shown: Vec<String> = w
+                .state
+                .project(&first)
+                .unwrap()
+                .threads
+                .iter()
+                .filter(|t| !t.archived)
+                .take(crate::store::SIDEBAR_THREADS)
+                .map(|t| t.id.clone())
+                .collect();
+            (shown, archived, oldest, pinned_old)
+        });
+        workspace.update_in(cx, |w, window, cx| w.open_thread(&shown_ids[0], window, cx));
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // Sidebar order: the 5 newest unarchived threads, then the pinned unseen thread.
+        let mut expected = shown_ids.clone();
+        expected.push(pinned_history_id.clone());
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(expected[0].clone()));
+
+        for id in &expected[1..] {
+            cx.simulate_keystrokes("ctrl-alt-j");
+            cx.update(|window, cx| window.render_frame(cx));
+            assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(id.clone()));
+            assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "stays in the same project");
+        }
+        // Opening the pinned unseen thread cleared its unseen mark; wrapping forward goes back to the top.
+        assert_eq!(
+            workspace.read_with(cx, |w, _| w.state.thread(&pinned_history_id).unwrap().1.unseen.clone()),
+            None,
+            "cycling onto a thread marks it seen"
+        );
+        cx.simulate_keystrokes("ctrl-alt-j");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(shown_ids[0].clone()));
+        assert_ne!(workspace.read_with(cx, |w, _| w.active.as_deref().map(str::to_string)), Some(archived_id));
+        assert_ne!(workspace.read_with(cx, |w, _| w.active.as_deref().map(str::to_string)), Some(history_id));
+
+        // Now that the older thread is seen and no longer active, it's back in history, so K wraps to shown_ids[4].
+        cx.simulate_keystrokes("ctrl-alt-k");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(shown_ids[4].clone()));
+        cx.simulate_keystrokes("ctrl-alt-k");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(shown_ids[3].clone()));
+    }
+
+    #[gpui_kit::test]
     fn stepping_between_projects_scrolls_the_active_project_into_view(cx: &mut TestAppContext) {
         let (window, workspace, _, _) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
@@ -5831,17 +5930,17 @@ mod tests {
         cx.update(|window, cx| window.render_frame(cx));
         workspace.update(cx, |w, cx| {
             w.update_settings(cx, |s| {
-                crate::keybindings::assign(&mut s.keybindings, "next_project", "ctrl-alt-j");
+                crate::keybindings::assign(&mut s.keybindings, "next_project", "ctrl-alt-y");
             })
         });
         cx.simulate_keystrokes("ctrl-alt-n");
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "the old key does nothing now");
-        cx.simulate_keystrokes("ctrl-alt-j");
+        cx.simulate_keystrokes("ctrl-alt-y");
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "the new one moves on");
         let saved = crate::settings::Settings::load(&paths);
-        assert_eq!(saved.keybindings.get("next_project"), Some(&vec!["ctrl-alt-j".to_string()]));
+        assert_eq!(saved.keybindings.get("next_project"), Some(&vec!["ctrl-alt-y".to_string()]));
         let tip = cx.update(|_, cx| crate::keybindings::tooltip("Next", "next_project", cx));
-        assert_eq!(tip, "Next (Ctrl+Alt+J)");
+        assert_eq!(tip, "Next (Ctrl+Alt+Y)");
     }
 
     #[gpui_kit::test]
@@ -5883,10 +5982,10 @@ mod tests {
             Some("next_project"),
             "a key without Ctrl or Alt is refused"
         );
-        cx.simulate_keystrokes("ctrl-alt-k");
+        cx.simulate_keystrokes("ctrl-alt-z");
         assert_eq!(view.read_with(cx, |v, _| v.recording()), None);
         let saved = crate::settings::Settings::load(&paths);
-        assert_eq!(saved.keybindings.get("next_project"), Some(&vec!["ctrl-alt-k".to_string()]));
+        assert_eq!(saved.keybindings.get("next_project"), Some(&vec!["ctrl-alt-z".to_string()]));
         assert!(
             cx.update(gpui_kit::component::WindowExt::has_active_dialog),
             "the key went to the recorder, not the app"
