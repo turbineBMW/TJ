@@ -221,6 +221,7 @@ pub struct Workspace {
     /// The models `agy models` lists, for the Models tab (empty without `agy`).
     agy_models: Option<Vec<crate::agent::ModelChoice>>,
     agy_models_loading: bool,
+    codex_models_requested: bool,
     models_loading: std::collections::HashSet<String>,
     /// Per account and project folder: the slash commands `claude` accepts there (loaded once,
     /// in the background; a project's own commands and skills are part of it).
@@ -350,6 +351,7 @@ impl Workspace {
             models: HashMap::new(),
             agy_models: None,
             agy_models_loading: false,
+            codex_models_requested: false,
             models_loading: Default::default(),
             commands: Default::default(),
             commands_loading: Default::default(),
@@ -700,13 +702,17 @@ impl Workspace {
             });
             let backend = match self.scripted.take() {
                 Some(events) => Backend::Scripted(events),
-                None if agent == AgentKind::Antigravity => Backend::Acp(AcpOptions {
+                None if matches!(agent, AgentKind::Codex | AgentKind::Antigravity) => Backend::Acp(AcpOptions {
                     model: model_choice,
                     effort,
                     permission_mode: mode,
                     eighty_twenty,
                     notes,
-                    ..AcpOptions::antigravity(project.path.clone())
+                    ..if agent == AgentKind::Codex {
+                        AcpOptions::codex(project.path.clone())
+                    } else {
+                        AcpOptions::antigravity(project.path.clone())
+                    }
                 }),
                 None => Backend::Claude(SessionOptions {
                     cwd: project.path.clone(),
@@ -770,8 +776,12 @@ impl Workspace {
                     }
                 },
             ));
-            self.load_models(&account.id, cx);
-            self.load_commands(&account.id, &project_path, cx);
+            if agent == AgentKind::Codex {
+                self.load_codex_models(&project_path, cx);
+            } else if claude {
+                self.load_models(&account.id, cx);
+                self.load_commands(&account.id, &project_path, cx);
+            }
             self.threads.insert(thread_id.to_string(), thread);
             self.refresh_menus(cx);
         }
@@ -809,9 +819,46 @@ impl Workspace {
         .detach();
     }
 
-    /// List every model the Models tab offers: each Claude account's, and Antigravity's when
-    /// `agy` is installed. Each list is asked for once.
+    fn load_codex_models(&mut self, cwd: &Path, cx: &mut Context<Self>) {
+        if self.no_summaries || self.codex_models_requested || !crate::agent::acp::on_path("codex-acp") {
+            return;
+        }
+        self.codex_models_requested = true;
+        let cwd = cwd.to_owned();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::agent::acp::codex_models(&cwd) }).await;
+            let _ = this.update(cx, |this: &mut Workspace, cx| {
+                match result {
+                    Ok(mut models) => {
+                        // Sessionless lookup omits efforts for non-default models.
+                        if let Some(previous) = this.state.agent_models.get(&AgentKind::Codex) {
+                            for model in &mut models {
+                                if model.efforts.is_empty()
+                                    && let Some(saved) = previous.iter().find(|m| m.value == model.value)
+                                {
+                                    model.efforts.clone_from(&saved.efforts);
+                                }
+                            }
+                        }
+                        this.state.agent_models.insert(AgentKind::Codex, models);
+                        this.save();
+                        this.refresh_menus(cx);
+                    }
+                    Err(err) => {
+                        this.codex_models_requested = false;
+                        eprintln!("tj: could not list Codex models: {err:#}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Populate the Models settings tab from installed agents.
     fn load_helper_models(&mut self, cx: &mut Context<Self>) {
+        let cwd = self.active_project().map(|p| p.path.clone()).unwrap_or_else(std::env::temp_dir);
+        self.load_codex_models(&cwd, cx);
         let ids: Vec<String> = self.accounts.accounts.iter().map(|a| a.id.clone()).collect();
         for id in ids {
             self.load_models(&id, cx);
@@ -841,7 +888,13 @@ impl Workspace {
     /// What a background job's menu in the Models tab offers.
     pub(crate) fn helper_options(&self) -> Vec<crate::helper::MenuOption> {
         let models = |id: &str| self.models.get(id).cloned().unwrap_or_else(crate::agent::ModelChoice::fallback);
-        crate::helper::options(&self.account_names(), &self.accounts.default, &models, self.agy_models.as_deref())
+        crate::helper::options(
+            &self.account_names(),
+            &self.accounts.default,
+            &models,
+            self.agy_models.as_deref(),
+            self.state.agent_models.get(&AgentKind::Codex).map(Vec::as_slice),
+        )
     }
 
     /// Each account's id and name.
@@ -1814,7 +1867,7 @@ impl Workspace {
             let t = thread.read(cx);
             (t.agent_kind, t.account_id.clone(), t.usage_key())
         };
-        if !matches!(agent, AgentKind::Claude | AgentKind::Antigravity) {
+        if !agent.supports_usage_refresh() {
             return;
         }
         if crate::accounts::blocked_reason(cx, agent).is_some() {
@@ -1854,22 +1907,26 @@ impl Workspace {
         if !crate::usage::Usage::start_refresh(cx, &usage_key) {
             return;
         }
+        if matches!(agent, AgentKind::Claude | AgentKind::Codex) {
+            // Reuse a live session on this account rather than spawning another process.
+            let reused = self.threads.values().any(|t| {
+                let t = t.read(cx);
+                t.agent_kind == agent
+                    && (agent == AgentKind::Codex || t.account_id == account_id)
+                    && t.request_live_usage()
+            });
+            if reused {
+                let key = usage_key.clone();
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(LIVE_USAGE_TIMEOUT).await;
+                    cx.update(|cx| crate::usage::Usage::finish_refresh(cx, &key));
+                })
+                .detach();
+                return;
+            }
+        }
         match agent {
             AgentKind::Claude => {
-                // Reuse a live Claude session on this account rather than spawning another process.
-                let reused = self.threads.values().any(|t| {
-                    let t = t.read(cx);
-                    t.agent_kind == AgentKind::Claude && t.account_id == account_id && t.request_live_usage()
-                });
-                if reused {
-                    let key = usage_key.clone();
-                    cx.spawn(async move |_, cx| {
-                        cx.background_executor().timer(LIVE_USAGE_TIMEOUT).await;
-                        cx.update(|cx| crate::usage::Usage::finish_refresh(cx, &key));
-                    })
-                    .detach();
-                    return;
-                }
                 let config_dir = self.accounts.get(&account_id).and_then(|a| a.config_path(&self.home));
                 cx.spawn(async move |this, cx| {
                     let result = cx
@@ -1882,16 +1939,20 @@ impl Workspace {
                 })
                 .detach();
             }
-            AgentKind::Antigravity => {
+            AgentKind::Antigravity | AgentKind::Codex => {
                 let cwd = self.active_project().map(|p| p.path.clone()).unwrap_or_else(std::env::temp_dir);
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            let windows = crate::agent::acp::antigravity_usage(Path::new("agy"), &cwd)?;
+                            let windows = if agent == AgentKind::Codex {
+                                crate::agent::acp::codex_usage(&cwd)?
+                            } else {
+                                crate::agent::acp::antigravity_usage(Path::new("agy"), &cwd)?
+                            };
                             Ok(crate::agent::claude::UsageSnapshot {
                                 plan: None,
-                                windows: (!windows.is_empty()).then_some(windows),
+                                windows: (agent == AgentKind::Codex || !windows.is_empty()).then_some(windows),
                             })
                         })
                         .await;
@@ -2062,6 +2123,7 @@ impl Workspace {
     ) -> Result<(), String> {
         let command = match agent {
             AgentKind::Antigravity => "agy",
+            AgentKind::Codex => "codex login",
             _ => return Err(format!("Sign-in command is not configured for {}.", agent.label())),
         };
         self.send_terminal_command(command, window, cx)
@@ -2581,22 +2643,28 @@ impl Workspace {
         Some(changes)
     }
 
+    fn review_account(&self, cx: &App) -> (AgentKind, Option<PathBuf>) {
+        let Some(thread) = self.active_thread() else { return (AgentKind::Claude, crate::helper::default_dir(cx)) };
+        let t = thread.read(cx);
+        (t.agent_kind, self.accounts.get(&t.account_id).and_then(|account| account.config_path(&self.home)))
+    }
+
+    fn review_summarizer(&self, agent: AgentKind, dir: Option<PathBuf>, cx: &App) -> Summarizer {
+        if self.no_summaries {
+            return Summarizer::Off;
+        }
+        crate::helper::target_if_allowed(crate::helper::Job::Changes, agent, dir, cx)
+            .map_or(Summarizer::Off, Summarizer::Model)
+    }
+
     /// Show the review tab with summaries being written: just `path`, if given, or every file.
     fn open_review(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(changes) = self.project_changes(cx) else { return };
-        let summarizer = if self.no_summaries {
-            Summarizer::Off
-        } else {
-            let config_dir = self
-                .active_thread()
-                .and_then(|t| self.accounts.get(&t.read(cx).account_id).and_then(|a| a.config_path(&self.home)));
-            match crate::helper::target_if_allowed(crate::helper::Job::Changes, config_dir, cx) {
-                Some(target) => Summarizer::Model(target),
-                None => Summarizer::Off,
-            }
-        };
+        let account = self.review_account(cx);
+        let summarizer = self.review_summarizer(account.0, account.1.clone(), cx);
         let requests = self.active_thread().map(|t| t.read(cx).recent_requests(3)).unwrap_or_default();
         changes.update(cx, |c, cx| {
+            c.review_account = account;
             // Focus first, so turning summaries on doesn't start on every file.
             c.set_focus(path, cx);
             c.set_auto_summarize(Some((summarizer, requests)), cx);
@@ -2631,17 +2699,8 @@ impl Workspace {
                 changes
             }
         };
-        let summarizer = if self.no_summaries {
-            Summarizer::Off
-        } else {
-            let config_dir = self
-                .active_thread()
-                .and_then(|t| self.accounts.get(&t.read(cx).account_id).and_then(|a| a.config_path(&self.home)));
-            match crate::helper::target_if_allowed(crate::helper::Job::Changes, config_dir, cx) {
-                Some(target) => Summarizer::Model(target),
-                None => Summarizer::Off,
-            }
-        };
+        let (agent, dir) = self.review_account(cx);
+        let summarizer = self.review_summarizer(agent, dir, cx);
         changes.update(cx, |c, cx| {
             // Focus first, so only this file is summarized.
             c.set_focus(Some(file.path.clone()), cx);
@@ -3807,13 +3866,16 @@ fn initials(name: &str) -> String {
     letters.to_uppercase()
 }
 
-/// The agents a thread can run: Claude, and Antigravity when `agy` is installed. Looked up
+/// Claude and the installed ACP agents. Looked up
 /// once; installing one later needs a restart.
 fn available_agents() -> Vec<AgentKind> {
     static AGENTS: std::sync::OnceLock<Vec<AgentKind>> = std::sync::OnceLock::new();
     AGENTS
         .get_or_init(|| {
             let mut agents = vec![AgentKind::Claude];
+            if crate::agent::acp::on_path("codex-acp") {
+                agents.push(AgentKind::Codex);
+            }
             if crate::agent::acp::on_path("agy") {
                 agents.push(AgentKind::Antigravity);
             }
@@ -4117,6 +4179,35 @@ mod tests {
         let saved = State::load(&paths).unwrap();
         assert_eq!(saved.projects[0].threads.len(), 2);
         assert_eq!(saved.selected_thread, Some(first));
+    }
+
+    #[gpui_kit::test]
+    fn codex_session_model_effort_and_mode_survive_reopening(cx: &mut TestAppContext) {
+        use crate::agent::{AgentKind, PermissionMode};
+        let (window, workspace, paths, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let id = workspace.read_with(cx, |w, _| w.active.clone().unwrap());
+        workspace.update_in(cx, |w, window, cx| w.switch_agent(&id, AgentKind::Codex, window, cx));
+        let thread = workspace.read_with(cx, |w, _| w.threads[&id].clone());
+        thread.update(cx, |t, cx| {
+            t.session_id = Some("codex-test".into());
+            t.set_model_choice(Some("gpt-a".into()), cx);
+            t.set_effort(Some("high".into()), cx);
+            t.set_mode(PermissionMode::AcceptEdits, cx);
+        });
+        workspace.update_in(cx, |w, window, cx| {
+            w.threads.remove(&id);
+            w.state = State::load(&paths).unwrap();
+            w.open_thread(&id, window, cx);
+        });
+        let restored = workspace.read_with(cx, |w, _| w.threads[&id].clone());
+        restored.read_with(cx, |t, _| {
+            assert_eq!(t.agent_kind, AgentKind::Codex);
+            assert_eq!(t.session_id.as_deref(), Some("codex-test"));
+            assert_eq!(t.model_choice.as_deref(), Some("gpt-a"));
+            assert_eq!(t.effort.as_deref(), Some("high"));
+            assert_eq!(t.mode, PermissionMode::AcceptEdits);
+        });
     }
 
     #[gpui_kit::test]
@@ -6254,8 +6345,19 @@ mod tests {
         );
 
         // Claude helper jobs must be refused while Antigravity helpers are still allowed.
-        let claude_helper = cx.update(|_, cx| crate::helper::target_if_allowed(crate::helper::Job::Overview, None, cx));
+        let claude_helper = cx.update(|_, cx| {
+            crate::helper::target_if_allowed(crate::helper::Job::Overview, AgentKind::Claude, None, cx)
+        });
         assert!(claude_helper.is_none(), "Claude helper jobs are blocked");
+        for job in [
+            crate::helper::Job::Overview,
+            crate::helper::Job::Labels,
+            crate::helper::Job::Changes,
+            crate::helper::Job::Commit,
+        ] {
+            let target = cx.update(|_, cx| crate::helper::target_if_allowed(job, AgentKind::Codex, None, cx));
+            assert_eq!(target, Some(crate::helper::Target::Codex { model: "default".into() }));
+        }
         cx.update(|_, cx| {
             let mut settings = crate::settings::Settings::default();
             settings.set_helper(
@@ -6264,7 +6366,9 @@ mod tests {
             );
             cx.set_global(settings);
         });
-        let agy_helper = cx.update(|_, cx| crate::helper::target_if_allowed(crate::helper::Job::Overview, None, cx));
+        let agy_helper = cx.update(|_, cx| {
+            crate::helper::target_if_allowed(crate::helper::Job::Overview, AgentKind::Claude, None, cx)
+        });
         assert!(agy_helper.is_some(), "Antigravity helper jobs still run when Claude is blocked");
 
         // Claude usage probes must be blocked.

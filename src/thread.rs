@@ -409,7 +409,7 @@ pub struct ThreadSetup {
 /// How the thread starts its agent when the first prompt is sent.
 pub enum Backend {
     Claude(SessionOptions),
-    /// An agent that speaks ACP (Antigravity).
+    /// An agent that speaks ACP (Codex or Antigravity).
     Acp(AcpOptions),
     /// Plays back canned events (demos and tests); the events start on the first prompt.
     Scripted(Vec<(std::time::Duration, AgentEvent)>),
@@ -465,9 +465,7 @@ impl Backend {
         }
     }
 
-    /// Where `job` runs for this thread, and in which folder: on the thread's own Claude
-    /// account unless settings pick another (the default account's for other agents). Scripted
-    /// threads run none, and a blocked AI tool runs none.
+    /// Resolve this thread’s helper and workspace. Scripted threads run no helpers.
     fn helper(&self, job: crate::helper::Job, cx: &App) -> Option<(crate::helper::Target, PathBuf)> {
         let (cwd, own) = match self {
             Backend::Claude(options) => (options.cwd.clone(), options.config_dir.clone()),
@@ -477,7 +475,7 @@ impl Backend {
         if !crate::helper::enabled(cx) {
             return None;
         }
-        crate::helper::target_if_allowed(job, own, cx).map(|target| (target, cwd))
+        crate::helper::target_if_allowed(job, self.kind(), own, cx).map(|target| (target, cwd))
     }
 }
 
@@ -2453,15 +2451,19 @@ impl ThreadView {
     }
 
     pub fn set_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
-        // Other agents fix a turn's mode when it starts; only Full access, which TJ does by
-        // approving what's asked, changes a turn under way.
+        // Codex handles its own permissions. Antigravity relies on TJ for Full access.
         if self.agent_kind != AgentKind::Claude
             && self.agent.is_some()
             && self.status != Status::Idle
             && mode != self.mode
         {
             let agent = self.agent_kind.label();
-            let text = if mode == PermissionMode::FullAccess {
+            let text = if self.agent_kind == AgentKind::Codex {
+                format!(
+                    "Requested {}. Codex manages permissions and may still ask for approval.",
+                    self.mode_choice(mode).name
+                )
+            } else if mode == PermissionMode::FullAccess {
                 format!("Full access from now on: TJ approves whatever {agent} asks.")
             } else {
                 format!(
@@ -2480,6 +2482,7 @@ impl ThreadView {
         {
             self.notice(NoticeKind::Error, format!("Could not change mode: {err:#}"), cx);
         }
+        cx.emit(ThreadChanged);
         cx.notify();
     }
 
@@ -2944,7 +2947,9 @@ impl ThreadView {
                     AgentKind::Antigravity => ("agy", crate::agent::acp::TESTED_VERSION),
                     _ => ("claude", claude::TESTED_VERSION),
                 };
-                if let Some(version) = version.filter(|v| !self.version_warned && claude::is_newer(v, tested)) {
+                if let Some(version) = version.filter(|v| {
+                    self.agent_kind != AgentKind::Codex && !self.version_warned && claude::is_newer(v, tested)
+                }) {
                     self.version_warned = true;
                     self.notice(
                         NoticeKind::Warning,

@@ -164,8 +164,10 @@ impl AgentSlot {
                         .child(task.text.clone()),
                 )
         });
-        // Claude writes the overview, on the thread's own account; other agents' threads have none.
-        let written = t.agent_kind == crate::agent::AgentKind::Claude;
+        let written = matches!(
+            t.agent_kind,
+            crate::agent::AgentKind::Claude | crate::agent::AgentKind::Codex | crate::agent::AgentKind::Antigravity
+        );
         let body = v_flex()
             .gap_2()
             .child(field("GOAL", &ov.goal, fg, "No goal established yet"))
@@ -184,7 +186,7 @@ impl AgentSlot {
                     .children(tasks)
                     .when(ov.tasks.is_empty(), |el| el.child(empty("No tasks yet"))),
             );
-        let body = if written { body } else { v_flex().child(empty("Overviews are written for Claude threads only.")) };
+        let body = if written { body } else { v_flex().child(empty("No overview available for this agent.")) };
         let view = view.clone();
         v_flex()
             .id("overview")
@@ -225,8 +227,7 @@ impl AgentSlot {
         let usage_key = t.usage_key();
         let account = crate::usage::Usage::get(cx, &usage_key).cloned().unwrap_or_default();
         let refreshing = crate::usage::Usage::is_refreshing(cx, &usage_key);
-        let can_refresh =
-            matches!(t.agent_kind, crate::agent::AgentKind::Claude | crate::agent::AgentKind::Antigravity);
+        let can_refresh = t.agent_kind.supports_usage_refresh();
         // Before the first turn, the room the model had last time.
         let window =
             t.context_window.or_else(|| t.model_name().and_then(|m| crate::usage::Usage::context_window(cx, &m)));
@@ -387,6 +388,8 @@ impl AgentSlot {
             account.windows.is_empty().then(|| {
                 div().text_xs().text_color(muted).child(if claude {
                     "No usage limits reported yet; they show once Claude starts on this account.".to_string()
+                } else if t.agent_kind == crate::agent::AgentKind::Codex {
+                    if refreshing { "Checking Codex usage…" } else { "No usage limits reported by Codex." }.to_string()
                 } else {
                     format!("No usage limits reported yet; they show once {agent} has started.")
                 })

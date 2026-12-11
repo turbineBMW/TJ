@@ -57,6 +57,24 @@ pub struct AcpOptions {
 }
 
 impl AcpOptions {
+    fn command(&self, path: &std::ffi::OsStr, codex_path: Option<&std::ffi::OsStr>) -> Command {
+        let mut command = Command::new(&self.binary);
+        command.args(&self.args).current_dir(&self.cwd);
+        // Keep the user's launcher (including account wrappers) and its model catalog.
+        // Without a local CLI, codex-acp can still use its bundled Codex.
+        if self.agent == AgentKind::Codex
+            && codex_path.is_none()
+            && let Some(cli) = executable_on_path("codex", path)
+        {
+            command.env("CODEX_PATH", cli);
+        }
+        command
+    }
+
+    pub fn codex(cwd: PathBuf) -> Self {
+        Self { agent: AgentKind::Codex, binary: "codex-acp".into(), args: Vec::new(), ..Self::antigravity(cwd) }
+    }
+
     /// Google's Antigravity CLI, `agy` on `PATH`.
     pub fn antigravity(cwd: PathBuf) -> Self {
         Self {
@@ -97,10 +115,20 @@ impl AcpOptions {
 
 /// Whether `name` is an executable on `PATH`.
 pub fn on_path(name: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+    std::env::var_os("PATH").is_some_and(|path| executable_on_path(name, &path).is_some())
 }
 
-/// The ACP mode a permission mode runs as. There is no "nothing asks" mode, so Full access
+fn executable_on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // The adapter runs in the project directory. Never resolve a relative entry there.
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|file| file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0))
+}
+
+/// The Antigravity mode a permission mode runs as. There is no "nothing asks" mode, so Full access
 /// runs as Auto and TJ approves whatever is still asked.
 pub fn mode_id(mode: PermissionMode) -> &'static str {
     match mode {
@@ -112,7 +140,7 @@ pub fn mode_id(mode: PermissionMode) -> &'static str {
 }
 
 /// The modes a session offers, as TJ's permission modes with the agent's names and
-/// descriptions, then Full access, which TJ adds by approving whatever is still asked.
+/// descriptions. Only Antigravity needs a synthetic Full access option.
 pub fn mode_choices(modes: &Value, label: &str) -> Vec<ModeChoice> {
     let mut choices: Vec<ModeChoice> = modes["availableModes"]
         .as_array()
@@ -128,7 +156,7 @@ pub fn mode_choices(modes: &Value, label: &str) -> Vec<ModeChoice> {
             })
         })
         .collect();
-    if choices.iter().any(|c| c.mode == PermissionMode::Auto) {
+    if label == AgentKind::Antigravity.label() && choices.iter().any(|c| c.mode == PermissionMode::Auto) {
         choices.push(ModeChoice {
             mode: PermissionMode::FullAccess,
             name: PermissionMode::FullAccess.label().into(),
@@ -152,9 +180,10 @@ pub fn antigravity_modes() -> Vec<ModeChoice> {
 
 fn mode_from_id(id: &str) -> Option<PermissionMode> {
     match id {
-        "default" => Some(PermissionMode::Ask),
-        "accept-edits" => Some(PermissionMode::AcceptEdits),
-        "auto" => Some(PermissionMode::Auto),
+        "read-only" | "default" => Some(PermissionMode::Ask),
+        "workspace-write" | "accept-edits" => Some(PermissionMode::AcceptEdits),
+        "agent" | "auto" => Some(PermissionMode::Auto),
+        "full-access" => Some(PermissionMode::FullAccess),
         "plan" => Some(PermissionMode::Plan),
         _ => None,
     }
@@ -174,8 +203,7 @@ struct Inner {
     pending: Mutex<HashMap<u64, Pending>>,
     state: Mutex<State>,
     tx: smol::channel::Sender<AgentEvent>,
-    /// Antigravity's binary and the folder to run its quota command in; other agents have
-    /// no way to report usage limits.
+    /// Antigravity runs a separate quota command. Codex uses the existing ACP connection.
     usage: Option<(PathBuf, PathBuf)>,
     /// A quota check is running; another isn't started meanwhile.
     usage_busy: AtomicBool,
@@ -192,6 +220,7 @@ enum Pending {
 
 #[derive(Default)]
 struct State {
+    quota_supported: bool,
     /// Set once the session exists; until then the UI's calls wait in `queued`.
     session_id: Option<String>,
     queued: Vec<Op>,
@@ -246,14 +275,26 @@ impl AcpSession {
     /// Start the agent and return the session plus the channel its events arrive on. The
     /// session itself is set up in the background; calls made before it's ready wait.
     pub fn spawn(options: &AcpOptions) -> anyhow::Result<(Self, smol::channel::Receiver<AgentEvent>)> {
-        let mut command = Command::new(&options.binary);
-        command
-            .args(&options.args)
-            .current_dir(&options.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let (session, rx) = Self::connect(options)?;
         let label = options.agent.label();
+        {
+            let (inner, options) = (session.inner.clone(), options.clone());
+            std::thread::spawn(move || {
+                if let Err(err) = inner.start(&options) {
+                    inner.emit(AgentEvent::Error(format!("{label} could not start a session: {err}")));
+                    // Nothing works without a session; the thread sees the process end.
+                    let _ = inner.child.lock().unwrap().kill();
+                }
+            });
+        }
+        Ok((session, rx))
+    }
+
+    /// Start just the transport so account checks never open a conversation.
+    fn connect(options: &AcpOptions) -> anyhow::Result<(Self, smol::channel::Receiver<AgentEvent>)> {
+        let mut command =
+            options.command(&std::env::var_os("PATH").unwrap_or_default(), std::env::var_os("CODEX_PATH").as_deref());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().with_context(|| format!("could not start {}", options.binary.display()))?;
         let stdin = child.stdin.take().context("agent stdin")?;
         let stdout = child.stdout.take().context("agent stdout")?;
@@ -267,7 +308,7 @@ impl AcpSession {
             next_id: AtomicU64::new(1),
             pending: Mutex::default(),
             state: Mutex::new(State {
-                full_access: options.permission_mode == PermissionMode::FullAccess,
+                full_access: options.agent != AgentKind::Codex && options.permission_mode == PermissionMode::FullAccess,
                 ..Default::default()
             }),
             tx,
@@ -300,16 +341,6 @@ impl AcpSession {
                 let code = inner.child.lock().unwrap().wait().ok().and_then(|status| status.code());
                 let stderr = stderr_tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
                 inner.emit(AgentEvent::Exited { code, stderr });
-            });
-        }
-        {
-            let (inner, options) = (inner.clone(), options.clone());
-            std::thread::spawn(move || {
-                if let Err(err) = inner.start(&options) {
-                    inner.emit(AgentEvent::Error(format!("{label} could not start a session: {err}")));
-                    // Nothing works without a session; the thread sees the process end.
-                    let _ = inner.child.lock().unwrap().kill();
-                }
             });
         }
         Ok((Self { inner }, rx))
@@ -360,10 +391,8 @@ impl Inner {
         }
     }
 
-    /// Say hello, open (or continue) the session, apply the thread's settings, then send what
-    /// the UI asked for in the meantime.
-    fn start(&self, options: &AcpOptions) -> Result<(), String> {
-        let hello = self.call(
+    fn initialize(&self) -> Result<Value, String> {
+        self.call(
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -374,7 +403,17 @@ impl Inner {
                 },
                 "clientInfo": { "name": "tj", "title": "TJ", "version": env!("CARGO_PKG_VERSION") },
             }),
-        )?;
+        )
+    }
+
+    /// Say hello, open (or continue) the session, apply the thread's settings, then send what
+    /// the UI asked for in the meantime.
+    fn start(self: &Arc<Self>, options: &AcpOptions) -> Result<(), String> {
+        let hello = self.initialize()?;
+        if self.agent == AgentKind::Codex && hello["agentCapabilities"]["quota"].is_object() {
+            self.state.lock().unwrap().quota_supported = true;
+            self.refresh_usage();
+        }
         let version = hello["agentInfo"]["version"].as_str().map(str::to_owned);
         let can_resume = hello["agentCapabilities"]["sessionCapabilities"].get("resume").is_some();
         let label = self.agent.label();
@@ -412,6 +451,25 @@ impl Inner {
         if !catalog.models.is_empty() {
             self.emit(AgentEvent::Models(catalog.choices(label)));
         }
+        let requested_mode = self.wire_mode(options.permission_mode);
+        let needs_mode = reply["modes"]["currentModeId"].as_str().unwrap_or("default") != requested_mode;
+        if needs_mode && self.agent == AgentKind::Codex {
+            self.call("session/set_mode", json!({"sessionId": session_id, "modeId": requested_mode}))?;
+        }
+        // Wait for Codex to apply the model before its effort, and both before the
+        // first prompt. A rejected setting must not silently run on another model.
+        if self.agent == AgentKind::Codex {
+            for (key, value) in [("model", &options.model), (CODEX_EFFORT, &options.effort)] {
+                if let Some(value) = value
+                    && catalog.config.contains(key)
+                {
+                    self.call(
+                        "session/set_config_option",
+                        json!({"sessionId":session_id,"configId":key,"value":value}),
+                    )?;
+                }
+            }
+        }
         let modes = mode_choices(&reply["modes"], label);
         if !modes.is_empty() {
             self.emit(AgentEvent::Modes(modes));
@@ -427,15 +485,15 @@ impl Inner {
         state.default_model = catalog.current_model.clone();
         state.default_effort = catalog.current_effort.clone();
         let mut ops = Vec::new();
-        if mode_id(options.permission_mode) != reply["modes"]["currentModeId"].as_str().unwrap_or("default") {
+        if needs_mode && self.agent != AgentKind::Codex {
             ops.push(Op::Mode(options.permission_mode));
         } else {
-            state.mode = Some(mode_id(options.permission_mode));
+            state.mode = Some(self.wire_mode(options.permission_mode));
         }
-        if options.model.is_some() {
+        if options.model.is_some() && !(self.agent == AgentKind::Codex && state.config.contains("model")) {
             ops.push(Op::Model(options.model.clone()));
         }
-        if options.effort.is_some() {
+        if options.effort.is_some() && !(self.agent == AgentKind::Codex && state.config.contains(CODEX_EFFORT)) {
             ops.push(Op::Effort(options.effort.clone()));
         }
         ops.append(&mut state.queued);
@@ -480,11 +538,11 @@ impl Inner {
                 self.notify("session/cancel", json!({ "sessionId": session }))
             }
             Op::Mode(mode) => {
-                state.full_access = mode == PermissionMode::FullAccess;
-                state.mode = Some(mode_id(mode));
+                state.full_access = self.agent != AgentKind::Codex && mode == PermissionMode::FullAccess;
+                state.mode = Some(self.wire_mode(mode));
                 self.request(
                     "session/set_mode",
-                    json!({ "sessionId": session, "modeId": mode_id(mode) }),
+                    json!({ "sessionId": session, "modeId": self.wire_mode(mode) }),
                     Pending::Report("change mode"),
                 )
             }
@@ -501,6 +559,9 @@ impl Inner {
                 }
             }
             Op::Effort(effort) => match effort.or(state.default_effort.clone()) {
+                Some(effort) if state.config.contains(CODEX_EFFORT) => {
+                    self.set_config(session, CODEX_EFFORT, &effort, "change reasoning effort")
+                }
                 Some(effort) if state.config.contains(EFFORT_OPTION) => {
                     self.set_config(session, EFFORT_OPTION, &effort, "change thinking level")
                 }
@@ -536,6 +597,11 @@ impl Inner {
                     self.emit(event);
                 }
             }
+            (Some("quota/status_update"), None) if self.agent == AgentKind::Codex => {
+                if let Ok(windows) = codex_windows(&message["params"]) {
+                    self.emit(AgentEvent::Usage { windows, complete: true });
+                }
+            }
             (Some(_), None) => {}
             (None, Some(id)) => self.finish(id, &message, parser),
             (None, None) => {}
@@ -544,30 +610,56 @@ impl Inner {
 
     /// Read the account's quota in the background; it arrives as [`AgentEvent::Usage`].
     fn refresh_usage(self: &Arc<Self>) {
-        let Some((binary, cwd)) = self.usage.clone() else { return };
+        if self.usage.is_none() && !self.state.lock().unwrap().quota_supported {
+            return;
+        }
         if self.usage_busy.swap(true, Ordering::SeqCst) {
             return;
         }
         let inner = self.clone();
         std::thread::spawn(move || {
-            match antigravity_usage(&binary, &cwd) {
-                Ok(windows) if !windows.is_empty() => inner.emit(AgentEvent::Usage { windows, complete: true }),
+            let result = match &inner.usage {
+                Some((binary, cwd)) => antigravity_usage(binary, cwd),
+                None => inner.read_codex_usage(),
+            };
+            match result {
+                Ok(windows) if inner.agent == AgentKind::Codex || !windows.is_empty() => {
+                    inner.emit(AgentEvent::Usage { windows, complete: true })
+                }
                 Ok(_) => {}
                 // Not worth a notice: the panel keeps what it had.
-                Err(err) => eprintln!("tj: could not read Antigravity's usage: {err:#}"),
+                Err(err) => eprintln!("tj: could not read {}'s usage: {err:#}", inner.agent.label()),
             }
             inner.usage_busy.store(false, Ordering::SeqCst);
         });
+    }
+
+    fn read_codex_usage(&self) -> anyhow::Result<Vec<UsageWindow>> {
+        let reply = self.call("quota/status", json!({})).map_err(anyhow::Error::msg)?;
+        codex_windows(&reply)
+    }
+
+    fn wire_mode(&self, mode: PermissionMode) -> &'static str {
+        if self.agent == AgentKind::Codex {
+            match mode {
+                PermissionMode::Ask | PermissionMode::Plan => "read-only",
+                PermissionMode::AcceptEdits => "workspace-write",
+                PermissionMode::Auto => "agent",
+                PermissionMode::FullAccess => "full-access",
+            }
+        } else {
+            mode_id(mode)
+        }
     }
 
     /// The agent changed mode. It says so after TJ's own changes too; those are skipped.
     fn mode_changed(&self, id: &str) {
         let mut state = self.state.lock().unwrap();
         let Some(mode) = mode_from_id(id) else { return };
-        if state.mode == Some(mode_id(mode)) {
+        if state.mode == Some(self.wire_mode(mode)) {
             return;
         }
-        state.mode = Some(mode_id(mode));
+        state.mode = Some(self.wire_mode(mode));
         state.full_access = false;
         self.emit(AgentEvent::Started { version: None, permission_mode: Some(mode), commands: Vec::new() });
     }
@@ -586,8 +678,11 @@ impl Inner {
             Pending::Prompt(started) => {
                 parser.end_turn();
                 self.emit(turn_finished(self.agent.label(), result, started.elapsed()));
-                // The turn used some of the quota.
-                self.refresh_usage();
+                // ThreadView requests usage on TurnFinished. Standalone agy sessions
+                // also refresh here, with concurrent requests coalesced.
+                if self.usage.is_some() {
+                    self.refresh_usage();
+                }
             }
             Pending::Report(what) => {
                 if let Err(err) = result {
@@ -711,6 +806,58 @@ impl AgentSession for AcpSession {
     }
 }
 
+/// Discover the model menu without creating a session or spending a turn.
+pub fn codex_models(cwd: &Path) -> anyhow::Result<Vec<ModelChoice>> {
+    let (session, _events) = AcpSession::connect(&AcpOptions::codex(cwd.to_owned()))?;
+    session.inner.initialize().map_err(anyhow::Error::msg)?;
+    let reply = session.inner.call("session/options", json!({"cwd":cwd})).map_err(anyhow::Error::msg)?;
+    let catalog = Catalog::read(&reply);
+    anyhow::ensure!(!catalog.models.is_empty(), "codex-acp returned no models");
+    Ok(catalog.choices("Codex"))
+}
+
+/// Query the signed-in account even when the active thread hasn't sent a prompt.
+pub fn codex_usage(cwd: &Path) -> anyhow::Result<Vec<UsageWindow>> {
+    let (session, _events) = AcpSession::connect(&AcpOptions::codex(cwd.to_owned()))?;
+    let hello = session.inner.initialize().map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(hello["agentCapabilities"]["quota"].is_object(), "codex-acp does not offer quota/status");
+    session.inner.read_codex_usage()
+}
+
+/// Both quota/status and quota/status_update carry a snapshot of all pools.
+/// A weekly-only plan can report its week as the primary meter.
+fn codex_windows(snapshot: &Value) -> anyhow::Result<Vec<UsageWindow>> {
+    let mut windows = Vec::new();
+    for pool in snapshot["pools"].as_array().context("missing Codex quota pools")? {
+        let Some(pool_id) = pool["poolId"].as_str() else { continue };
+        let scope = (pool_id != "codex").then(|| pool["label"].as_str().unwrap_or(pool_id).to_owned());
+        for meter in pool["meters"].as_array().into_iter().flatten() {
+            // A credit balance has no percentage or time window.
+            let Some(percent) = meter["usedPercent"].as_f64() else { continue };
+            let period = match meter["window"].as_str() {
+                Some("PT5H") => "five_hour",
+                Some("P7D") => "seven_day",
+                Some("P1D") => "daily",
+                Some("P1M") => "monthly",
+                Some(other) => other,
+                None => meter["meterId"].as_str().unwrap_or("quota"),
+            };
+            windows.push(UsageWindow {
+                id: if scope.is_some() { format!("{period}:{pool_id}") } else { period.to_owned() },
+                scope: scope.clone(),
+                utilization: (percent / 100.0).clamp(0.0, 1.0),
+                resets_at: meter["resetsAt"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp()),
+                always_shown: true,
+                ..Default::default()
+            });
+        }
+    }
+    Ok(windows)
+}
+
 /// Antigravity's usage limits, as its `/usage` screen shows them. `agy` prints them for a
 /// slash command in print mode without asking a model or saving a conversation, so this
 /// costs nothing. Blocking (about a second and a half).
@@ -830,6 +977,7 @@ fn turn_finished(label: &str, result: Result<Value, String>, took: Duration) -> 
 
 /// The thinking-level setting's id.
 const EFFORT_OPTION: &str = "thought_level";
+const CODEX_EFFORT: &str = "reasoning_effort";
 
 /// The models a new session describes.
 #[derive(Debug, Default)]
@@ -853,7 +1001,8 @@ impl Catalog {
             .map(|models| models.iter().filter_map(|m| m["modelId"].as_str()).collect())
             .unwrap_or_default();
         if let Some(model) = option("model") {
-            let levels: Vec<String> = option(EFFORT_OPTION)
+            let effort = option(CODEX_EFFORT).or_else(|| option(EFFORT_OPTION));
+            let levels: Vec<String> = effort
                 .and_then(|o| o["options"].as_array())
                 .map(|levels| levels.iter().filter_map(|l| l["value"].as_str()).map(str::to_owned).collect())
                 .unwrap_or_default();
@@ -865,12 +1014,23 @@ impl Catalog {
                         .filter_map(|choice| {
                             let value = choice["value"].as_str()?;
                             let name = choice["name"].as_str().unwrap_or(value);
-                            // A model offers the levels it has an id for (`gemini-4-neon-high`).
-                            let efforts = levels
-                                .iter()
-                                .filter(|level| ids.contains(&format!("{value}-{level}").as_str()))
-                                .cloned()
-                                .collect();
+                            // Codex lists model[effort] pairs on live sessions. Its session/options
+                            // reply only describes the selected model's levels.
+                            let efforts = if option(CODEX_EFFORT).is_some() {
+                                let pairs: Vec<_> = ids
+                                    .iter()
+                                    .filter_map(|id| {
+                                        id.strip_prefix(value)?.strip_prefix('[')?.strip_suffix(']').map(str::to_owned)
+                                    })
+                                    .collect();
+                                if pairs.is_empty() && model["currentValue"] == value { levels.clone() } else { pairs }
+                            } else {
+                                levels
+                                    .iter()
+                                    .filter(|level| ids.contains(&format!("{value}-{level}").as_str()))
+                                    .cloned()
+                                    .collect()
+                            };
                             Some((value.to_string(), name.to_string(), efforts))
                         })
                         .collect()
@@ -879,7 +1039,7 @@ impl Catalog {
             return Self {
                 models,
                 current_model: model["currentValue"].as_str().map(str::to_owned),
-                current_effort: option(EFFORT_OPTION).and_then(|o| o["currentValue"].as_str()).map(str::to_owned),
+                current_effort: effort.and_then(|o| o["currentValue"].as_str()).map(str::to_owned),
                 config,
             };
         }
@@ -944,6 +1104,8 @@ pub struct Parser {
     in_text: bool,
     started: HashSet<String>,
     finished: HashSet<String>,
+    terminal_output: HashMap<String, String>,
+    extra_edits: HashMap<String, Vec<String>>,
     /// The current model's value, from the `model` setting.
     model: Option<String>,
 }
@@ -1006,17 +1168,54 @@ impl Parser {
 
     fn tool(&mut self, update: &Value) -> Vec<AgentEvent> {
         let Some(id) = update["toolCallId"].as_str() else { return Vec::new() };
+        // Codex can report several file diffs in a single tool call. Give each
+        // file its own card and close them together on the final status update.
         let mut events = Vec::new();
         if self.started.insert(id.to_string()) {
             self.in_text = false;
             let (name, input) = map_tool(update);
             events.push(AgentEvent::ToolStarted { id: id.to_string(), name, input });
+            if update["kind"] == "edit" {
+                for (index, diff) in update["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item["type"] == "diff")
+                    .enumerate()
+                    .skip(1)
+                {
+                    let extra = format!("{id}:diff:{index}");
+                    let (name, input) = map_tool(&json!({"kind":"edit","content":[diff]}));
+                    self.extra_edits.entry(id.to_owned()).or_default().push(extra.clone());
+                    events.push(AgentEvent::ToolStarted { id: extra, name, input });
+                }
+            }
+        }
+        if let Some(data) = update["_meta"]["terminal_output_delta"]["data"].as_str() {
+            let output = self.terminal_output.entry(id.to_owned()).or_default();
+            // Bound memory for noisy commands and preserve UTF-8 at the cutoff.
+            let room = (256 * 1024usize).saturating_sub(output.len());
+            if data.len() <= room {
+                output.push_str(data);
+            } else if room > 0 {
+                output.push_str(&data[..data.floor_char_boundary(room)]);
+                output.push_str("\n… [truncated]");
+            }
         }
         let status = update["status"].as_str().unwrap_or_default();
         if matches!(status, "completed" | "failed") && self.finished.insert(id.to_string()) {
+            for extra in self.extra_edits.remove(id).into_iter().flatten() {
+                events.push(AgentEvent::ToolFinished {
+                    id: extra,
+                    output: String::new(),
+                    is_error: status == "failed",
+                    images: Vec::new(),
+                    took_ms: None,
+                });
+            }
             events.push(AgentEvent::ToolFinished {
                 id: id.to_string(),
-                output: tool_output(update),
+                output: self.terminal_output.remove(id).unwrap_or_else(|| tool_output(update)),
                 is_error: status == "failed",
                 images: Vec::new(),
                 took_ms: None,
@@ -1066,6 +1265,14 @@ pub fn map_tool(call: &Value) -> (String, Value) {
         .unwrap_or(Value::Null);
     let name = call["name"].as_str().unwrap_or_default();
     let kind = call["kind"].as_str().unwrap_or_default();
+    if kind == "other" && (args["agentThreadId"].is_string() || args["senderThreadId"].is_string()) {
+        let prompt = text(&["prompt"]).unwrap_or(title);
+        return (
+            "Agent".into(),
+            json!({"description":prompt.lines().next().unwrap_or_default(), "prompt":prompt, "model":args["model"]}),
+        );
+    }
+    let path = diff["path"].as_str().map(str::to_owned).or(path);
     match (name, kind) {
         ("run_command", _) | ("", "execute") => {
             let mut input = json!({ "command": text(&["CommandLine", "command", "Command"]).unwrap_or(title) });
@@ -1476,6 +1683,194 @@ mod tests {
     }
 
     #[test]
+    fn codex_resume_applies_mode_model_and_effort_before_prompt_and_forwards_approval() {
+        // A scripted ACP peer records requests and asks for approval even in Full access.
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = AcpOptions::codex(dir.path().to_owned());
+        options.binary = "/bin/sh".into();
+        options.args = vec!["-c".into(), r#"
+            reply() {
+                IFS= read -r line || exit 1
+                printf '%s\n' "$line" >> requests
+                printf '{"id":%s,"result":%s}\n' "$1" "$2"
+            }
+            reply 1 '{"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}'
+            reply 2 '{"modes":{"currentModeId":"read-only"},"configOptions":[{"id":"model"},{"id":"reasoning_effort"}]}'
+            reply 3 '{}'
+            reply 4 '{}'
+            reply 5 '{}'
+            IFS= read -r line || exit 1
+            printf '%s\n' "$line" >> requests
+            echo '{"id":"approval","method":"session/request_permission","params":{"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}],"toolCall":{"toolCallId":"test","kind":"execute","title":"example"}}}'
+            IFS= read -r line || exit 1
+            printf '%s\n' "$line" >> requests
+            echo '{"id":6,"result":{"stopReason":"end_turn"}}'
+        "#.into()];
+        options.resume = Some("saved".into());
+        options.permission_mode = PermissionMode::FullAccess;
+        options.model = Some("gpt-a".into());
+        options.effort = Some("high".into());
+        let (session, events) = AcpSession::spawn(&options).unwrap();
+        session.send_message("test", &[]).unwrap();
+        let mut asked = false;
+        loop {
+            let event = smol::block_on(smol::future::or(async { events.recv().await.unwrap() }, async {
+                smol::Timer::after(Duration::from_secs(5)).await;
+                panic!("timed out waiting for ACP");
+            }));
+            match event {
+                AgentEvent::PermissionRequested(request) => {
+                    asked = true;
+                    session.respond(&request, Decision::Decline { feedback: None }).unwrap();
+                }
+                AgentEvent::TurnFinished { is_error: false, .. } => break,
+                AgentEvent::Exited { .. } | AgentEvent::Error(_) => panic!("{event:?}"),
+                _ => {}
+            }
+        }
+        assert!(asked);
+        let messages: Vec<Value> = std::fs::read_to_string(dir.path().join("requests"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(messages[1]["method"], "session/resume");
+        assert_eq!(messages[1]["params"]["sessionId"], "saved");
+        assert_eq!(messages[2]["params"]["modeId"], "full-access");
+        assert_eq!(messages[3]["params"]["configId"], "model");
+        assert_eq!(messages[3]["params"]["value"], "gpt-a");
+        assert_eq!(messages[4]["params"]["configId"], "reasoning_effort");
+        assert_eq!(messages[4]["params"]["value"], "high");
+        assert_eq!(messages[5]["method"], "session/prompt");
+        assert_eq!(messages[6]["result"]["outcome"]["optionId"], "no");
+    }
+
+    #[test]
+    fn codex_options_and_session_catalog_use_reasoning_effort() {
+        let mut reply = json!({"configOptions":[
+            {"id":"model", "currentValue":"gpt-a","options":[{"value":"gpt-a"},{"value":"gpt-b"}]},
+            {"id":"reasoning_effort","currentValue":"low","options":[{"value":"low"},{"value":"high"}]}
+        ]});
+        let catalog = Catalog::read(&reply);
+        assert_eq!(catalog.current_effort.as_deref(), Some("low"));
+        assert_eq!(catalog.choices("Codex")[0].efforts, ["low", "high"]);
+        assert!(catalog.choices("Codex")[2].efforts.is_empty());
+        reply["models"] = json!({"availableModels":[{"modelId":"gpt-a[low]"},{"modelId":"gpt-b[xhigh]"}]});
+        let models = Catalog::read(&reply).choices("Codex");
+        assert_eq!(models[1].efforts, ["low"]);
+        assert_eq!(models[2].efforts, ["xhigh"]);
+    }
+
+    #[test]
+    fn codex_tool_cards_keep_command_output_each_file_and_agent_prompt() {
+        let mut parser = Parser::default();
+        let events = parser.update(&json!({"sessionUpdate":"tool_call","toolCallId":"cmd","kind":"execute","rawInput":{"command":"cargo test"}}));
+        assert!(
+            matches!(&events[0],AgentEvent::ToolStarted{name,input,..} if name=="Bash" && input["command"]=="cargo test")
+        );
+        for data in ["one", " two"] {
+            parser.update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","_meta":{"terminal_output_delta":{"data":data}}}));
+        }
+        let done = parser.update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"failed"}));
+        assert!(matches!(&done[0],AgentEvent::ToolFinished{output,is_error:true,..} if output=="one two"));
+        let edits = parser.update(&json!({"sessionUpdate":"tool_call","toolCallId":"edit","kind":"edit","content":[
+            {"type":"diff","path":"a","oldText":"old","newText":"new"},
+            {"type":"diff","path":"b","oldText":null,"newText":"added"}
+        ]}));
+        assert!(matches!(&edits[0],AgentEvent::ToolStarted{name,input,..} if name=="Edit" && input["file_path"]=="a"));
+        assert!(matches!(&edits[1],AgentEvent::ToolStarted{name,input,..} if name=="Write" && input["file_path"]=="b"));
+        assert_eq!(
+            parser.update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed"})).len(),
+            2
+        );
+        let (name, input) = map_tool(
+            &json!({"kind":"other","title":"spawnAgent","rawInput":{"senderThreadId":"t","prompt":"Check tests"}}),
+        );
+        assert_eq!(name, "Agent");
+        assert_eq!(input["description"], "Check tests");
+    }
+
+    #[test]
+    #[ignore = "requires a signed-in Codex adapter and uses two short turns"]
+    fn live_codex_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = AcpOptions::codex(dir.path().to_owned());
+        let choices = codex_models(dir.path()).unwrap();
+        let selected = choices.iter().skip(1).find(|m| !m.efforts.is_empty()).unwrap();
+        options.model = Some(selected.value.clone());
+        options.effort = selected.efforts.first().cloned();
+        options.permission_mode = PermissionMode::Ask;
+        for prompt in [
+            "Remember the word marigold. Reply only OK. Use no tools.",
+            "Which word did I ask you to remember? Reply only with the word. Use no tools.",
+        ] {
+            let (session, events) = AcpSession::spawn(&options).unwrap();
+            session.send_message(prompt, &[]).unwrap();
+            let mut id = None;
+            let mut answer = String::new();
+            loop {
+                match events.recv_blocking().unwrap() {
+                    AgentEvent::SessionInfo { session_id, .. } => id = Some(session_id),
+                    AgentEvent::TextDelta(t) => answer.push_str(&t),
+                    AgentEvent::TurnFinished { is_error, error, .. } => {
+                        assert!(!is_error, "{error:?}");
+                        break;
+                    }
+                    AgentEvent::Error(err) => panic!("{err}"),
+                    AgentEvent::Exited { .. } | AgentEvent::PermissionRequested(_) => panic!("unexpected stop"),
+                    _ => {}
+                }
+            }
+            assert!(id.is_some());
+            if options.resume.is_some() {
+                assert_eq!(options.resume, id);
+                assert!(answer.to_lowercase().contains("marigold"));
+            }
+            options.resume = id;
+        }
+    }
+
+    #[test]
+    fn codex_weekly_only_does_not_treat_empty_credits_as_a_limit() {
+        let windows = codex_windows(&json!({"pools": [
+            {"poolId":"codex", "meters":[{"meterId":"primary","usedPercent":0,
+                "window":"P7D","resetsAt":"2026-12-18T22:39:49.000Z"}]},
+            {"poolId":"credits","state":"exhausted","meters":[{"meterId":"balance","remaining":0}]}
+        ]}))
+        .unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].id, "seven_day");
+        assert_eq!(windows[0].utilization, 0.0);
+        assert_eq!(windows[0].resets_at, Some(1797633589));
+    }
+
+    #[test]
+    fn codex_keeps_scoped_and_account_limits_separate() {
+        let windows = codex_windows(&json!({"pools":[
+            {"poolId":"codex","meters":[{"window":"PT5H","usedPercent":25},{"window":"P7D","usedPercent":50}]},
+            {"poolId":"other","label":"Other model","meters":[{"window":"P7D","usedPercent":12.5}]}
+        ]}))
+        .unwrap();
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].id, "five_hour");
+        assert_eq!(windows[0].utilization, 0.25);
+        assert_eq!(windows[1].id, "seven_day");
+        assert_eq!(windows[2].id, "seven_day:other");
+        assert_eq!(windows[2].utilization, 0.125);
+        assert!(crate::usage::shown(&windows[2]));
+        assert_eq!(crate::usage::label(&windows[2]).1, "Weekly · Other model");
+        assert!(codex_windows(&json!({})).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires codex-acp and a signed-in account with usage limits"]
+    fn live_codex_usage_without_prompt() {
+        let windows = codex_usage(&std::env::current_dir().unwrap()).unwrap();
+        assert!(!windows.is_empty());
+        assert!(windows.iter().all(|w| (0.0..=1.0).contains(&w.utilization)));
+    }
+
+    #[test]
     fn usage_reads_each_groups_limits() {
         let path = format!("{}/tests/fixtures/antigravity/usage.json", env!("CARGO_MANIFEST_DIR"));
         let reply: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -1521,6 +1916,39 @@ mod tests {
         assert!(matches!(cancelled, AgentEvent::TurnFinished { is_error: false, .. }));
         let failed = turn_finished("A", Err("quota".into()), took);
         assert!(matches!(failed, AgentEvent::TurnFinished { is_error: true, error: Some(e), .. } if e == "quota"));
+    }
+
+    #[test]
+    fn only_codex_prefers_the_installed_cli_and_respects_overrides() {
+        let dir = std::env::temp_dir().join(format!("tj-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let cli = dir.join("codex");
+        let codex = AcpOptions::codex(dir.clone());
+        let path = dir.as_os_str();
+        std::fs::write(&cli, "").unwrap();
+        assert_eq!(codex.command(path, None).get_envs().count(), 0);
+        std::fs::remove_file(&cli).unwrap();
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &cli).unwrap();
+        assert_eq!(
+            codex.command(path, None).get_envs().collect::<Vec<_>>(),
+            [("CODEX_PATH".as_ref(), Some(cli.as_os_str()))]
+        );
+        assert_eq!(codex.command(path, Some("/custom/codex".as_ref())).get_envs().count(), 0);
+        assert_eq!(AcpOptions::antigravity(dir.clone()).command(path, None).get_envs().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_uses_its_adapter_and_offers_each_builtin_mode_once() {
+        let options = AcpOptions::codex(PathBuf::from("/project"));
+        assert_eq!(options.agent, AgentKind::Codex);
+        assert_eq!(options.binary, Path::new("codex-acp"));
+        assert!(options.args.is_empty());
+        let modes = ModeChoice::defaults(options.agent);
+        assert_eq!(
+            modes.iter().map(|choice| choice.mode).collect::<Vec<_>>(),
+            [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Auto, PermissionMode::FullAccess]
+        );
     }
 
     #[test]
