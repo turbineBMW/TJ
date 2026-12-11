@@ -19,8 +19,8 @@ TJ should work entirely from the keyboard (ROADMAP.md, "Keyboard rules"). Still 
 
 - [ ] Approval cards: Approve, Approve for session, Decline, Cancel turn.
 - [ ] The plan card: Start, accepting edits / Start, asking first / Keep planning.
-- [x] Moving between projects (Ctrl+Alt+N/P), a new thread (Ctrl+Shift+O), and finding any project or thread (Ctrl+Space).
-- [ ] Moving through the threads in the sidebar itself, and opening a project's history.
+- [x] Moving between projects (Ctrl+Alt+N/P), between a project's sidebar threads (Ctrl+Alt+J/K), a new thread (Ctrl+Shift+O), and finding any project or thread (Ctrl+Space).
+- [ ] Opening a project's history from the keyboard.
 - [ ] The account, mode and model menus under the prompt box.
 - [ ] Thread and project right-click menus (rename, archive, delete, remove, project picture).
 - [x] Commenting on lines of the review and sending the comments to the agent (Shift+↑/↓, Enter, Ctrl+Enter).

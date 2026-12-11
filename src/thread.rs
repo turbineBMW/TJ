@@ -3727,7 +3727,34 @@ impl ThreadView {
                 // The questions are answered in the modal over the conversation; this card
                 // keeps them in the transcript, and opens the modal again once it's closed.
                 let pending = outcome.is_none();
-                let fg = theme.foreground;
+                let (fg, success) = (theme.foreground, theme.success);
+                let q_color = questions::color(cx);
+                let card_border = if pending { q_color } else { q_color.opacity(0.3) };
+                let divider = q_color.opacity(0.3);
+                let header_bg = q_color.opacity(if pending { 0.14 } else { 0.08 });
+                let inner_radius = px(5.);
+                let answered = outcome.as_deref().is_some_and(|o| o.starts_with("Answered:"));
+                let header = h_flex()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .bg(header_bg)
+                    .rounded_t(inner_radius)
+                    .child(gpui_kit::component::Icon::new(questions::ICON).small().text_color(q_color))
+                    .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(
+                        if pending {
+                            format!("{} is asking", self.agent_kind.label())
+                        } else {
+                            format!("{} asked", self.agent_kind.label())
+                        },
+                    ))
+                    .when(answered, |el| {
+                        el.child(
+                            gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Check)
+                                .xsmall()
+                                .text_color(success),
+                        )
+                    });
                 let questions = card.questions.iter().map(|q| {
                     // The question wraps beside its header chip rather than running off the card.
                     h_flex()
@@ -3759,42 +3786,47 @@ impl ThreadView {
                     .child(
                         v_flex()
                             .debug_selector(|| "asked-card".into())
-                            .gap_2()
-                            .p_3()
                             .rounded_md()
                             .border_1()
-                            .border_color(if pending { accent } else { border })
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(if pending {
-                                format!("{} is asking", self.agent_kind.label())
-                            } else {
-                                format!("{} asked", self.agent_kind.label())
-                            }))
-                            .children(questions)
-                            .map(|el| match outcome {
-                                Some(outcome) => el.child(div().text_sm().text_color(muted).child(outcome.clone())),
-                                None => el.child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(
-                                            Button::new(SharedString::from(format!("answer-{ix}")))
-                                                .primary()
-                                                .small()
-                                                .label("Answer…")
-                                                .on_click(
-                                                    cx.listener(move |this, _, _, cx| this.open_questions(ix, cx)),
+                            .border_color(card_border)
+                            .child(header)
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .border_t_1()
+                                    .border_color(divider)
+                                    .rounded_b(inner_radius)
+                                    .children(questions)
+                                    .map(|el| match outcome {
+                                        Some(outcome) => {
+                                            el.child(div().text_sm().text_color(muted).child(outcome.clone()))
+                                        }
+                                        None => el.child(
+                                            h_flex()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new(SharedString::from(format!("answer-{ix}")))
+                                                        .primary()
+                                                        .small()
+                                                        .label("Answer…")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.open_questions(ix, cx)
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!("skip-{ix}")))
+                                                        .ghost()
+                                                        .small()
+                                                        .label("Skip")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.decide(ix, Decision::Decline { feedback: None }, cx)
+                                                        })),
                                                 ),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!("skip-{ix}")))
-                                                .ghost()
-                                                .small()
-                                                .label("Skip")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.decide(ix, Decision::Decline { feedback: None }, cx)
-                                                })),
                                         ),
-                                ),
-                            }),
+                                    }),
+                            ),
                     )
                     .into_any_element()
             }
