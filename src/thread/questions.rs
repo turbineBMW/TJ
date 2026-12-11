@@ -12,9 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
@@ -30,6 +31,15 @@ const LIST_CONTEXT: &str = "QuestionList";
 /// Key context of the whole modal, the "Other" field included.
 const MODAL_CONTEXT: &str = "QuestionModal";
 const MODAL_WIDTH: f32 = 640.;
+
+/// The icon on question cards and the question modal.
+pub(super) const ICON: IconName = IconName::CircleQuestionMark;
+
+/// The question card's colour: ANSI purple from the theme's terminal palette, matching Notes'
+/// Question kind and following the Omarchy theme like tool cards.
+pub(super) fn color(cx: &App) -> Hsla {
+    crate::terminal::palette(cx).0[5]
+}
 
 gpui_kit::actions!(questions, [Up, Down, Toggle, Confirm, Previous, Next, Close]);
 
@@ -385,6 +395,7 @@ impl ThreadView {
         let (fg, muted, secondary, accent, border) =
             (theme.foreground, theme.muted_foreground, theme.secondary, theme.primary, theme.border);
         let (popover, overlay) = (theme.popover, theme.overlay);
+        let q_color = color(cx);
         let card = match &self.rows[ix] {
             Row::Approval(ApprovalRow { kind: ApprovalKind::Question(card), .. }) => card,
             _ => return None,
@@ -573,13 +584,17 @@ impl ThreadView {
             .p_4()
             .rounded_lg()
             .border_1()
-            .border_color(accent)
+            .border_color(q_color)
             .bg(popover)
             .shadow_lg()
             .child(
                 h_flex()
                     .justify_between()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{agent} is asking")))
+                    .child(
+                        h_flex().gap_2().child(Icon::new(ICON).small().text_color(q_color)).child(
+                            div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{agent} is asking")),
+                        ),
+                    )
                     .child(div().text_xs().text_color(muted).child(step)),
             )
             .children(rows)
