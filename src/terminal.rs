@@ -125,6 +125,7 @@ pub struct TerminalView {
     /// The monospace family `cell` was measured in; another one (Settings) measures again.
     cell_font: SharedString,
     title: Option<String>,
+    pub job: Option<crate::delivery::Job>,
     exited: bool,
     exit_status: Option<std::process::ExitStatus>,
     /// The shell's process id, for reading its working directory.
@@ -264,6 +265,7 @@ impl TerminalView {
                 cell,
                 cell_font: cx.theme().mono_font_family.clone(),
                 title: None,
+                job: None,
                 exited: false,
                 exit_status: None,
                 pid,
@@ -1222,13 +1224,31 @@ impl TerminalView {
         }
     }
 
+    /// Include recent scrollback, without ANSI escapes or trailing blank lines.
+    pub fn job_output(&self) -> String {
+        let term = self.term.lock();
+        let start = Point::new(Line(-(term.grid().history_size().min(200) as i32)), Column(0));
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        term.bounds_to_string(start, end).trim_end().to_owned()
+    }
+
+    pub fn job_finished(&self) -> bool {
+        self.exited
+    }
+
     pub fn selected_text(&self) -> Option<String> {
         self.term.lock().selection_to_string().filter(|t| !t.is_empty())
     }
 
     /// Hand the selection to the project's agent, and clear it, as copying does.
     fn send_to_agent(&mut self, _: &SendToAgent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = self.selected_text().filter(|t| !t.trim().is_empty()) else { return };
+        let Some(text) = self
+            .selected_text()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| (self.job.is_some() && self.exited).then(|| self.job_output()))
+        else {
+            return;
+        };
         self.term.lock().selection = None;
         cx.notify();
         cx.emit(SelectionForAgent { text, cwd: self.cwd() });

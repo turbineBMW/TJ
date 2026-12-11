@@ -695,6 +695,75 @@ impl PrDetail {
 
 const DETAIL_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,state,isCrossRepository,reviewDecision,statusCheckRollup,additions,deletions,changedFiles,comments,labels,updatedAt,url,body,createdAt,mergeable,mergeStateStatus,reviews,commits,headRefOid";
 
+/// Destination shown before publishing. Do not store credentials in UI state.
+#[derive(Clone)]
+pub struct Destination {
+    pub remote: Remote,
+    pub login: String,
+    pub base: String,
+    pub head: crate::delivery::Head,
+}
+
+impl Destination {
+    pub fn load(root: &Path, chosen: Option<String>) -> anyhow::Result<Self> {
+        let head = crate::delivery::Head::read(root)?;
+        anyhow::ensure!(!head.sha.is_empty(), "Make a commit first.");
+        let remote = remote(root)?.context("No GitHub remote for this project")?;
+        let (login, info) = if let Some(login) = chosen {
+            let info = repo_info(&token(&login)?, &remote)?;
+            (login, info)
+        } else {
+            let (login, _, info) = pick_account(&accounts()?, &remote)?;
+            (login, info)
+        };
+        anyhow::ensure!(info.can_push, "{login} cannot push to {}", remote.slug());
+        Ok(Self { remote, login, base: info.default_branch, head })
+    }
+
+    pub fn publish(&self, root: &Path, branch: &str, title: &str, body: &str) -> anyhow::Result<u64> {
+        anyhow::ensure!(!title.trim().is_empty(), "Give the pull request a title.");
+        anyhow::ensure!(!branch.is_empty() && branch != self.base, "Choose a branch other than {}.", self.base);
+        anyhow::ensure!(remote(root)?.as_ref() == Some(&self.remote), "The GitHub remote changed. Reopen the dialog.");
+        let name = self.remote.name.as_str();
+        let urls = git(root, None, &["remote", "get-url", "--push", "--all", "--", name])?;
+        let expected = (&self.remote.host, &self.remote.owner, &self.remote.repo);
+        anyhow::ensure!(
+            urls.lines().count() == 1
+                && parse_remote_url(urls.trim()).as_ref().is_some_and(|(h, o, r)| (h, o, r) == expected),
+            "The push URL differs from the displayed destination. Check the remote in Git."
+        );
+        let token = token(&self.login)?;
+        self.push_reviewed(root, branch, Some(&token))?;
+        let payload = json!({"head":branch,"base":self.base,"title":title.trim(),"body":body});
+        let result =
+            api(&token, "POST", &format!("repos/{}/pulls", self.remote.slug()), Some(&payload)).with_context(|| {
+                format!("Pushed {branch}, but GitHub did not confirm the PR. Check the GitHub tab before retrying")
+            })?;
+        result["number"].as_u64().context("Missing PR number in GitHub reply")
+    }
+
+    fn push_reviewed(&self, root: &Path, branch: &str, token: Option<&str>) -> anyhow::Result<()> {
+        let current = crate::delivery::Head::read(root)?;
+        // A failed push may have already created the requested branch.
+        if current.branch != branch || current.sha != self.head.sha {
+            self.head.switch(root, branch)?;
+        }
+        // Push the reviewed SHA, even if another thread commits concurrently.
+        let spec = format!("{}:refs/heads/{branch}", self.head.sha);
+        let out = git_command(root, token)
+            .env(
+                "ASKPASS_REASON",
+                format!("Push branch {branch} to {} for the pull request requested in TJ.", self.remote.slug()),
+            )
+            .args(["push", "--no-follow-tags", "--", &self.remote.name, &spec])
+            .output()?;
+        if !out.status.success() {
+            return Err(failure("git push", &out));
+        }
+        Ok(())
+    }
+}
+
 pub fn pull_request(token: &str, remote: &Remote, number: u64) -> anyhow::Result<PrDetail> {
     let (slug, n) = (remote.slug(), number.to_string());
     let out = run_gh(Some(token), &["pr", "view", &n, "-R", &slug, "--json", DETAIL_FIELDS], None)?;
@@ -1619,6 +1688,42 @@ pub fn ago(iso: &str, now: chrono::DateTime<chrono::Utc>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn publication_pushes_only_the_reviewed_commit_and_rejects_stale_head() {
+        let project = tempfile::tempdir().unwrap();
+        let bare = tempfile::tempdir().unwrap();
+        let root = project.path();
+        git(bare.path(), None, &["init", "--bare"]).unwrap();
+        let run = |args: &[&str]| git(root, None, args).unwrap();
+        run(&["init", "-b", "main"]);
+        run(&["config", "core.hooksPath", "/dev/null"]);
+        run(&["config", "commit.gpgSign", "false"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["remote", "add", "origin", bare.path().to_str().unwrap()]);
+        run(&["commit", "--allow-empty", "-m", "reviewed"]);
+        let dest = Destination {
+            remote: Remote {
+                name: "origin".into(),
+                host: "github.com".into(),
+                owner: "example".into(),
+                repo: "test".into(),
+            },
+            base: "main".into(),
+            login: "user".into(),
+            head: crate::delivery::Head::read(root).unwrap(),
+        };
+        assert!(dest.publish(root, "main", "title", "").is_err());
+        dest.push_reviewed(root, "topic", None).unwrap();
+        dest.push_reviewed(root, "topic", None).unwrap();
+        run(&["commit", "--allow-empty", "-m", "later"]);
+        assert!(dest.push_reviewed(root, "topic", None).is_err());
+        assert_eq!(
+            git(bare.path(), None, &["show-ref"]).unwrap().trim(),
+            format!("{} refs/heads/topic", dest.head.sha)
+        );
+    }
+
     #[test]
     fn the_merge_button_starts_on_the_last_method_the_repository_still_allows() {
         use super::{MergeMethod, RepoInfo};

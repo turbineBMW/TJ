@@ -203,6 +203,17 @@ struct Rect {
 }
 
 impl Node {
+    fn replace_terminal(&mut self, id: usize, term: &Entity<TerminalView>) {
+        match self {
+            Self::Pane(p) if p.id == id => p.view = View::Terminal(term.clone()),
+            Self::Pane(_) => {}
+            Self::Split { first, second, .. } => {
+                first.replace_terminal(id, term);
+                second.replace_terminal(id, term);
+            }
+        }
+    }
+
     fn pane_ids(&self, out: &mut Vec<usize>) {
         match self {
             Node::Pane(pane) => out.push(pane.id),
@@ -901,6 +912,43 @@ impl Panes {
         matches!(self.active_view(), Some(View::GitHub(_)))
     }
 
+    /// Reuse a running job, or replace its completed terminal in place.
+    pub fn run_job(&mut self, job: crate::delivery::Job, script: String, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.find(|v| matches!(v,View::Terminal(t) if t.read(cx).job==Some(job)));
+        if let Some((tab, id)) = previous
+            && let Some(Pane { view: View::Terminal(t), .. }) = self.tabs[tab].root.pane(id)
+            && !t.read(cx).job_finished()
+        {
+            self.activate_at((tab, id), window, cx);
+            return;
+        }
+        let term = match TerminalView::spawn_command(
+            Some(self.project_dir.clone()),
+            crate::delivery::shell(script),
+            window,
+            cx,
+        ) {
+            Ok(term) => term,
+            Err(err) => {
+                self.error = Some(format!("{} failed: {err:#}", job.name()));
+                cx.notify();
+                return;
+            }
+        };
+        term.update(cx, |t, _| t.job = Some(job));
+        self._subscriptions.push(cx.observe(&term, |_, _, cx| cx.notify()));
+        self._subscriptions.push(cx.subscribe(&term, |this, _, event: &SelectionForAgent, cx| {
+            let (label, text) = crate::terminal::agent_quote(&event.text, Some(&this.project_dir));
+            cx.emit(PaneEvent::SendToAgent { label, text });
+        }));
+        if let Some((tab, id)) = previous {
+            self.tabs[tab].root.replace_terminal(id, &term);
+            self.activate_at((tab, id), window, cx);
+        } else {
+            self.push_tab(View::Terminal(term), window, cx);
+        }
+    }
+
     /// A terminal in a new tab.
     pub fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.focused_cwd(cx);
@@ -1242,6 +1290,35 @@ impl Panes {
         let pane_id = pane.id;
         let content = match &pane.view {
             View::Agent(agent) => agent.clone().into_any_element(),
+            View::Terminal(term) if term.read(cx).job.is_some() && term.read(cx).job_finished() => {
+                let success = term.read(cx).exit_status().is_some_and(|s| s.success());
+                let source = term.clone();
+                v_flex()
+                    .size_full()
+                    .child(div().flex_1().min_h_0().child(term.clone()))
+                    .child(
+                        h_flex()
+                            .bg(cx.theme().background)
+                            .px_3()
+                            .py_1()
+                            .gap_2()
+                            .text_sm()
+                            .child(if success { "Passed" } else { "Command failed" })
+                            .child(
+                                Button::new(("send-job-output", pane.id))
+                                    .small()
+                                    .label("Send to thread · Ctrl+Alt+A")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let (label, text) = crate::terminal::agent_quote(
+                                            &source.read(cx).job_output(),
+                                            Some(&this.project_dir),
+                                        );
+                                        cx.emit(PaneEvent::SendToAgent { label, text });
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
             View::Terminal(term) => term.clone().into_any_element(),
             View::Review(review) => review.clone().into_any_element(),
             View::GitHub(github) => github.clone().into_any_element(),
@@ -1380,7 +1457,7 @@ fn view_label(view: &View, cx: &App) -> (String, Option<Hsla>) {
         },
         View::Terminal(term) => {
             let t = term.read(cx);
-            (tab_title(t.title(), t.cwd()), None)
+            (t.job.map(|job| job.name().to_string()).unwrap_or_else(|| tab_title(t.title(), t.cwd())), None)
         }
         View::Review(review) => (review.read(cx).title(cx), None),
         View::GitHub(github) => (github.read(cx).title(cx), None),
