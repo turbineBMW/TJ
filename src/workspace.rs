@@ -36,6 +36,9 @@ use crate::thread::{
 };
 use gpui_kit::assets::IconName;
 
+mod publish;
+use publish::Page as ProjectPage;
+
 /// How wide the sidebar is. The status column on the other side matches it.
 pub const SIDEBAR_WIDTH: f32 = 302.0;
 /// Minimum content width kept beside docked sidebars. When the window gets too narrow to keep
@@ -98,6 +101,11 @@ gpui_kit::actions!(
         OpenSwitcher,
         OpenSettings,
         OpenGitHub,
+        ProjectCommands,
+        RunProject,
+        CheckProject,
+        CommitChanges,
+        CreatePullRequest,
         OpenNotes,
         OpenMarkdown,
         OpenActivity,
@@ -3057,6 +3065,8 @@ impl Workspace {
         self._subscriptions.push(cx.subscribe_in(&agent, window, |this, _, event: &AgentSlotEvent, window, cx| {
             match event {
                 AgentSlotEvent::OpenReview(path) => this.open_review(path.clone(), window, cx),
+                AgentSlotEvent::Commit => this.project_dialog(ProjectPage::Commit, window, cx),
+                AgentSlotEvent::PullRequest => this.project_dialog(ProjectPage::PullRequest, window, cx),
                 AgentSlotEvent::RefreshUsage => this.refresh_active_usage(true, cx),
             }
         }));
@@ -3333,6 +3343,17 @@ impl Workspace {
                         .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
                             w4.update(cx, |w, cx| w.start_rename_project(&i4, window, cx))
                         }));
+                    let (owner, project) = (workspace.clone(), id.clone());
+                    let menu = menu.item(PopupMenuItem::new("Project commands…").on_click(move |_, window, cx| {
+                        owner.update(cx, |w, cx| w.open_project_dialog(&project, ProjectPage::Commands, window, cx))
+                    }));
+                    let (owner, project) = (workspace.clone(), id.clone());
+                    let menu = menu.item(PopupMenuItem::new("Create PR…").on_click(move |_, window, cx| {
+                        owner.update(cx, |w, cx| {
+                            w.focus_project_agent(&project, window, cx);
+                            w.open_project_dialog(&project, ProjectPage::PullRequest, window, cx);
+                        })
+                    }));
                     image_choices.add_to(menu).separator().item(PopupMenuItem::new("Remove from TJ…").on_click(
                         move |_, window, cx| w2.update(cx, |w, cx| w.confirm_remove_project(&i2, window, cx)),
                     ))
@@ -3910,7 +3931,7 @@ fn available_agents() -> Vec<AgentKind> {
         .clone()
 }
 
-fn shell_quote(text: &str) -> String {
+pub(crate) fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
@@ -4001,6 +4022,21 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &AddProject, window, cx| this.add_project_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| this.new_thread_here(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| this.open_switcher(window, cx)))
+            .on_action(cx.listener(|this, _: &ProjectCommands, window, cx| {
+                this.project_dialog(ProjectPage::Commands, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &RunProject, window, cx| this.project_job(crate::delivery::Job::Run, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &CheckProject, window, cx| {
+                this.project_job(crate::delivery::Job::Checks, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &CommitChanges, window, cx| this.project_dialog(ProjectPage::Commit, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &CreatePullRequest, window, cx| {
+                this.project_dialog(ProjectPage::PullRequest, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &OpenGitHub, window, cx| this.open_github(window, cx)))
             .on_action(cx.listener(|this, _: &OpenNotes, window, cx| this.open_notes(window, cx)))
             .on_action(cx.listener(|this, _: &OpenMarkdown, window, cx| {
@@ -6204,6 +6240,65 @@ mod tests {
         assert!(root.join("alpha/fresh").is_dir(), "created beside the current project, alpha/inner");
         assert!(added(cx).contains(&root.join("alpha/fresh")));
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[gpui_kit::test]
+    fn project_commands_are_keyboard_editable_and_persist_locally(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (window, workspace, paths, _) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let id = workspace.read_with(cx, |w, _| w.active_project_id().unwrap());
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("ctrl-alt-u");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_input("cargo run");
+        cx.simulate_keystrokes("alt-2");
+        cx.simulate_input("cargo fetch");
+        cx.simulate_keystrokes("alt-3");
+        cx.simulate_input("cargo test");
+        cx.simulate_keystrokes("alt-enter");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        let state = State::load(&paths).unwrap();
+        let commands = &state.commands[&id];
+        assert_eq!(commands.run, "cargo run");
+        assert_eq!(commands.setup, "cargo fetch");
+        assert_eq!(commands.checks, "cargo test");
+        assert!(!serde_json::to_string(&state.projects).unwrap().contains("cargo test"));
+    }
+
+    #[gpui_kit::test]
+    fn commit_dialog_commits_selected_paths_from_the_keyboard(cx: &mut TestAppContext) {
+        use std::process::Command;
+        let (window, _, _, project) = open_quiet(cx);
+        let git = |args: &[&str]| {
+            let out = Command::new("git").current_dir(&project).args(args).output().unwrap();
+            assert!(out.status.success(), "{:?}", out.stderr);
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["config", "core.hooksPath", "/dev/null"]);
+        std::fs::write(project.join("a"), "selected").unwrap();
+        std::fs::write(project.join("b"), "excluded").unwrap();
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("ctrl-alt-c");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("alt-space alt-1");
+        cx.simulate_input("feature");
+        cx.simulate_keystrokes("alt-3");
+        cx.simulate_input("Add selected file");
+        cx.simulate_keystrokes("alt-enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(git(&["branch", "--show-current"]).trim(), "feature");
+        assert_eq!(git(&["ls-files"]).trim(), "a");
+        assert_eq!(git(&["log", "-1", "--format=%s"]).trim(), "Add selected file");
     }
 
     #[gpui_kit::test]

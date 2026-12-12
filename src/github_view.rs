@@ -1054,6 +1054,19 @@ impl GitHubView {
         self.flash = Some(Flash { ok, text: text.into(), at: Instant::now() });
     }
 
+    pub fn show_created(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.tracked_wanted = false;
+        self.page = Page::PullRequests;
+        self.filter = PrFilter::Open;
+        self.select(number, cx);
+        if self.phase == Phase::Ready {
+            self.load_prs(cx);
+            self.load_local(cx);
+        } else if self.phase != Phase::Loading {
+            self.load(cx);
+        }
+    }
+
     fn select(&mut self, number: u64, cx: &mut Context<Self>) {
         if self.selected != Some(number) {
             self.selected = Some(number);

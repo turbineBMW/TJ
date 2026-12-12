@@ -11,6 +11,7 @@ mod box_drawing;
 mod caret;
 mod changes;
 mod composer;
+mod delivery;
 mod demo;
 mod fix_prompt;
 mod fonts;

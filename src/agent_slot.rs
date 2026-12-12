@@ -32,6 +32,8 @@ pub enum AgentSlotEvent {
     OpenReview(Option<String>),
     /// Refresh the active thread's account usage now.
     RefreshUsage,
+    Commit,
+    PullRequest,
 }
 
 impl EventEmitter<AgentSlotEvent> for AgentSlot {}
@@ -582,17 +584,38 @@ impl AgentSlot {
                         .overflow_y_scroll()
                         .children(rows),
                 )
-                .when(model.changes.files.len() > 1, |el| {
-                    el.child(
-                        h_flex().px_3().pb_1().child(
-                            Button::new("review-changes")
+                .child(
+                    h_flex()
+                        .px_2()
+                        .pb_1()
+                        .gap_1()
+                        .when(model.changes.files.len() > 1, |bar| {
+                            bar.child(
+                                Button::new("review-changes")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("View all")
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentSlotEvent::OpenReview(None)))),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("commit-changes")
                                 .xsmall()
                                 .ghost()
-                                .label("View all")
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentSlotEvent::OpenReview(None)))),
+                                .label("Commit…")
+                                .tooltip(crate::keybindings::tooltip("Select files to commit", "commit_changes", cx))
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentSlotEvent::Commit))),
+                        )
+                        .child(
+                            Button::new("create-pr")
+                                .xsmall()
+                                .ghost()
+                                .label("Create PR…")
+                                .tooltip(crate::keybindings::tooltip("Publish committed changes", "create_pr", cx))
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentSlotEvent::PullRequest))),
                         ),
-                    )
-                }),
+                ),
         )
     }
 }
