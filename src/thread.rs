@@ -819,6 +819,8 @@ pub struct ThreadView {
     pub overview: Overview,
     /// How much of `plain` the overview has read.
     overview_mark: usize,
+    /// How much of `plain` the overview must cover to describe the latest request.
+    latest_prompt_mark: usize,
     pub overview_busy: bool,
     overview_again: bool,
     _overview_tick: Option<Task<()>>,
@@ -953,6 +955,7 @@ impl ThreadView {
             touched: HashSet::new(),
             overview: Overview::default(),
             overview_mark: 0,
+            latest_prompt_mark: 0,
             overview_busy: false,
             overview_again: false,
             _overview_tick: None,
@@ -2339,6 +2342,11 @@ impl ThreadView {
         Some(gpui_kit::deferred(list).with_priority(1).into_any_element())
     }
 
+    /// An update for an earlier prompt can arrive after the next turn has started.
+    pub fn overview_is_live(&self) -> bool {
+        self.status == Status::Running && self.latest_prompt_mark > 0 && self.overview_mark >= self.latest_prompt_mark
+    }
+
     /// While a turn runs, refresh the overview every [`OVERVIEW_EVERY`].
     fn start_overview_ticker(&mut self, cx: &mut Context<Self>) {
         if self._overview_tick.is_some() || !self.writes_overview() {
@@ -2421,6 +2429,7 @@ impl ThreadView {
             0 => format!("User: {text}"),
             n => format!("User: {text} [{n} image{}]", if n == 1 { "" } else { "s" }),
         });
+        self.latest_prompt_mark = self.plain.len();
         self.plain_current = None;
         self.current_text = None;
     }
@@ -2776,6 +2785,8 @@ impl ThreadView {
     pub fn status_signature(&self) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.overview_is_live().hash(&mut h);
+        (self.latest_prompt_mark != 0).hash(&mut h);
         self.overview.goal.hash(&mut h);
         self.overview.now.hash(&mut h);
         self.overview.next.hash(&mut h);
@@ -7306,6 +7317,27 @@ mod tests {
             "Claude: Hello world! More."
         );
         assert_eq!(thread.read_with(cx, |t, _| t.status), Status::Idle);
+    }
+
+    #[gpui_kit::test]
+    fn overview_activity_only_applies_to_the_running_request(cx: &mut TestAppContext) {
+        let (_, thread) = open(cx);
+        thread.update(cx, |t, cx| {
+            t.push_prompt_row("First", vec![], cx);
+            let first = t.plain.len();
+            t.push_prompt_row("Second", vec![], cx);
+            t.status = Status::Running;
+            t.apply_overview(crate::overview::Overview::default(), first, cx);
+            assert!(!t.overview_is_live());
+            t.apply_overview(crate::overview::Overview::default(), t.plain.len(), cx);
+            assert!(t.overview_is_live());
+            let running = t.status_signature();
+            for status in [Status::AwaitingApproval, Status::Idle] {
+                t.status = status;
+                assert!(!t.overview_is_live());
+                assert_ne!(running, t.status_signature());
+            }
+        });
     }
 
     #[gpui_kit::test]

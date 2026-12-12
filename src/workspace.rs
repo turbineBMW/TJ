@@ -5455,37 +5455,40 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_changed_files_list_shows_ten_and_scrolls_through_the_rest(cx: &mut TestAppContext) {
+    fn the_changed_files_list_adapts_to_the_remaining_height(cx: &mut TestAppContext) {
         let (window, workspace, _, project) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         assert!(
             std::process::Command::new("git").arg("-C").arg(&project).args(["init", "-q"]).status().unwrap().success()
         );
-        for ix in 0..12 {
+        for ix in 0..30 {
             std::fs::write(project.join(format!("file-{ix:02}.md")), "new\n").unwrap();
         }
         let changes = workspace.update(cx, |w, cx| w.project_changes(cx).unwrap());
         cx.run_until_parked();
         for _ in 0..200 {
-            if changes.read_with(cx, |c, _| c.changes.files.len() == 12) {
+            if changes.read_with(cx, |c, _| c.changes.files.len() == 30) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
             cx.run_until_parked();
         }
-        assert_eq!(changes.read_with(cx, |c, _| c.changes.files.len()), 12);
+        assert_eq!(changes.read_with(cx, |c, _| c.changes.files.len()), 30);
         let bounds_of = |cx: &mut VisualTestContext, id: &'static str| {
             cx.update(|window, cx| {
                 window.render_frame(cx);
                 window.try_find(SharedString::from(id)).map(|el| el.bounds())
             })
         };
-        let row = bounds_of(cx, "change-0").expect("the first file shows").size.height;
-        let list = bounds_of(cx, "changes-list").expect("the list shows").size.height;
-        // Ten rows and the list's bottom padding: the other two are a scroll away.
-        assert!(list > row * 10.0 && list < row * 10.5, "list {list:?} is ten rows of {row:?}");
-        let last = bounds_of(cx, "change-11").expect("every file is in the list");
-        assert!(last.origin.y > bounds_of(cx, "changes-list").unwrap().bottom(), "the last file is below the fold");
+        cx.simulate_resize(size(px(1400.), px(640.)));
+        let row = bounds_of(cx, "change-0").unwrap().size.height;
+        let small = bounds_of(cx, "changes-list").unwrap().size.height;
+        assert!(small >= row * 2. && small < row * 8., "short list {small:?}, row {row:?}");
+        assert!(bounds_of(cx, "overview").unwrap().size.height > small);
+        cx.simulate_resize(size(px(1400.), px(1440.)));
+        let tall = bounds_of(cx, "changes-list").unwrap();
+        assert!(tall.size.height > row * 10., "tall list {tall:?}, row {row:?}");
+        assert!(bounds_of(cx, "change-29").unwrap().origin.y > tall.bottom());
     }
 
     #[gpui_kit::test]
