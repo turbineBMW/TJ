@@ -315,6 +315,12 @@ pub enum AgentEvent {
         name: String,
         input: Value,
     },
+    /// ACP can supply a search query or review decision on completion.
+    ToolUpdated {
+        id: String,
+        name: String,
+        input: Value,
+    },
     ToolFinished {
         id: String,
         output: String,

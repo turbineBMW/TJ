@@ -3,7 +3,7 @@
 //! follow the Omarchy theme. The header shows the tool, a one-line summary, a button that adds
 //! the call to the prompt, and a spinner, check or cross; the body is shaped for the tool (a
 //! little terminal for Bash, a diff for Edit) and scrolls once it reaches half the window. A
-//! Bash card is cut off at a fixed height and shows how long the command took; the rest opens
+//! terminal card is cut off at a fixed height and shows how long the command took; the rest opens
 //! in a dialog.
 
 use std::{cell::Cell, path::Path, rc::Rc, sync::Arc, time::Duration};
@@ -60,7 +60,8 @@ impl Family {
 pub fn kind(name: &str) -> (Family, IconName) {
     use Family::*;
     match name {
-        "Bash" | "BashOutput" | "KillShell" | "KillBash" => (Shell, IconName::SquareTerminal),
+        "Guardian Review" => (Workspace, IconName::Shield),
+        "exec_command" | "Bash" | "BashOutput" | "KillShell" | "KillBash" => (Shell, IconName::SquareTerminal),
         "Monitor" => (Shell, IconName::Activity),
         "TaskStop" => (Shell, IconName::CircleStop),
         "Read" => (Read, IconName::FileText),
@@ -101,6 +102,13 @@ pub fn kind(name: &str) -> (Family, IconName) {
 
 /// The name shown in the header: MCP tools (`mcp__server__tool`) read "server · tool".
 pub fn title(name: &str) -> String {
+    match name {
+        "exec_command" | "Bash" => return "Terminal".into(),
+        "Grep" => return "Search files".into(),
+        "WebSearch" => return "Web search".into(),
+        "WebFetch" => return "Open page".into(),
+        _ => {}
+    }
     let Some(rest) = name.strip_prefix("mcp__") else { return name.to_string() };
     let (server, tool) = rest.split_once("__").unwrap_or(("mcp", rest));
     // claude.ai connectors all carry the same prefix; the rest is the service's name.
@@ -108,10 +116,19 @@ pub fn title(name: &str) -> String {
     format!("{server} · {}", tool.replace('_', " "))
 }
 
+/// Keep provider tool names in saved events, but use one terminal presentation.
+pub fn is_terminal(name: &str) -> bool {
+    matches!(name, "Bash" | "exec_command")
+}
+
+pub fn command(input: &Value) -> Option<&str> {
+    input["command"].as_str().or_else(|| input["cmd"].as_str()).filter(|s| !s.trim().is_empty())
+}
+
 /// Cards whose body is worth watching start open: commands, edits, and a code review's
 /// findings, which `/code-review` reports only through its tool and never prints as text.
 pub fn opens_by_default(name: &str) -> bool {
-    matches!(name, "Bash" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "ReportFindings")
+    is_terminal(name) || matches!(name, "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "ReportFindings")
 }
 
 /// A code review's findings (ReportFindings), or none when the input has no list.
@@ -149,6 +166,69 @@ pub fn findings_text(input: &Value) -> String {
     if lines.is_empty() { findings_count(input) } else { format!("{}: {}", findings_count(input), lines.join("; ")) }
 }
 
+/// Drop the launcher from previews only. Keep the exact command for expansion.
+fn command_preview(command: &str) -> String {
+    if let Some((shell, rest)) = command.split_once(" -lc ")
+        && matches!(shell.rsplit('/').next(), Some("bash" | "zsh" | "sh"))
+    {
+        for quote in ['\'', '"'] {
+            if let Some(inner) = rest.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) {
+                return first_line(inner);
+            }
+        }
+        return first_line(rest);
+    }
+    first_line(command)
+}
+
+pub fn action_summary(name: &str, input: &Value) -> String {
+    let review = name == "Guardian Review";
+    let action = if review { &input["action"] } else { input };
+    let field = |key: &str| action[key].as_str().filter(|s| !s.trim().is_empty());
+    if let Some(cmd) = command(action) {
+        return command_preview(cmd);
+    }
+    if !review {
+        return "Command unavailable".into();
+    }
+    match field("type") {
+        Some("applyPatch") => match action["files"].as_array().map(Vec::as_slice) {
+            Some([file]) => format!("Edit {}", file.as_str().unwrap_or("file")),
+            Some(files) => format!("Edit {} files", files.len()),
+            None => "Apply patch".into(),
+        },
+        Some("networkAccess") => {
+            format!("Connect to {}", field("target").or_else(|| field("host")).unwrap_or("network"))
+        }
+        Some("execve") => field("program").unwrap_or("Run program").into(),
+        Some("mcpToolCall") => format!(
+            "{} · {}",
+            field("connectorName").or_else(|| field("server")).unwrap_or("MCP"),
+            field("toolName").unwrap_or("Tool call")
+        ),
+        Some("writeStdin") => "Send input to process".into(),
+        _ => field("reason").unwrap_or("Check requested permissions").into(),
+    }
+}
+
+fn verdict(review: &Value, output: &str) -> Option<String> {
+    let status = match review["status"].as_str() {
+        Some("approved") => "Approved",
+        Some("denied") => "Denied",
+        Some("aborted") => "Aborted",
+        Some("timedOut") => "Timed out",
+        // Saved threads from before structured review updates.
+        _ => match output.lines().next()?.strip_prefix("Status: ")? {
+            s @ ("Approved" | "Denied" | "Aborted" | "Timed out") => s,
+            _ => return None,
+        },
+    };
+    Some(match review["riskLevel"].as_str() {
+        Some(risk) => format!("{status} · {risk} risk"),
+        None => status.into(),
+    })
+}
+
 /// The header's one line: Bash's own description of its command, a path relative to the
 /// project, and the line range for Read. Falls back to `summary`.
 pub fn header_summary(name: &str, input: &Value, summary: &str, project: &Path) -> String {
@@ -157,7 +237,12 @@ pub fn header_summary(name: &str, input: &Value, summary: &str, project: &Path) 
         Path::new(path).strip_prefix(project).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string())
     };
     match name {
-        "Bash" => field("description").map(str::to_owned).unwrap_or_else(|| first_line(summary)),
+        n if is_terminal(n) => field("description").map(first_line).unwrap_or_else(|| action_summary(n, input)),
+        "Guardian Review" => action_summary(name, input),
+        "WebSearch" if summary.trim().is_empty() => "Search the web".into(),
+        "Grep" if summary.trim().is_empty() => {
+            field("path").map(relative).unwrap_or_else(|| "Query unavailable".into())
+        }
         "Read" => {
             let path = field("file_path").map(relative).unwrap_or_else(|| summary.to_string());
             let offset = input.get("offset").and_then(Value::as_u64);
@@ -173,7 +258,9 @@ pub fn header_summary(name: &str, input: &Value, summary: &str, project: &Path) 
         "NotebookEdit" => field("notebook_path").map(relative).unwrap_or_else(|| summary.to_string()),
         "ReportFindings" => findings_count(input),
         "Grep" | "Glob" => match field("path") {
-            Some(path) => format!("{summary} in {}", relative(path)),
+            Some(path) => {
+                format!("{summary} in {}", if Path::new(path) == project { ".".into() } else { relative(path) })
+            }
             None => summary.to_string(),
         },
         // Tools without a summary of their own: their argument values, not raw JSON.
@@ -210,7 +297,7 @@ pub struct Card<'a> {
     pub expanded: bool,
     /// Replaces the tool-shaped body (a subagent's log and report).
     pub details: Option<AnyElement>,
-    /// A Bash call's command and output, coloured.
+    /// A terminal call's command and output, coloured.
     pub shell: Option<&'a ShellText>,
     /// How long the call took, once it's known.
     pub took: Option<Duration>,
@@ -218,19 +305,19 @@ pub struct Card<'a> {
     pub scroll: &'a ScrollHandle,
 }
 
-/// The tallest a Bash card's command and output are drawn; the rest opens in a dialog. The
+/// The tallest a terminal card's command and output are drawn; the rest opens in a dialog. The
 /// height is what counts, since one long line can wrap many times.
 const SHELL_MAX_HEIGHT: Pixels = px(300.);
-/// The most lines of command and output a Bash card lays out. More than `SHELL_MAX_HEIGHT`
+/// The most lines of command and output a terminal card lays out. More than `SHELL_MAX_HEIGHT`
 /// holds; it only spares laying out text that's cut off anyway.
 pub const SHELL_LINES: usize = 30;
 /// Lines kept for the output when the command alone would fill the card.
 const SHELL_OUTPUT_LINES: usize = 10;
-/// The most characters of the command, and of the output, a Bash card lays out, for the same
+/// The most characters of the command, and of the output, a terminal card lays out, for the same
 /// reason: a line of thousands of characters wraps far past `SHELL_MAX_HEIGHT`.
 const SHELL_CHARS: usize = 4_000;
 
-/// A Bash call's command and what it printed, coloured once and kept with the row.
+/// A terminal call's command and what it printed, coloured once and kept with the row.
 #[derive(Clone)]
 pub struct ShellText {
     command: Highlighted,
@@ -348,7 +435,7 @@ pub fn quote(name: &str, input: &Value, summary: &str) -> String {
         "" => format!("About your earlier {} call:", title(name)),
         summary => format!("About your earlier {} call ({summary}):", title(name)),
     };
-    match input.get("command").and_then(Value::as_str).filter(|_| name == "Bash") {
+    match command(input).filter(|_| is_terminal(name)) {
         Some(command) => {
             let command = clean(command);
             let cut = command.lines().count() > QUOTE_LINES;
@@ -477,9 +564,9 @@ const INNER_RADIUS: Pixels = px(5.);
 
 /// What a card's clicks do.
 pub struct Actions<T, E, Q> {
-    /// The header of any card but a Bash one: open or fold the card.
+    /// The header of any card: open or fold the card.
     pub toggle: T,
-    /// "Click to expand" over the bottom of a cut-off Bash card: open all of it in a dialog.
+    /// "Click to expand" over the bottom of a cut-off terminal card: open all of it in a dialog.
     pub expand: E,
     /// The header's button: add the call to the prompt, to ask about it.
     pub quote: Q,
@@ -498,6 +585,13 @@ where
     let mono = theme.mono_font_family.clone();
     let (success, danger) = (theme.success, theme.danger);
 
+    let badge = match card.name {
+        "Guardian Review" if card.status == ToolStatus::Running => Some("Reviewing".to_owned()),
+        "Guardian Review" => verdict(&card.input["review"], card.output.unwrap_or_default()),
+        _ if card.shell.is_some() => card.took.map(took_label),
+        "Grep" | "WebSearch" | "WebFetch" => card.took.map(took_label),
+        _ => None,
+    };
     let mark = match card.status {
         ToolStatus::Running => Spinner::new().xsmall().color(look.accent).into_any_element(),
         ToolStatus::Done => Icon::new(IconName::Check).xsmall().text_color(success).into_any_element(),
@@ -510,8 +604,12 @@ where
         .px_3()
         .py_1p5()
         .bg(look.header_bg)
-        // A Bash card stays open: its body is short, and the rest is in the dialog.
-        .when(card.shell.is_none(), |el| el.cursor_pointer().on_click(toggle))
+        .cursor_pointer()
+        .on_click(toggle)
+        .when(card.shell.is_some(), |el| {
+            let icon = if card.expanded { IconName::ChevronDown } else { IconName::ChevronRight };
+            el.child(Icon::new(icon).xsmall().text_color(look.subtle))
+        })
         .child(Icon::new(icon).small().text_color(look.accent))
         .child(
             div()
@@ -530,8 +628,28 @@ where
                 .text_ellipsis()
                 .text_sm()
                 .text_color(look.subtle)
+                .when(family == Family::Shell || card.input["action"]["type"] == "command", |el| {
+                    el.font_family(mono.clone()).text_xs()
+                })
                 .child(card.summary.clone()),
         )
+        .when_some(badge, |el, label| {
+            let color = match card.status {
+                ToolStatus::Failed => danger,
+                ToolStatus::Done if card.name == "Guardian Review" => success,
+                _ => look.accent,
+            };
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .px_2()
+                    .text_xs()
+                    .bg(color.opacity(0.12))
+                    .text_color(color)
+                    .child(label),
+            )
+        })
         .when_some(card.label.clone(), |el, label| el.child(div().text_xs().text_color(look.dim).child(label)))
         .child(
             div()
@@ -593,7 +711,7 @@ where
                     .border_color(look.border)
                     .rounded_b(INNER_RADIUS)
                     .when_some(look.body_bg, |el, bg| el.bg(bg))
-                    // A Bash card is already cut off at its own height, and opens the rest in a
+                    // A terminal card is already cut off at its own height, and opens the rest in a
                     // dialog.
                     .when(card.shell.is_none(), |el| {
                         el.max_h(window.viewport_size().height * 0.5).overflow_y_scroll().track_scroll(card.scroll)
@@ -608,9 +726,8 @@ where
         .into_any_element()
 }
 
-/// A Bash card's body: the command and its output cut off at `SHELL_MAX_HEIGHT`, with a
-/// "Click to expand" over the bottom when there's more, then any pictures, and how long the
-/// command took.
+/// A terminal card's body: the command and its output cut off at `SHELL_MAX_HEIGHT`, with a
+/// "Click to expand" over the bottom when there's more, then any pictures.
 fn shell_card_body(
     card: &Card,
     shell: &ShellText,
@@ -659,9 +776,9 @@ fn shell_card_body(
         });
     v_flex()
         .gap_2()
+        .when_some(card.input["cwd"].as_str(), |el, cwd| el.child(div().text_color(look.dim).child(cwd.to_owned())))
         .child(clipped)
         .children(card.pictures.iter().map(|p| picture_block(p, look)))
-        .when_some(card.took, |el, took| el.child(div().text_color(look.dim.opacity(0.8)).child(took_label(took))))
         .into_any_element()
 }
 
@@ -676,6 +793,19 @@ fn tool_body(card: &Card, look: &Look, mono: SharedString, sans: SharedString) -
     let error_only = |out: Option<String>| out.filter(|_| failed).map(|o| output_block(o, look.error));
 
     let parts: Vec<AnyElement> = match card.name {
+        "Guardian Review" => {
+            let mut parts = Vec::new();
+            if let Some(cwd) = input["action"]["cwd"].as_str() {
+                parts.push(output_block(cwd.into(), look.dim));
+            }
+            if let Some(out) = output {
+                parts.push(output_block(out, look.text));
+            } else {
+                parts
+                    .push(output_block(arguments(&input["action"]).unwrap_or_else(|| card.summary.clone()), look.text));
+            }
+            parts
+        }
         "Edit" => {
             let old = str_field("old_string").unwrap_or_default();
             let new = str_field("new_string").unwrap_or_default();
@@ -841,7 +971,7 @@ fn shell_body(
         .into_any_element()
 }
 
-/// A shell's whole command and output, in the Bash card's colours, as the activity dialog
+/// A shell's whole command and output, in the terminal card's colours, as the activity dialog
 /// shows it, with how long it took under it when that's known.
 pub fn shell_panel(shell: &ShellText, took: Option<Duration>, cx: &App) -> AnyElement {
     let look = look(Family::Shell, cx);
@@ -1044,6 +1174,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn codex_previews_handle_saved_inputs_and_only_report_explicit_verdicts() {
+        let project = Path::new("/p");
+        assert_eq!(
+            super::verdict(&json!({"status":"approved","riskLevel":"low"}), ""),
+            Some("Approved · low risk".into())
+        );
+        let cmd = json!({"command":"/usr/bin/bash -lc 'git status'"});
+        let review = json!({"turnId":"internal", "action":cmd});
+        assert_eq!(header_summary("Guardian Review", &review, "{}", project), "git status");
+        assert_eq!(header_summary("exec_command", &cmd, "{}", project), "git status");
+        assert_eq!(header_summary("exec_command", &json!({}), "{}", project), "Command unavailable");
+        assert_eq!(header_summary("Grep", &json!({"pattern":""}), "", project), "Query unavailable");
+        assert_eq!(super::verdict(&json!({}), "Status: Denied\nAction: exec git push"), Some("Denied".into()));
+        assert_eq!(super::verdict(&json!({}), "Action: echo Approved"), None);
+    }
+
+    #[test]
     fn every_known_tool_has_a_family_and_unknown_ones_fall_back() {
         assert_eq!(kind("Bash").0, Family::Shell);
         assert_eq!(kind("Edit").0, Family::Write);
@@ -1056,7 +1203,8 @@ mod tests {
     fn mcp_tools_are_titled_by_server_and_tool() {
         assert_eq!(title("mcp__claude_ai_Gmail__search_threads"), "Gmail · search threads");
         assert_eq!(title("mcp__github__create_issue"), "github · create issue");
-        assert_eq!(title("Bash"), "Bash");
+        assert_eq!(title("Bash"), "Terminal");
+        assert_eq!(title("exec_command"), "Terminal");
     }
 
     #[test]
@@ -1132,7 +1280,7 @@ mod tests {
         let bash = json!({ "command": "git status\ngit diff" });
         assert_eq!(
             quote("Bash", &bash, "Check the tree"),
-            "About your earlier Bash call (Check the tree):\n```\n$ git status\ngit diff\n```"
+            "About your earlier Terminal call (Check the tree):\n```\n$ git status\ngit diff\n```"
         );
         let long = json!({ "command": "x\n".repeat(30) });
         assert!(quote("Bash", &long, "").ends_with("x\n…\n```"));

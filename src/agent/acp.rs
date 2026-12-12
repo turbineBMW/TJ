@@ -1190,6 +1190,20 @@ impl Parser {
                     events.push(AgentEvent::ToolStarted { id: extra, name, input });
                 }
             }
+        } else if id.starts_with("guardian_assessment:")
+            && !self.finished.contains(id)
+            && update["rawOutput"]["action"].is_object()
+            && update["rawOutput"]["review"].is_object()
+        {
+            let result = &update["rawOutput"];
+            events.push(AgentEvent::ToolUpdated {
+                id: id.into(),
+                name: "Guardian Review".into(),
+                input: json!({"action":result["action"],"review":result["review"]}),
+            });
+        } else if update["rawInput"]["type"] == "webSearch" && !self.finished.contains(id) {
+            let (name, input) = map_tool(update);
+            events.push(AgentEvent::ToolUpdated { id: id.into(), name, input });
         }
         if let Some(data) = update["_meta"]["terminal_output_delta"]["data"].as_str() {
             let output = self.terminal_output.entry(id.to_owned()).or_default();
@@ -1265,6 +1279,37 @@ pub fn map_tool(call: &Value) -> (String, Value) {
         .unwrap_or(Value::Null);
     let name = call["name"].as_str().unwrap_or_default();
     let kind = call["kind"].as_str().unwrap_or_default();
+    if args["type"] == "webSearch" || (kind == "search" && title.starts_with("Web search")) {
+        let action = &args["action"];
+        if action["type"] == "openPage" && action["url"].is_string() {
+            return ("WebFetch".into(), json!({"url":action["url"]}));
+        }
+        let query = title
+            .strip_prefix("Web search: ")
+            .or_else(|| title.starts_with("Find in page").then_some(title.as_str()))
+            .or_else(|| action["query"].as_str())
+            .or_else(|| args["query"].as_str())
+            .unwrap_or_default();
+        return ("WebSearch".into(), json!({"query":query}));
+    }
+    if name == "exec_command" {
+        match kind {
+            "search" => {
+                let pattern = text(&["pattern", "query"])
+                    .filter(|q| !q.is_empty())
+                    .unwrap_or_else(|| title.strip_prefix("Search for ").unwrap_or(&title).to_owned());
+                return ("Grep".into(), json!({"pattern":pattern, "path":path}));
+            }
+            "read" if path.is_some() => return ("Read".into(), json!({"file_path":path})),
+            _ => {
+                let mut input = if args.is_object() { args.clone() } else { json!({}) };
+                if !input["command"].is_string() {
+                    input["command"] = json!(text(&["cmd"]).unwrap_or(title));
+                }
+                return (name.into(), input);
+            }
+        }
+    }
     if kind == "other" && (args["agentThreadId"].is_string() || args["senderThreadId"].is_string()) {
         let prompt = text(&["prompt"]).unwrap_or(title);
         return (
@@ -1759,6 +1804,31 @@ mod tests {
         let models = Catalog::read(&reply).choices("Codex");
         assert_eq!(models[1].efforts, ["low"]);
         assert_eq!(models[2].efforts, ["xhigh"]);
+    }
+
+    #[test]
+    fn codex_named_commands_keep_their_search_and_read_titles() {
+        let call = |kind: &str, title: &str| json!({"name":"exec_command", "kind":kind, "title":title});
+        let (name, input) = map_tool(&call("search", "Search for 'guardian' in src"));
+        assert_eq!(name, "Grep");
+        assert_eq!(input["pattern"], "'guardian' in src");
+        let mut read = call("read", "Read file 'src/main.rs'");
+        read["locations"] = json!([{"path":"src/main.rs"}]);
+        assert_eq!(map_tool(&read), ("Read".into(), json!({"file_path":"src/main.rs"})));
+        assert_eq!(map_tool(&call("execute", "cargo test")).1["command"], "cargo test");
+    }
+
+    #[test]
+    fn codex_web_search_updates_the_existing_card_with_the_final_query() {
+        let mut parser = Parser::default();
+        let start = parser.update(&json!({"sessionUpdate":"tool_call","toolCallId":"w","kind":"search",
+            "title":"Web search","rawInput":{"type":"webSearch","query":""}}));
+        assert!(matches!(&start[..], [AgentEvent::ToolStarted{name,..}] if name == "WebSearch"));
+        let done = parser.update(&json!({"sessionUpdate":"tool_call_update","toolCallId":"w",
+            "status":"completed","title":"Web search: guardian review",
+            "rawInput":{"type":"webSearch","query":""}}));
+        assert!(matches!(&done[..], [AgentEvent::ToolUpdated{id,input,..},AgentEvent::ToolFinished{..}]
+            if id=="w" && input["query"]=="guardian review"));
     }
 
     #[test]

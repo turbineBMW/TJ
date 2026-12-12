@@ -56,7 +56,7 @@ impl Kind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Kind::Shell => "Bash",
+            Kind::Shell => "Terminal",
             Kind::Background => "Background shell",
             Kind::Subagent => "Subagent",
         }

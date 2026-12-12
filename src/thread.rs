@@ -549,7 +549,12 @@ fn activity_item(tool: &ToolRow) -> Option<activity::Item> {
             };
             (activity::Kind::Background, command(), state, Some("background".to_string()))
         }
-        ("Bash", None, _) => (activity::Kind::Shell, command(), state(tool.status), tool.took.map(activity::took)),
+        (_, None, _) if tool.shell.is_some() => (
+            activity::Kind::Shell,
+            text("description").map(tool_card::first_line).unwrap_or_else(|| tool.summary.clone()),
+            state(tool.status),
+            tool.took.map(activity::took),
+        ),
         ("Agent" | "Task", _, sub) => {
             let sub = sub.as_ref();
             let agent_type = sub.and_then(|s| s.agent_type.clone()).or(text("subagent_type").map(str::to_owned));
@@ -2600,7 +2605,7 @@ impl ThreadView {
         }
         Some(activity::Detail {
             item,
-            command: text("command").unwrap_or_default(),
+            command: tool_card::command(&tool.input).unwrap_or_default().to_owned(),
             shell: tool.shell.clone(),
             took: tool.took,
             output: tool.output.clone(),
@@ -3133,9 +3138,8 @@ impl ThreadView {
                 self.plain_current = None;
                 let expanded = tool_card::opens_by_default(&name);
                 let background = is_background(&name, &input).then(Background::default);
-                let shell = (name == "Bash").then(|| {
-                    tool_card::ShellText::new(input.get("command").and_then(Value::as_str).unwrap_or_default())
-                });
+                let shell = tool_card::is_terminal(&name)
+                    .then(|| tool_card::ShellText::new(tool_card::command(&input).unwrap_or_default()));
                 self.push_row(
                     Row::Tool(ToolRow {
                         id,
@@ -3155,6 +3159,16 @@ impl ThreadView {
                     }),
                     cx,
                 );
+            }
+            AgentEvent::ToolUpdated { id, name, input } => {
+                if let Some(ix) = self.tool_row(&id)
+                    && let Row::Tool(tool) = &mut self.rows[ix]
+                {
+                    tool.summary = tool_summary(&name, &input);
+                    tool.name = name;
+                    tool.input = input;
+                    self.remeasure(ix, cx);
+                }
             }
             AgentEvent::ToolFinished { id, output, is_error, images, took_ms } => {
                 let images: Vec<_> = images.iter().filter_map(|image| self.tool_image(image)).collect();
@@ -3183,7 +3197,7 @@ impl ThreadView {
                         if let Some(shell) = &mut tool.shell {
                             shell.finish(&output, is_error);
                         }
-                        let command = tool.input.get("command").and_then(Value::as_str).unwrap_or_default();
+                        let command = tool_card::command(&tool.input).unwrap_or_default();
                         if !self.replaying && !is_error && tool.name == "Bash" && crate::tracked::opens_pr(command) {
                             let urls = crate::tracked::pr_links(&output);
                             if !urls.is_empty() {
@@ -4792,7 +4806,7 @@ pub fn title_from(prompt: &str) -> String {
 pub fn tool_summary(name: &str, input: &Value) -> String {
     let field = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_owned);
     let found = match name {
-        "Bash" => field("command"),
+        "Bash" | "exec_command" | "Guardian Review" => Some(tool_card::action_summary(name, input)),
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => field("file_path").or(field("notebook_path")),
         "Glob" | "Grep" => field("pattern"),
         "WebFetch" => field("url"),
@@ -5490,13 +5504,13 @@ mod tests {
 
     /// A thread that ran `echo short` (printing "ok") and `echo long` (printing 300 lines);
     /// returns the two cards' rows.
-    fn two_bash_cards(thread: &Entity<ThreadView>, cx: &mut VisualTestContext) -> (usize, usize) {
+    fn two_terminal_cards(thread: &Entity<ThreadView>, cx: &mut VisualTestContext) -> (usize, usize) {
         let long: String = (1..=300).map(|i| format!("line {i}\n")).collect();
         thread.update(cx, |t, cx| {
             t.send("Run two commands", cx);
-            for (id, output) in [("short", "ok"), ("long", long.as_str())] {
+            for (id, name, output) in [("short", "Bash", "ok"), ("long", "exec_command", long.as_str())] {
                 let input = serde_json::json!({ "command": format!("echo {id}"), "description": format!("Say {id}") });
-                t.handle(AgentEvent::ToolStarted { id: id.into(), name: "Bash".into(), input }, cx);
+                t.handle(AgentEvent::ToolStarted { id: id.into(), name: name.into(), input }, cx);
                 t.handle(
                     AgentEvent::ToolFinished {
                         id: id.into(),
@@ -5551,11 +5565,43 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_long_bash_card_is_cut_short_and_opens_in_a_dialog(cx: &mut TestAppContext) {
+    fn replay_restores_codex_terminal_output_and_duration(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        thread.update(cx, |t, cx| {
+            let event = |event| super::Record::Event { event };
+            let command = "/usr/bin/bash -lc 'git status'";
+            t.replay(
+                vec![
+                    event(AgentEvent::ToolStarted {
+                        id: "saved".into(),
+                        name: "exec_command".into(),
+                        input: serde_json::json!({"command":command,"cwd":"/project"}),
+                    }),
+                    event(AgentEvent::ToolFinished {
+                        id: "saved".into(),
+                        output: "clean".into(),
+                        is_error: false,
+                        images: vec![],
+                        took_ms: Some(420),
+                    }),
+                ],
+                cx,
+            );
+            let detail = t.activity_detail("saved").unwrap();
+            assert_eq!(detail.command, command);
+            assert_eq!(detail.output.as_deref(), Some("clean"));
+            assert_eq!(detail.took.unwrap().as_millis(), 420);
+            assert!(detail.shell.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn terminal_cards_fold_and_long_output_opens_in_a_dialog(cx: &mut TestAppContext) {
         use gpui_kit::component::WindowExt as _;
         let (window, thread) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
-        let (short, long) = two_bash_cards(&thread, cx);
+        let (short, long) = two_terminal_cards(&thread, cx);
         let tool = |ix: usize, cx: &mut VisualTestContext| {
             thread.read_with(cx, |t, _| match &t.rows[ix] {
                 Row::Tool(tool) => (tool.expanded, tool.shell.as_ref().unwrap().is_cut(), tool.took.is_some()),
@@ -5566,10 +5612,15 @@ mod tests {
         assert_eq!(tool(short, cx), (true, false, true));
         assert_eq!(tool(long, cx), (true, true, true));
 
-        // The header neither folds a Bash card nor opens the dialog.
+        // Folding preserves the highlighted output and timing for both providers.
         for ix in [short, long] {
-            cx.update(|window, cx| window.click(gpui_kit::SharedString::from(format!("tool-{ix}")), cx));
-            assert!(tool(ix, cx).0);
+            for expanded in [false, true] {
+                cx.update(|window, cx| {
+                    window.click(gpui_kit::SharedString::from(format!("tool-{ix}")), cx);
+                    window.render_frame(cx);
+                });
+                assert_eq!(tool(ix, cx), (expanded, ix == long, true));
+            }
         }
         assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
 
@@ -5856,7 +5907,7 @@ mod tests {
     fn a_tool_card_is_added_to_the_prompt_and_sent_with_the_question(cx: &mut TestAppContext) {
         let (window, thread) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
-        let (short, long) = two_bash_cards(&thread, cx);
+        let (short, long) = two_terminal_cards(&thread, cx);
         let click = |id: String, cx: &mut VisualTestContext| {
             cx.update(|window, cx| {
                 window.click(gpui_kit::SharedString::from(id), cx);
@@ -5871,12 +5922,12 @@ mod tests {
         click(format!("tool-ask-{short}"), cx);
         click(format!("tool-ask-{short}"), cx);
         click(format!("tool-ask-{long}"), cx);
-        assert_eq!(labels(cx), ["Bash · Say short", "Bash · Say long"]);
+        assert_eq!(labels(cx), ["Terminal · Say short", "Terminal · Say long"]);
         assert!(cx.update(|window, cx| thread.read(cx).prompt_focus(cx).is_focused(window)));
 
         // A chip's own button takes it out again.
         cx.update(|window, cx| window.click(("remove-quote", 1usize), cx));
-        assert_eq!(labels(cx), ["Bash · Say short"]);
+        assert_eq!(labels(cx), ["Terminal · Say short"]);
 
         // The message names the call before what was typed.
         thread.update(cx, |t, cx| t.handle(turn_finished(None), cx));
@@ -5887,7 +5938,7 @@ mod tests {
         let sent = thread.read_with(cx, |t, _| t.plain.last().cloned().unwrap());
         assert_eq!(
             sent,
-            "User: About your earlier Bash call (Say short):\n```\n$ echo short\n```\n\nWhy did it print that?"
+            "User: About your earlier Terminal call (Say short):\n```\n$ echo short\n```\n\nWhy did it print that?"
         );
         assert!(labels(cx).is_empty());
     }
