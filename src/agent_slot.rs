@@ -22,8 +22,6 @@ use crate::thread::ThreadView;
 /// How wide the status column is: as wide as the sidebar, so the two sides match.
 pub const STATUS_WIDTH: f32 = crate::workspace::SIDEBAR_WIDTH;
 
-/// How many changed files show at once; the list scrolls through the rest.
-const CHANGES_SHOWN: f32 = 10.;
 /// A changed file's row height, in rems: room for a line of small text and a little air.
 const CHANGE_ROW: f32 = 1.75;
 
@@ -123,17 +121,21 @@ impl AgentSlot {
                 .gap_2()
                 .px_2()
                 .pb_2()
-                // The overview takes the space, and scrolls when it runs out.
-                .child(self.overview(&view, cx).flex_1().min_h_0())
-                .children(self.activity_list(&view, card, cx).map(section))
-                .children(self.changes_list(&view, card, cx).map(section))
+                // Size the lists against the space left after Usage, including its optional meters.
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_2()
+                        .child(self.overview(&view, cx).flex_1().min_h_0().test_support())
+                        .children(self.activity_list(&view, card, cx).map(section))
+                        .children(self.changes_list(&view, card, cx).map(section)),
+                )
                 .child(section(self.metrics(&view, cx)).test_support())
                 .into_any_element(),
         )
     }
 
-    /// Goal, Now, Next and tasks for the thread, like pi's session sidebar, in the sidebar's
-    /// colours. Every part always shows, saying so when there's nothing yet.
     fn overview(&self, view: &Entity<ThreadView>, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = view.read(cx);
         let ov = &t.overview;
@@ -142,53 +144,64 @@ impl AgentSlot {
         let label =
             |text: &'static str| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text);
         let empty = |text: &'static str| div().text_sm().italic().text_color(muted).child(text);
-        let field = |name: &'static str, value: &Option<String>, color: Hsla, none: &'static str| {
-            v_flex().gap_0p5().child(label(name)).child(match value.clone() {
-                Some(value) => div().text_sm().text_color(color).child(value),
-                None => empty(none),
-            })
+        let field = |name: &'static str, value: &str, color: Hsla| {
+            v_flex().gap_0p5().child(label(name)).child(div().text_sm().text_color(color).child(value.to_owned()))
         };
-        let tasks = ov.tasks.iter().map(|task| {
+        let running = t.overview_is_live();
+        let now = ov.now.as_ref().filter(|_| running);
+        let current = ov.tasks.iter().position(|task| !task.done).filter(|_| running);
+        let tasks = ov.tasks.iter().enumerate().map(|(ix, task)| {
+            let active = current == Some(ix);
+            let (mark, color) = if task.done {
+                ("✓", muted)
+            } else if active {
+                ("●", accent)
+            } else {
+                ("○", fg.opacity(0.8))
+            };
             h_flex()
-                .gap_2()
+                .gap_1()
                 .items_start()
                 .text_sm()
-                .child(div().text_color(if task.done { muted } else { accent }).child(if task.done {
-                    "✓"
-                } else {
-                    "○"
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .when(task.done, |el| el.text_color(muted).line_through())
-                        .child(task.text.clone()),
-                )
+                .text_color(color)
+                .when(task.done, |el| el.text_xs())
+                .when(active, |el| el.text_base().font_weight(FontWeight::BOLD).py_1())
+                .child(div().w_4().flex_none().child(mark))
+                .child(div().flex_1().min_w_0().child(task.text.clone()))
         });
         let written = matches!(
             t.agent_kind,
             crate::agent::AgentKind::Claude | crate::agent::AgentKind::Codex | crate::agent::AgentKind::Antigravity
         );
-        let body = v_flex()
-            .gap_2()
-            .child(field("GOAL", &ov.goal, fg, "No goal established yet"))
-            .child(field("NOW", &ov.now, accent, "Nothing in progress"))
-            .child(field("NEXT", &ov.next, fg, "No next steps established yet"))
-            .child(
-                v_flex()
-                    .gap_0p5()
-                    .child(h_flex().gap_1().child(label("TASKS")).when(!ov.tasks.is_empty(), |el| {
-                        el.child(div().text_xs().text_color(muted).child(format!(
-                            "{}/{}",
-                            ov.done_count(),
-                            ov.tasks.len()
-                        )))
-                    }))
-                    .children(tasks)
-                    .when(ov.tasks.is_empty(), |el| el.child(empty("No tasks yet"))),
-            );
-        let body = if written { body } else { v_flex().child(empty("No overview available for this agent.")) };
+        let body = if !written {
+            v_flex().child(empty("No overview available for this agent."))
+        } else if ov.goal.is_none() && now.is_none() && ov.next.is_none() && ov.tasks.is_empty() {
+            v_flex().py_3().child(empty(if t.is_fresh() {
+                "Send a message to start tracking goals and tasks here."
+            } else {
+                "Goals and tasks will appear as the conversation develops."
+            }))
+        } else {
+            v_flex()
+                .gap_3()
+                .children(ov.goal.as_ref().map(|goal| field("GOAL", goal, fg)))
+                .children(now.map(|now| field("NOW", now, accent)))
+                .when(!ov.tasks.is_empty(), |body| {
+                    body.child(
+                        v_flex()
+                            .gap_1()
+                            .child(h_flex().gap_2().child(label("TASKS")).child(
+                                div().text_xs().text_color(muted).child(format!(
+                                    "{}/{}",
+                                    ov.done_count(),
+                                    ov.tasks.len()
+                                )),
+                            ))
+                            .children(tasks),
+                    )
+                })
+                .children(ov.next.as_ref().map(|next| field("NEXT", next, fg)))
+        };
         let view = view.clone();
         v_flex()
             .id("overview")
@@ -214,7 +227,7 @@ impl AgentSlot {
                         )
                     }),
             )
-            .child(body)
+            .child(body.flex_none())
     }
 
     /// The agent's numbers, pinned to the bottom of the column: the account's usage limits as
@@ -487,7 +500,7 @@ impl AgentSlot {
         Some(
             v_flex()
                 .id("activity")
-                .max_h(relative(0.35))
+                .max_h(relative(0.25))
                 .child(
                     h_flex()
                         .px_3()
@@ -561,9 +574,9 @@ impl AgentSlot {
         Some(
             v_flex()
                 .id("changes")
-                .max_h(relative(0.4))
+                .max_h(relative(0.36))
                 .child(
-                    h_flex().px_3().py_1().gap_2().child(
+                    h_flex().flex_none().px_3().py_1().gap_2().child(
                         h_flex()
                             .gap_1()
                             .text_xs()
@@ -573,19 +586,10 @@ impl AgentSlot {
                             .child(div().text_color(deleted).child(format!("−{}", model.changes.deletions()))),
                     ),
                 )
-                // Ten files show; the rest are a scroll away.
-                .child(
-                    div()
-                        .id("changes-list")
-                        .test_support()
-                        .pb_1()
-                        .min_h_0()
-                        .max_h(rems(CHANGE_ROW * CHANGES_SHOWN + 0.25))
-                        .overflow_y_scroll()
-                        .children(rows),
-                )
+                .child(div().id("changes-list").test_support().pb_1().min_h_0().overflow_y_scroll().children(rows))
                 .child(
                     h_flex()
+                        .flex_none()
                         .px_2()
                         .pb_1()
                         .gap_1()
