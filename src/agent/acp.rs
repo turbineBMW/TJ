@@ -91,8 +91,7 @@ impl AcpOptions {
         }
     }
 
-    /// What `session/new` and `session/resume` are given. Antigravity appends `_meta`'s
-    /// system prompt to its own; other agents ignore it.
+    /// What `session/new` and `session/resume` are given. Both adapters append TJ’s instructions.
     fn session_params(&self) -> Value {
         let servers = match &self.notes {
             Some(notes) => json!([{
@@ -103,13 +102,22 @@ impl AcpOptions {
             }]),
             None => json!([]),
         };
-        json!({
+        let mut params = json!({
             "cwd": self.cwd.display().to_string(),
             "mcpServers": servers,
-            "_meta": { "antigravity": { "systemPrompt": {
-                "append": super::claude::instructions(self.notes.is_some(), self.eighty_twenty),
-            }}},
-        })
+        });
+        let instructions = super::claude::instructions(self.notes.is_some(), self.eighty_twenty);
+        if self.agent == AgentKind::Codex {
+            params["systemPrompt"] = json!({
+                "mode": "append",
+                "content": [{"type": "text", "text": format!(
+                    "When you need to ask the user a question, use request_user_input_async when available so TJ can show its question dialog.\n\n{instructions}"
+                )}],
+            });
+        } else {
+            params["_meta"] = json!({"antigravity": {"systemPrompt": {"append": instructions}}});
+        }
+        params
     }
 }
 
@@ -254,6 +262,7 @@ enum AskedKind {
 struct ElicitedQuestion {
     /// Schema key for selected option(s), e.g. `"q1"`.
     select_key: String,
+    codex_other: bool,
     /// Schema key for a free-form "Other" answer, e.g. `"q1_other"`.
     other_key: Option<String>,
     question: String,
@@ -689,6 +698,12 @@ impl Inner {
                 let _ = tx.send(result);
             }
             Pending::Prompt(started) => {
+                if self.agent == AgentKind::Codex
+                    && let Ok(reply) = &result
+                    && let Some(cost) = super::pricing::codex_cost(reply)
+                {
+                    self.emit(AgentEvent::CostEstimate(cost));
+                }
                 parser.end_turn();
                 self.emit(turn_finished(self.agent.label(), result, started.elapsed()));
                 // ThreadView requests usage on TurnFinished. Standalone agy sessions
@@ -1465,6 +1480,53 @@ fn tool_output(call: &Value) -> String {
     }
 }
 
+/// Codex names each question independently and links the optional note by question ID.
+/// Keep those wire keys for the reply, while showing just one Other field in the modal.
+fn codex_questions(props: &serde_json::Map<String, Value>) -> Option<(Vec<ElicitedQuestion>, Value)> {
+    let mut questions = Vec::new();
+    let mut cards = Vec::new();
+    let mut notes = std::collections::HashMap::new();
+    for (key, spec) in props {
+        let meta = &spec["_meta"]["codex"];
+        if spec["type"] != "string" || meta["isSecret"] != false {
+            return None;
+        }
+        if meta["role"] == "user_note" {
+            notes.insert(meta["questionId"].as_str()?, key);
+        }
+    }
+    for (key, spec) in props {
+        let meta = &spec["_meta"]["codex"];
+        if meta["role"] == "user_note" {
+            continue;
+        }
+        let question = spec["title"].as_str()?;
+        let other_key = notes.remove(key.as_str()).cloned();
+        let mut options = Vec::new();
+        let mut choices = Vec::new();
+        for choice in spec["oneOf"].as_array().into_iter().flatten() {
+            let value = choice["const"].as_str()?;
+            if other_key.is_some() && value == "None of the above" {
+                continue;
+            }
+            let label = choice["title"].as_str().unwrap_or(value);
+            options.push((value.to_string(), label.to_string()));
+            choices.push(json!({"label": label, "description": choice["description"].as_str().unwrap_or_default()}));
+        }
+        cards.push(json!({"question": question, "header": spec["description"].as_str().unwrap_or_default(),
+            "multiSelect": false, "options": choices}));
+        questions.push(ElicitedQuestion {
+            codex_other: true,
+            select_key: key.clone(),
+            other_key,
+            question: question.into(),
+            options,
+            multi: false,
+        });
+    }
+    (!questions.is_empty() && notes.is_empty()).then(|| (questions, json!({"questions": cards})))
+}
+
 /// Recognize an ACP `elicitation/create` carrying Antigravity's `ask_question` tool (`q1`..`qN`
 /// with optional `q{i}_other` free-form fields) and reshape it into Claude's `AskUserQuestion`
 /// input so TJ's question modal answers it directly.
@@ -1475,6 +1537,9 @@ fn parse_question_elicitation(params: &Value) -> Option<(Vec<ElicitedQuestion>, 
     let props = params.get("requestedSchema")?.get("properties")?.as_object()?;
     if props.is_empty() {
         return None;
+    }
+    if props.values().any(|spec| spec["_meta"]["codex"].is_object()) {
+        return codex_questions(props);
     }
     let mut questions = Vec::new();
     let mut consumed = 0usize;
@@ -1501,7 +1566,14 @@ fn parse_question_elicitation(params: &Value) -> Option<(Vec<ElicitedQuestion>, 
         if options.is_empty() && other_key.is_none() {
             return None;
         }
-        questions.push(ElicitedQuestion { select_key: key, other_key, question: title, options, multi });
+        questions.push(ElicitedQuestion {
+            codex_other: false,
+            select_key: key,
+            other_key,
+            question: title,
+            options,
+            multi,
+        });
     }
     if questions.is_empty() || consumed != props.len() {
         return None;
@@ -1571,6 +1643,9 @@ fn question_elicitation_reply(questions: &[ElicitedQuestion], decision: &Decisio
                 } else if let Some((value, _)) = q.options.iter().find(|(_, label)| label == answer) {
                     content.insert(q.select_key.clone(), json!(value));
                 } else if let Some(other) = &q.other_key {
+                    if q.codex_other {
+                        content.insert(q.select_key.clone(), json!("None of the above"));
+                    }
                     content.insert(other.clone(), json!(answer));
                 } else {
                     content.insert(q.select_key.clone(), json!(answer));
@@ -1762,6 +1837,46 @@ mod tests {
     }
 
     #[test]
+    fn codex_appends_tj_instructions_and_honors_summary_setting() {
+        let mut options = AcpOptions::codex(PathBuf::from("/project"));
+        for enabled in [true, false] {
+            options.eighty_twenty = enabled;
+            let params = options.session_params();
+            let prompt = &params["systemPrompt"];
+            assert_eq!(prompt["mode"], "append");
+            let text = prompt["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(super::super::claude::TJ_INSTRUCTIONS));
+            assert_eq!(text.contains(crate::summary::INSTRUCTIONS), enabled);
+        }
+    }
+
+    #[test]
+    fn codex_questions_keep_choices_free_text_and_note_keys() {
+        let mut params = json!({"mode":"form","requestedSchema":{"properties":{
+            "fruit":{"type":"string","title":"Which fruit?", "description":"Fruit",
+                "_meta":{"codex":{"isOther":true,"isSecret":false}},
+                "oneOf":[{"const":"Pear","title":"Pear","description":"Fresh"},{"const":"None of the above"}]},
+            "note":{"type":"string","_meta":{"codex":{"questionId":"fruit","role":"user_note","isSecret":false}}},
+            "size":{"type":"string","title":"How many?","_meta":{"codex":{"isOther":false,"isSecret":false}}}
+        }}});
+        let (questions, input) = parse_question_elicitation(&params).unwrap();
+        assert_eq!(questions.len(), 2);
+        assert_eq!(input["questions"][0]["options"], json!([{"label":"Pear","description":"Fresh"}]));
+        let reply = |fruit: &str| {
+            question_elicitation_reply(
+                &questions,
+                &Decision::Answer {
+                    answers: [("Which fruit?".into(), fruit.into()), ("How many?".into(), "Two".into())].into(),
+                },
+            )
+        };
+        assert_eq!(reply("Pear")["content"], json!({"fruit":"Pear","size":"Two"}));
+        assert_eq!(reply("Apple")["content"], json!({"fruit":"None of the above","note":"Apple","size":"Two"}));
+        params["requestedSchema"]["properties"]["size"]["_meta"]["codex"]["isSecret"] = json!(true);
+        assert!(parse_question_elicitation(&params).is_none());
+    }
+
+    #[test]
     fn codex_answer_starts_and_finishes_a_turn_without_another_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let mut options = AcpOptions::codex(dir.path().to_owned());
@@ -1777,9 +1892,9 @@ mod tests {
             echo '{"id":2,"result":{"sessionId":"parent","modes":{"currentModeId":"read-only"}}}'
             read -r prompt
             status parent active
-            echo '{"id":10,"method":"elicitation/create","params":{"sessionId":"parent","message":"Continue?","mode":"form","requestedSchema":{"type":"object","properties":{}}}}'
+            echo '{"id":10,"method":"elicitation/create","params":{"sessionId":"parent","message":"Continue?","mode":"form","requestedSchema":{"type":"object","properties":{"question_0":{"type":"string","title":"Continue?","_meta":{"codex":{"isOther":false,"isSecret":false}}}}}}}'
             status parent idle
-            echo '{"id":3,"result":{"stopReason":"end_turn"}}'
+            echo '{"id":3,"result":{"stopReason":"end_turn","_meta":{"quota":{"model_usage":[{"model":"gpt-6.3-astra","token_count":{"inputTokens":1000,"cachedInputTokens":1000,"cacheWriteInputTokens":1000,"outputTokens":1000,"reasoningOutputTokens":500}}]}}}}'
             read -r answer
             status parent active
             status parent active
@@ -1796,7 +1911,14 @@ mod tests {
             async {
                 while let Ok(event) = events.recv().await {
                     match event {
-                        AgentEvent::PermissionRequested(request) => question = Some(request),
+                        AgentEvent::PermissionRequested(request) => {
+                            assert_eq!(request.tool_name, "AskUserQuestion");
+                            question = Some(request);
+                        }
+                        AgentEvent::CostEstimate(cost) => {
+                            assert!((cost - 0.0584).abs() < 1e-10);
+                            seen.push("estimate");
+                        }
                         AgentEvent::TurnStarted => seen.push("start"),
                         AgentEvent::TextDelta(text) if text == "Done" => seen.push("reply"),
                         AgentEvent::TurnFinished { is_error: false, .. } => {
@@ -1805,7 +1927,7 @@ mod tests {
                                 session
                                     .respond(
                                         &request,
-                                        Decision::Elicit { action: ElicitAction::Accept, content: Some(json!({})) },
+                                        Decision::Answer { answers: [("Continue?".into(), "Yes".into())].into() },
                                     )
                                     .unwrap();
                             }
@@ -1820,7 +1942,7 @@ mod tests {
                 panic!("timed out waiting for the follow-up");
             },
         ));
-        assert_eq!(seen, ["finish", "start", "reply", "finish"]);
+        assert_eq!(seen, ["estimate", "finish", "start", "reply", "finish"]);
     }
 
     #[test]

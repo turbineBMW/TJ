@@ -36,7 +36,7 @@ pub struct Settings {
     pub ui_font: Option<String>,
     /// The monospace family, for code, tool output and the terminal; `None` for the default.
     pub mono_font: Option<String>,
-    /// Ask Claude to end finished work with an 80/20 summary (see `summary`); new sessions only.
+    /// Ask the agent to end finished work with an 80/20 summary (see `summary`); new sessions only.
     pub eighty_twenty: bool,
     /// Refresh an account's usage in the background when the saved reading is older than this
     /// many minutes (`0` turns automatic refresh off).

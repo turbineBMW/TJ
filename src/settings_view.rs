@@ -1088,7 +1088,7 @@ impl SettingsView {
                 RowKind::EightyTwenty,
                 picked,
                 "80/20 summaries",
-                Some("Claude ends finished work with its result, your next steps and any decision, shown as a card. New threads pick up a change.".into()),
+                Some("The agent ends finished work with its result, your next steps and any decision, shown as a card. New threads pick up a change.".into()),
                 eighty_twenty,
                 cx,
             ),
