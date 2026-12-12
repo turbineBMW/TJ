@@ -195,6 +195,10 @@ cargo test -- --ignored live_antigravity   # runs the real agy once on a cheap m
 
 TJ looks for `codex-acp` on its PATH at startup. If you have the Codex CLI but no [Codex ACP adapter](https://github.com/agentclientprotocol/codex-acp), install it with `npm install -g @agentclientprotocol/codex-acp` and fully restart TJ.
 
+TJ sends the **80/20 summaries** setting to Codex when starting or resuming a session. Structured questions open the same dialog as Claude’s. Codex can keep working while the dialog is open.
+
+**Usage** estimates the thread cost from completed prompts for which Codex reports a known model and token counts. TJ uses [standard short-context API prices](https://developers.openai.com/api/docs/pricing) and assumes 30-minute cache writes. A subscription charge can differ from this estimate.
+
 **Usage** shows the limits Codex reports, including weekly and five-hour windows and their reset times. Use **↻** to check them before sending a message. This requires an adapter with `quota/status` support and an account that reports limits.
 
 TJ uses the first executable `codex` on its absolute PATH entries so that threads use the same CLI as your terminal. Set `CODEX_PATH` before launching TJ to select a specific executable. If neither is available, the adapter uses its bundled Codex. Fully restart TJ to pick up a new runtime.

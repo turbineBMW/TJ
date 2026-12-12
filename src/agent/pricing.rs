@@ -1,4 +1,4 @@
-//! What a model response cost, from its token counts and Anthropic's list prices, so a thread's
+//! What a model response cost, from its token counts and list prices, so a thread's
 //! cost can climb while the agent works. Claude Code only reports its own figure when the turn
 //! ends; that figure replaces this estimate, so a price that is out of date here is only wrong
 //! until then.
@@ -15,6 +15,36 @@ struct Rates {
     input: f64,
     output: f64,
     cache_read: f64,
+}
+
+/// Codex ACP 2.14 reports per-prompt model totals. Input excludes both cache
+/// buckets and output already includes reasoning. Use standard short-context
+/// API prices and 30-minute writes (https://developers.openai.com/api/docs/pricing).
+pub fn codex_cost(reply: &Value) -> Option<f64> {
+    let mut dollars = 0.0;
+    for entry in reply["_meta"]["quota"]["model_usage"].as_array()? {
+        let model = entry["model"].as_str()?.split('[').next()?;
+        let (input, output, read) = match model {
+            "gpt-6.3-astra" | "gpt-6.2-astra" => (8., 40., 0.40),
+            "gpt-6.2-sol" | "gpt-6.1-sol" => (2., 10., 0.10),
+            "gpt-6.1-terra" => (1., 5., 0.05),
+            "gpt-6-astra" => (10., 50., 1.),
+            "gpt-6-sol" => (2., 10., 0.20),
+            "gpt-6-luna" => (0.10, 0.50, 0.01),
+            "gpt-5.6-sol" | "gpt-5.5" => (5., 30., 0.50),
+            "gpt-5.6-terra" => (2., 12., 0.20),
+            "gpt-5.6-luna" => (0.20, 1.20, 0.02),
+            "gpt-5.4" => (2.50, 15., 0.25),
+            _ => return None,
+        };
+        let usage = &entry["token_count"];
+        let count = |key: &str| usage[key].as_u64().unwrap_or_default() as f64;
+        dollars += input * count("inputTokens")
+            + output * count("outputTokens")
+            + read * count("cachedInputTokens")
+            + 1.25 * input * count("cacheWriteInputTokens");
+    }
+    (dollars > 0.).then_some(dollars / 1_000_000.)
 }
 
 /// Matched in order against the model id, so a longer name comes before one it contains

@@ -359,9 +359,10 @@ impl AgentSlot {
         if cost > 0.0 {
             // On a subscription this is Claude's estimate, not a charge; mid-turn it's priced
             // from the tokens until Claude Code says what the turn cost.
-            let approx = if account.is_subscription() || estimating { "≈" } else { "" };
+            let estimated = account.is_subscription() || estimating || t.agent_kind == crate::agent::AgentKind::Codex;
+            let approx = if estimated { "≈" } else { "" };
             let amount = if cost < 1.0 { format!("{approx}${cost:.3}") } else { format!("{approx}${cost:.2}") };
-            let note = account.is_subscription().then(|| "estimate".to_string());
+            let note = estimated.then(|| "estimate".to_string());
             rows.push(meter("💵", "This thread".into(), amount, note, None, fg).into_any_element());
         }
         let plan = account.plan.as_deref().map(crate::accounts::format_plan);
