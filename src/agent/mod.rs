@@ -292,6 +292,8 @@ pub enum AgentEvent {
     Title(String),
     /// The permission modes this session offers, in the agent's own words.
     Modes(Vec<ModeChoice>),
+    /// The agent started work independently of a prompt sent by TJ.
+    TurnStarted,
     /// A new block of assistant text begins; following deltas belong to it.
     TextStarted,
     TextDelta(String),
