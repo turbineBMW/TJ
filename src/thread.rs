@@ -2571,6 +2571,7 @@ impl ThreadView {
         {
             self.notice(NoticeKind::Error, format!("Could not answer: {err:#}"), cx);
         }
+        self.last_active = std::time::Instant::now();
         if !self.has_pending_approval() && self.status == Status::AwaitingApproval {
             self.status = Status::Running;
         }
@@ -2832,6 +2833,9 @@ impl ThreadView {
                     self.background.insert(id.clone());
                 }
             }
+            AgentEvent::ToolFinished { id, is_error: true, .. } => {
+                self.background.remove(id);
+            }
             // A background subagent reports when it's done; a background shell doesn't, so its
             // process stays until TJ quits.
             AgentEvent::SubagentFinished { tool_use_id, .. } => {
@@ -2918,6 +2922,7 @@ impl ThreadView {
         match &event {
             // Process lifecycle and live usage aren't part of the conversation.
             AgentEvent::Started { .. }
+            | AgentEvent::TurnStarted
             | AgentEvent::Exited { .. }
             | AgentEvent::Usage { .. }
             | AgentEvent::Plan(_)
@@ -2929,7 +2934,10 @@ impl ThreadView {
             _ => self.write(Record::Event { event: event.clone() }),
         }
         if !self.replaying {
-            self.last_active = std::time::Instant::now();
+            // Quota refreshes are independent of the work in this thread.
+            if !matches!(event, AgentEvent::Usage { .. }) {
+                self.last_active = std::time::Instant::now();
+            }
             self.track_background(&event);
         }
         let status_before = self.status;
@@ -2955,6 +2963,12 @@ impl ThreadView {
             self.status = Status::Running;
         }
         match event {
+            AgentEvent::TurnStarted => {
+                if !self.replaying && self.status == Status::Idle {
+                    self.status = Status::Running;
+                    self.start_overview_ticker(cx);
+                }
+            }
             AgentEvent::Started { version, permission_mode, commands } => {
                 if !commands.is_empty() {
                     self.session_commands = commands;
@@ -2996,6 +3010,10 @@ impl ThreadView {
                         tool.status = ToolStatus::Running;
                         if !description.is_empty() {
                             tool.summary = description;
+                        }
+                        // Claude can launch asynchronously without run_in_background in the input.
+                        if !self.replaying {
+                            self.background.insert(tool_use_id.clone());
                         }
                         tool.subagent = Some(Subagent { agent_type, ..Default::default() });
                     }
@@ -4039,6 +4057,64 @@ impl Render for ThreadView {
 }
 
 impl ThreadView {
+    /// Only describe live tools. A replayed transcript may end mid-command.
+    fn activity_label(&self) -> Option<String> {
+        if self.status == Status::AwaitingApproval || (self.agent_kind == AgentKind::Codex && self.agent.is_some()) {
+            for row in self.rows.iter().rev() {
+                if let Row::Approval(a) = row
+                    && a.outcome.is_none()
+                {
+                    return Some(match a.kind {
+                        ApprovalKind::Tool => format!("Awaiting approval · {}", tool_card::title(&a.request.tool_name)),
+                        ApprovalKind::Plan(_) => "Awaiting plan approval".into(),
+                        _ => "Waiting for your answer".into(),
+                    });
+                }
+            }
+        }
+        if self.status != Status::Running && self.background.is_empty() {
+            return None;
+        }
+        if self.summarizing.is_some() {
+            return Some("Preparing handoff…".into());
+        }
+        let mut foreground = self.status == Status::Running;
+        for row in self.rows.iter().rev() {
+            if matches!(row, Row::Footer(_)) {
+                foreground = false;
+                if self.background.is_empty() {
+                    break;
+                }
+            }
+            if let Row::Tool(tool) = row
+                && tool.started.is_some()
+                && (foreground || self.background.contains(&tool.id))
+                && (tool.status == ToolStatus::Running || tool.background.as_ref().is_some_and(|b| b.ended.is_none()))
+            {
+                let title = if matches!(tool.name.as_str(), "Agent" | "Task") {
+                    "Subagent".into()
+                } else if tool.background.is_some() {
+                    "Background command".into()
+                } else {
+                    tool_card::title(&tool.name)
+                };
+                let detail = match tool.name.as_str() {
+                    "Agent" | "Task" => tool.subagent.as_ref().and_then(|s| s.now.as_deref()).unwrap_or(&tool.summary),
+                    "Bash" | "exec_command" | "Guardian Review" | "WebSearch" | "Read" | "Edit" | "Write" | "Grep"
+                    | "Glob" => &tool.summary,
+                    _ => "",
+                };
+                return Some(if detail.is_empty() { title } else { format!("{title} · {}", one_line(detail, 100)) });
+            }
+        }
+        let secs = self.last_active.elapsed().as_secs();
+        if self.status != Status::Running || secs < 15 {
+            return None;
+        }
+        let elapsed = if secs < 60 { format!("{secs}s") } else { format!("{}m {}s", secs / 60, secs % 60) };
+        Some(format!("Waiting for {} · No activity for {elapsed}", self.agent_kind.label()))
+    }
+
     fn render_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.restore_given_back(window, cx);
         let bg = cx.theme().background;
@@ -4054,7 +4130,20 @@ impl ThreadView {
             None
         };
         let accent = cx.theme().primary;
-        let spinner = working.map(|(_, steps, seed)| spinner_line(seed, steps, accent).into_any_element());
+        let spinner = match self.activity_label() {
+            Some(label) => Some(
+                div()
+                    .debug_selector(|| "current-activity".into())
+                    .id("current-activity")
+                    .test_support()
+                    .text_xs()
+                    .text_color(accent)
+                    .truncate()
+                    .child(label)
+                    .into_any_element(),
+            ),
+            None => working.map(|(_, steps, seed)| spinner_line(seed, steps, accent).into_any_element()),
+        };
 
         let nav = self.message_nav(cx);
         let has_messages = nav.count > 0;
@@ -4506,7 +4595,9 @@ impl ThreadView {
                 .bg(bg.opacity(0.55))
                 .border_b_1()
                 .border_color(border)
-                .when_some(spinner, |el, s| el.child(div().flex_shrink_0().pl_1().child(s)))
+                .when_some(spinner, |el, s| {
+                    el.child(div().min_w_0().max_w(relative(0.55)).overflow_hidden().pl_1().child(s))
+                })
                 .child(div().flex_1().min_w_0().flex().justify_end().children(nav))
                 .into_any_element(),
         )
@@ -5095,6 +5186,7 @@ mod tests {
         assert_eq!(thread.read_with(cx, |t, _| t.status), Status::AwaitingApproval);
         assert_eq!(*heard.borrow(), [(AttentionKind::Input, "fieldhook: Confirm the hours".to_string())]);
 
+        assert_eq!(thread.read_with(cx, |t, _| t.activity_label()).as_deref(), Some("Waiting for your answer"));
         let submit = gpui_kit::SharedString::from(format!("elicit-submit-{ix}"));
         cx.update(|window, cx| {
             window.render_frame(cx);
@@ -6299,6 +6391,7 @@ mod tests {
         assert_eq!(sub.as_ref().map(|s| s.0.clone()), Some(None));
         assert_eq!(thread.read_with(cx, |t, _| t.status), Status::Idle, "the first turn ended");
 
+        assert!(thread.read_with(cx, |t, _| t.activity_label().unwrap().starts_with("Subagent")));
         // Claude's own follow-up turn: the subagent finishes, then Claude reports.
         let mut saw_running = false;
         for event in events[first_turn_end + 1..].iter().cloned() {
@@ -6829,6 +6922,29 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn activity_tracks_an_independent_turn_and_quiet_time_never_ends_it(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        thread.update(cx, |t, cx| {
+            t.agent_kind = crate::agent::AgentKind::Codex;
+            t.handle(AgentEvent::TurnStarted, cx);
+            assert_eq!(t.status, Status::Running);
+            assert_eq!(t.activity_label(), None);
+            t.handle(bash("test"), cx);
+            t.last_active -= std::time::Duration::from_secs(134);
+            assert_eq!(t.activity_label().as_deref(), Some("Terminal · cargo test"));
+            t.handle(finished("test"), cx);
+            t.last_active -= std::time::Duration::from_secs(134);
+            t.handle(AgentEvent::Usage { windows: vec![], complete: true }, cx);
+            assert_eq!(t.activity_label().as_deref(), Some("Waiting for Codex · No activity for 2m 14s"));
+            assert_eq!(t.status, Status::Running);
+            t.handle(turn_finished(None), cx);
+            assert_eq!(t.status, Status::Idle);
+            assert_eq!(t.activity_label(), None);
+        });
+    }
+
+    #[gpui_kit::test]
     fn the_spinner_and_message_navigator_share_the_composers_top_strip(cx: &mut TestAppContext) {
         let (window, thread) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
@@ -6842,6 +6958,22 @@ mod tests {
         assert!(spinner.bottom() > nav.top() && nav.bottom() > spinner.top(), "both share one row");
         assert!(spinner.top() >= card_running.top() && nav.bottom() <= card_running.bottom(), "docked inside the card");
         assert!(card_running.size.height <= px(130.), "compact dock height, got {:?}", card_running.size.height);
+
+        thread.update(cx, |t, cx| {
+            t.handle(
+                AgentEvent::ToolStarted {
+                    id: "long".into(),
+                    name: "exec_command".into(),
+                    input: serde_json::json!({"command": "cargo test ".repeat(20)}),
+                },
+                cx,
+            );
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        let label = cx.debug_bounds("current-activity").unwrap();
+        let nav = cx.debug_bounds("message-nav").unwrap();
+        assert!(label.right() < nav.left(), "a long command leaves room for navigation");
+        thread.update(cx, |t, cx| t.handle(finished("long"), cx));
 
         thread.update(cx, |t, cx| {
             t.handle(

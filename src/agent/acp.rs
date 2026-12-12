@@ -590,6 +590,19 @@ impl Inner {
             }
             (Some("session/update"), None) => {
                 let update = &message["params"]["update"];
+                // Codex can start a turn after an asynchronous answer, with no
+                // session/prompt RPC to finish it. Only trust the parent session.
+                if self.agent == AgentKind::Codex
+                    && update["sessionUpdate"] == "session_info_update"
+                    && let Some(status) = update["_meta"]["codex"]["threadStatus"]["type"].as_str()
+                    && let Some(session) = message["params"]["sessionId"].as_str()
+                    && self.state.lock().unwrap().session_id.as_deref() == Some(session)
+                {
+                    let prompted = self.pending.lock().unwrap().values().any(|p| matches!(p, Pending::Prompt(_)));
+                    if let Some(event) = parser.codex_status(status, prompted) {
+                        self.emit(event);
+                    }
+                }
                 if update["sessionUpdate"] == "current_mode_update" {
                     self.mode_changed(update["currentModeId"].as_str().unwrap_or_default());
                 }
@@ -1100,6 +1113,8 @@ impl Catalog {
 /// Turns `session/update`s into [`AgentEvent`]s. One parser reads one process.
 #[derive(Default)]
 pub struct Parser {
+    /// Start of a Codex turn with no matching prompt request.
+    independent_turn: Option<Instant>,
     /// Assistant text is streaming; the next chunk continues its block.
     in_text: bool,
     started: HashSet<String>,
@@ -1159,6 +1174,25 @@ impl Parser {
                 name.or(current).map(AgentEvent::ModelInUse).into_iter().collect()
             }
             _ => Vec::new(),
+        }
+    }
+
+    // Ordinary prompts end with their RPC result, which also carries errors.
+    // Repeated active notifications can just mean the approval flags changed.
+    fn codex_status(&mut self, status: &str, prompted: bool) -> Option<AgentEvent> {
+        match status {
+            "active" if !prompted && self.independent_turn.is_none() => {
+                self.independent_turn = Some(Instant::now());
+                Some(AgentEvent::TurnStarted)
+            }
+            "idle" | "systemError" => {
+                let started = self.independent_turn.take()?;
+                self.end_turn();
+                let result =
+                    if status == "idle" { Ok(Value::Null) } else { Err("Codex reported a system error.".into()) };
+                Some(turn_finished("Codex", result, started.elapsed()))
+            }
+            _ => None,
         }
     }
 
@@ -1725,6 +1759,68 @@ mod tests {
         let commands = commands.unwrap();
         assert!(commands.iter().any(|c| c.name == "compact"));
         assert!(commands.iter().any(|c| c.name == "plan"));
+    }
+
+    #[test]
+    fn codex_answer_starts_and_finishes_a_turn_without_another_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = AcpOptions::codex(dir.path().to_owned());
+        options.binary = "/bin/sh".into();
+        options.permission_mode = PermissionMode::Ask;
+        options.args = vec!["-c".into(), r#"
+            status() {
+                echo '{"method":"session/update","params":{"sessionId":"'"$1"'","update":{"sessionUpdate":"session_info_update","_meta":{"codex":{"threadStatus":{"type":"'"$2"'"}}}}}}'
+            }
+            read -r init
+            echo '{"id":1,"result":{}}'
+            read -r new
+            echo '{"id":2,"result":{"sessionId":"parent","modes":{"currentModeId":"read-only"}}}'
+            read -r prompt
+            status parent active
+            echo '{"id":10,"method":"elicitation/create","params":{"sessionId":"parent","message":"Continue?","mode":"form","requestedSchema":{"type":"object","properties":{}}}}'
+            status parent idle
+            echo '{"id":3,"result":{"stopReason":"end_turn"}}'
+            read -r answer
+            status parent active
+            status parent active
+            status child idle
+            echo '{"method":"session/update","params":{"sessionId":"parent","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}}}'
+            status parent idle
+            status parent idle
+        "#.into()];
+        let (session, events) = AcpSession::spawn(&options).unwrap();
+        session.send_message("test", &[]).unwrap();
+        let mut question = None;
+        let mut seen = Vec::new();
+        smol::block_on(smol::future::or(
+            async {
+                while let Ok(event) = events.recv().await {
+                    match event {
+                        AgentEvent::PermissionRequested(request) => question = Some(request),
+                        AgentEvent::TurnStarted => seen.push("start"),
+                        AgentEvent::TextDelta(text) if text == "Done" => seen.push("reply"),
+                        AgentEvent::TurnFinished { is_error: false, .. } => {
+                            seen.push("finish");
+                            if let Some(request) = question.take() {
+                                session
+                                    .respond(
+                                        &request,
+                                        Decision::Elicit { action: ElicitAction::Accept, content: Some(json!({})) },
+                                    )
+                                    .unwrap();
+                            }
+                        }
+                        AgentEvent::Exited { .. } => break,
+                        _ => {}
+                    }
+                }
+            },
+            async {
+                smol::Timer::after(Duration::from_secs(5)).await;
+                panic!("timed out waiting for the follow-up");
+            },
+        ));
+        assert_eq!(seen, ["finish", "start", "reply", "finish"]);
     }
 
     #[test]
