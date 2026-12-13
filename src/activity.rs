@@ -22,7 +22,7 @@ use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use crate::thread::ThreadView;
 use crate::tool_card::{self, ShellText};
-use crate::working::Spinner;
+use crate::working::ActivityDot;
 
 /// The most of a background shell's output the dialog reads by default: the end of it.
 pub(crate) const TAIL_BYTES: u64 = 256 * 1024;
@@ -122,7 +122,7 @@ pub fn state_mark(state: State, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let mark = |text: &'static str, color: Hsla| div().text_xs().text_color(color).child(text).into_any_element();
     match state {
-        State::Running => Spinner::new().xsmall().color(theme.primary).into_any_element(),
+        State::Running => ActivityDot::new().xsmall().color(theme.primary).into_any_element(),
         State::Done => mark("✓", theme.success),
         State::Failed => mark("✗", theme.danger),
         State::Gone => mark("–", theme.muted_foreground),

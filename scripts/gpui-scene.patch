@@ -1,0 +1,47 @@
+--- a/src/scene.rs
++++ b/src/scene.rs
+@@ -51,6 +51,7 @@
+ #[derive(Default)]
+ #[expect(missing_docs)]
+ pub struct Scene {
++    revision: u64,
+     pub(crate) paint_operations: Vec<PaintOperation>,
+     primitive_bounds: BoundsTree<ScaledPixels>,
+     layer_stack: Vec<usize>,
+@@ -70,6 +71,7 @@
+ #[expect(missing_docs)]
+ impl Scene {
+     pub fn clear(&mut self) {
++        self.revision = 0;
+         self.paint_operations.clear();
+         self.primitive_bounds.clear();
+         self.layer_stack.clear();
+@@ -303,7 +305,28 @@
+         }
+     }
+ 
++    /// A new ID on every full paint, even when primitive counts match.
++    pub fn revision(&self) -> u64 { self.revision }
++
++    /// Device-pixel footprints of the only sprites advanced between paints.
++    pub fn animation_bounds(&self) -> Option<Vec<[f32; 4]>> {
++        if !(1..=64).contains(&self.animations.len()) {
++            return None;
++        }
++        self.animations.iter().enumerate().map(|(id, animation)| {
++            let sprite = self.monochrome_sprites.get(animation.sprite_index)?;
++            if sprite.animation.0 as usize != id {
++                return None;
++            }
++            let b = sprite.transformation.transform_bounds(sprite.bounds);
++            Some([b.origin.x.0, b.origin.y.0, b.right().0, b.bottom().0])
++        }).collect()
++    }
++
+     pub fn finish(&mut self) {
++        use std::sync::atomic::{AtomicU64, Ordering};
++        static NEXT: AtomicU64 = AtomicU64::new(1);
++        self.revision = NEXT.fetch_add(1, Ordering::Relaxed);
+         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
+         let keys = &mut Vec::new();
+         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));

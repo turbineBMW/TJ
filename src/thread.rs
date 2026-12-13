@@ -366,26 +366,16 @@ const MODEL_MENU_WIDTH: f32 = 400.0;
 const MAX_CONVERSATION_WIDTH: f32 = 860.0;
 /// The stop button's square.
 const STOP_SIZE: f32 = 10.0;
-/// How far (pixels) the crest of the spinner verb's wave lifts a letter.
-const WAVE_LIFT: f32 = 2.5;
-
-/// The spinner verb `steps` into a turn, shown in the composer's top strip with the wave lifting
-/// its letters one at a time.
-fn spinner_line(seed: u64, steps: u64, color: Hsla) -> impl IntoElement {
-    let text = format!("{}…", crate::working::verb(seed, steps));
-    let letters = text.chars().count();
-    h_flex()
+/// Keep a whole word on one baseline, even as its colour changes.
+fn working_line(seed: u64, steps: u64, color: Hsla) -> impl IntoElement {
+    div()
         .debug_selector(|| "spinner-verb".into())
         .id("spinner-verb")
         .test_support()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
-        .children(
-            text.chars()
-                .zip(crate::working::wave(steps, letters))
-                .map(|(letter, lift)| div().relative().top(px(-WAVE_LIFT * lift)).child(letter.to_string())),
-        )
+        .child(format!("{}…", crate::working::verb(seed, steps)))
 }
 
 /// Who the thread is and where it keeps its transcript.
@@ -4078,33 +4068,45 @@ impl Render for ThreadView {
     }
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ActivityKind {
+    Static,
+    Approval,
+    Tool,
+    Thinking,
+}
+
 impl ThreadView {
-    /// The sidebar can share the verb's redraws instead of asking the compositor
-    /// to pace a second animation during the wave.
-    pub(crate) fn waving(&self) -> bool {
-        self.status == Status::Running && self.activity_label().is_none()
+    /// Only describe live tools. A replayed transcript may end mid-command.
+    #[cfg(test)]
+    fn activity_label(&self) -> Option<String> {
+        self.status_label().1
     }
 
-    /// Only describe live tools. A replayed transcript may end mid-command.
-    fn activity_label(&self) -> Option<String> {
+    fn status_label(&self) -> (ActivityKind, Option<String>) {
         if self.status == Status::AwaitingApproval || (self.agent_kind == AgentKind::Codex && self.agent.is_some()) {
             for row in self.rows.iter().rev() {
                 if let Row::Approval(a) = row
                     && a.outcome.is_none()
                 {
-                    return Some(match a.kind {
-                        ApprovalKind::Tool => format!("Awaiting approval · {}", tool_card::title(&a.request.tool_name)),
-                        ApprovalKind::Plan(_) => "Awaiting plan approval".into(),
-                        _ => "Waiting for your answer".into(),
-                    });
+                    return (
+                        ActivityKind::Approval,
+                        Some(match a.kind {
+                            ApprovalKind::Tool => {
+                                format!("Awaiting approval · {}", tool_card::title(&a.request.tool_name))
+                            }
+                            ApprovalKind::Plan(_) => "Awaiting plan approval".into(),
+                            _ => "Waiting for your answer".into(),
+                        }),
+                    );
                 }
             }
         }
         if self.status != Status::Running && self.background.is_empty() {
-            return None;
+            return (ActivityKind::Static, None);
         }
         if self.summarizing.is_some() {
-            return Some("Preparing handoff…".into());
+            return (ActivityKind::Static, Some("Preparing handoff…".into()));
         }
         let mut foreground = self.status == Status::Running;
         for row in self.rows.iter().rev() {
@@ -4132,34 +4134,41 @@ impl ThreadView {
                     | "Glob" => &tool.summary,
                     _ => "",
                 };
-                return Some(if detail.is_empty() { title } else { format!("{title} · {}", one_line(detail, 100)) });
+                return (
+                    ActivityKind::Tool,
+                    Some(if detail.is_empty() { title } else { format!("{title} · {}", one_line(detail, 100)) }),
+                );
             }
         }
+        if self.status != Status::Running {
+            return (ActivityKind::Static, None);
+        }
         let secs = self.last_active.elapsed().as_secs();
-        if self.status != Status::Running || secs < 15 {
-            return None;
+        if secs < 15 {
+            return (ActivityKind::Thinking, None);
         }
         let elapsed = if secs < 60 { format!("{secs}s") } else { format!("{}m {}s", secs / 60, secs % 60) };
-        Some(format!("Waiting for {} · No activity for {elapsed}", self.agent_kind.label()))
+        (ActivityKind::Thinking, Some(format!("Waiting for {} · No activity for {elapsed}", self.agent_kind.label())))
     }
 
     fn render_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.restore_given_back(window, cx);
         let bg = cx.theme().background;
-        // While the agent works (not while it waits on the user), a spinner verb waves under the
-        // conversation.
-        let activity = self.activity_label();
-        let working = if self.status == Status::Running {
-            let cadence =
-                if activity.is_some() { crate::working::Cadence::Seconds } else { crate::working::Cadence::Wave };
-            let step = crate::working::tick(window, cx, cadence);
-            let (start, seed) = *self.working.get_or_insert_with(|| (step, crate::working::seed()));
-            Some((step, step.saturating_sub(start), seed))
-        } else {
-            self.working = None;
-            None
+        let (kind, activity) = self.status_label();
+        let working =
+            if kind == ActivityKind::Tool || (self.status == Status::Running && kind != ActivityKind::Approval) {
+                let step = crate::working::phase(window, cx, kind == ActivityKind::Thinking);
+                let (start, seed) = *self.working.get_or_insert_with(|| (step, crate::working::seed()));
+                Some((step, step.saturating_sub(start), seed))
+            } else {
+                self.working = None;
+                None
+            };
+        let accent = match working {
+            Some((step, _, _)) => crate::working::color(step, cx.theme().primary, cx.theme().foreground),
+            None if kind == ActivityKind::Approval || self.status == Status::AwaitingApproval => cx.theme().warning,
+            None => cx.theme().primary,
         };
-        let accent = cx.theme().primary;
         let spinner = match activity {
             Some(label) => Some(
                 div()
@@ -4172,12 +4181,18 @@ impl ThreadView {
                     .child(label)
                     .into_any_element(),
             ),
-            None => working.map(|(_, steps, seed)| spinner_line(seed, steps, accent).into_any_element()),
+            None => working.map(|(_, steps, seed)| working_line(seed, steps, accent).into_any_element()),
         };
 
         let nav = self.message_nav(cx);
         let has_messages = nav.count > 0;
-        let transcript = self.transcript_view.clone().cached(StyleRefinement::default().size_full());
+        // Running tool titles and dots are inside the transcript. Replaying its cached
+        // paint would freeze those colours. Keep caching during ordinary thinking.
+        let transcript = if kind == ActivityKind::Tool {
+            self.transcript_view.clone().into_any_element()
+        } else {
+            self.transcript_view.clone().cached(StyleRefinement::default().size_full()).into_any_element()
+        };
 
         let menus = self.menus.clone();
         let (account_id, account_name, mode) = (self.account_id.clone(), self.account_name.clone(), self.mode);
@@ -6960,7 +6975,7 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(window, cx);
         thread.update(cx, |t, cx| t.send("check", cx));
         cx.update(|window, cx| window.render_frame(cx));
-        assert!(thread.read_with(cx, |t, _| t.waving()));
+        assert!(thread.read_with(cx, |t, _| t.status == Status::Running && t.activity_label().is_none()));
         assert!(cx.debug_bounds("transcript-row-0").is_some());
         assert!(cx.debug_bounds("transcript-row-1").is_none());
 
@@ -6975,7 +6990,7 @@ mod tests {
             );
         });
         cx.update(|window, cx| window.render_frame(cx));
-        assert!(!thread.read_with(cx, |t, _| t.waving()));
+        assert!(!thread.read_with(cx, |t, _| t.status == Status::Running && t.activity_label().is_none()));
         assert!(cx.debug_bounds("transcript-row-1").is_some());
         assert!(cx.debug_bounds("current-activity").is_some());
 
@@ -6984,7 +6999,7 @@ mod tests {
             t.handle(AgentEvent::TextDelta("Ready".into()), cx);
         });
         cx.update(|window, cx| window.render_frame(cx));
-        assert!(thread.read_with(cx, |t, _| t.waving()));
+        assert!(thread.read_with(cx, |t, _| t.status == Status::Running && t.activity_label().is_none()));
         assert!(cx.debug_bounds("transcript-row-2").is_some());
         assert!(cx.debug_bounds("spinner-verb").is_some());
     }

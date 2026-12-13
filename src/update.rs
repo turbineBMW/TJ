@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use crate::github::{self, Remote};
 use crate::terminal::{self, TerminalExited, TerminalView};
-use crate::working::Spinner;
+use crate::working::ActivityDot;
 use crate::workspace::Workspace;
 
 /// Delay after startup before the first background update check.
@@ -417,7 +417,7 @@ impl Render for UpdateView {
                 .items_center()
                 .text_sm()
                 .text_color(muted)
-                .child(Spinner::new().small())
+                .child(ActivityDot::new().small())
                 .child("Pulling main and running install.sh…"),
             UpdateState::Succeeded => h_flex()
                 .gap_2()

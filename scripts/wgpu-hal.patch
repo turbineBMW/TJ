@@ -1,0 +1,103 @@
+--- a/src/vulkan/adapter.rs
++++ b/src/vulkan/adapter.rs
+@@ -1223,6 +1223,10 @@
+ 
+         // Require `VK_KHR_swapchain`
+         extensions.push(khr::swapchain::NAME);
++        #[cfg(target_os = "linux")]
++        if self.supports_extension(khr::incremental_present::NAME) {
++            extensions.push(khr::incremental_present::NAME);
++        }
+ 
+         if self.device_api_version < vk::API_VERSION_1_1 {
+             // Require `VK_KHR_maintenance1`
+--- a/src/vulkan/mod.rs
++++ b/src/vulkan/mod.rs
+@@ -247,6 +247,15 @@
+         )
+     }
+ 
++    /// Supply conservative changed areas for just the next presentation.
++    pub fn set_next_damage(&self, rects: &[[u32; 4]]) {
++        if let Some(chain) = self.swapchain.write().as_mut()
++            .and_then(|s| s.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
++        {
++            chain.set_next_damage(rects);
++        }
++    }
++
+     /// Set the present timing information which will be used for the next [presentation](crate::Queue::present()) of this surface,
+     /// using [VK_GOOGLE_display_timing].
+     ///
+--- a/src/vulkan/swapchain/native.rs
++++ b/src/vulkan/swapchain/native.rs
+@@ -299,6 +299,8 @@
+             next_acquire_index: 0,
+             present_semaphores,
+             next_present_time: None,
++            presented: false,
++            damage: Vec::new(),
+         }))
+     }
+ 
+@@ -365,6 +367,8 @@
+     /// This must only be set if [`wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING`] is enabled, and
+     /// so the VK_GOOGLE_display_timing extension is present.
+     next_present_time: Option<vk::PresentTimeGOOGLE>,
++    presented: bool,
++    damage: Vec<vk::RectLayerKHR>,
+ }
+ 
+ impl Drop for NativeSwapchain {
+@@ -610,6 +614,15 @@
+             vk_info
+         };
+ 
++        let damage = core::mem::take(&mut self.damage);
++        let regions = [vk::PresentRegionKHR::default().rectangles(&damage)];
++        let mut incremental = vk::PresentRegionsKHR::default().regions(&regions);
++        let vk_info = if damage.is_empty() {
++            vk_info
++        } else {
++            vk_info.push_next(&mut incremental)
++        };
++        self.presented = false;
+         let suboptimal = {
+             profiling::scope!("vkQueuePresentKHR");
+             unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
+@@ -622,6 +635,7 @@
+                 }
+             })?
+         };
++        self.presented = !suboptimal;
+         if suboptimal {
+             // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
+             // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation
+@@ -647,6 +661,27 @@
+         self.raw
+     }
+ 
++    pub(crate) fn set_next_damage(&mut self, rects: &[[u32; 4]]) {
++        self.damage.clear();
++        if !self.presented || !self.device.enabled_extensions.contains(&khr::incremental_present::NAME)
++            || self.config.extent.depth_or_array_layers != 1 || rects.len() > 64 {
++            return;
++        }
++        let extent = self.config.extent;
++        for &[x,y,width,height] in rects {
++            if width == 0 || height == 0 || x > i32::MAX as u32 || y > i32::MAX as u32
++                || x.checked_add(width).is_none_or(|v| v > extent.width)
++                || y.checked_add(height).is_none_or(|v| v > extent.height) {
++                self.damage.clear();
++                return;
++            }
++            self.damage.push(vk::RectLayerKHR {
++                offset: vk::Offset2D { x:x as i32, y:y as i32 },
++                extent: vk::Extent2D { width, height }, layer: 0,
++            });
++        }
++    }
++
+     pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {
+         let features = wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING;
+         if self.device.features.contains(features) {

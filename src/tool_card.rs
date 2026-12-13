@@ -1,7 +1,7 @@
 //! How a tool call looks in the transcript. Each tool has an icon, and its family (shell,
 //! reading, editing, web, ...) gives it a colour from the theme's terminal palette, so cards
 //! follow the Omarchy theme. The header shows the tool, a one-line summary, a button that adds
-//! the call to the prompt, and a spinner, check or cross; the body is shaped for the tool (a
+//! the call to the prompt, and an activity dot, check or cross; the body is shaped for the tool (a
 //! little terminal for Bash, a diff for Edit) and scrolls once it reaches half the window. A
 //! terminal card is cut off at a fixed height and shows how long the command took; the rest opens
 //! in a dialog.
@@ -15,7 +15,7 @@ use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 use serde_json::Value;
 
 use crate::highlight::{Highlighted, Palette};
-use crate::working::Spinner;
+use crate::working::ActivityDot;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ToolStatus {
@@ -572,6 +572,21 @@ pub struct Actions<T, E, Q> {
     pub quote: Q,
 }
 
+/// Read the shared clock while painting the running row, including inside the cached transcript.
+#[derive(IntoElement)]
+struct RunningTitle {
+    neutral: Hsla,
+    text: String,
+    accent: Hsla,
+}
+
+impl RenderOnce for RunningTitle {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let phase = crate::working::phase(window, cx, false);
+        div().text_color(crate::working::color(phase, self.accent, self.neutral)).child(self.text)
+    }
+}
+
 pub fn render<T, E, Q>(card: Card, window: &Window, cx: &App, actions: Actions<T, E, Q>) -> AnyElement
 where
     T: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -592,8 +607,9 @@ where
         "Grep" | "WebSearch" | "WebFetch" => card.took.map(took_label),
         _ => None,
     };
+    let active_color = if family == Family::Shell { look.palette.ansi[14] } else { theme.primary };
     let mark = match card.status {
-        ToolStatus::Running => Spinner::new().xsmall().color(look.accent).into_any_element(),
+        ToolStatus::Running => ActivityDot::new().xsmall().color(active_color).into_any_element(),
         ToolStatus::Done => Icon::new(IconName::Check).xsmall().text_color(success).into_any_element(),
         ToolStatus::Failed => Icon::new(IconName::X).xsmall().text_color(danger).into_any_element(),
     };
@@ -617,7 +633,11 @@ where
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if family == Family::Shell { look.text } else { theme.foreground })
-                .child(title(card.name)),
+                .child(if card.status == ToolStatus::Running {
+                    RunningTitle { text: title(card.name), accent: active_color, neutral: look.text }.into_any_element()
+                } else {
+                    title(card.name).into_any_element()
+                }),
         )
         .child(
             div()

@@ -1,0 +1,79 @@
+--- a/src/wgpu_renderer.rs
++++ b/src/wgpu_renderer.rs
+@@ -248,7 +248,12 @@
+     Released,
+ }
+ 
++#[path = "present_damage.rs"]
++mod present_damage;
++
+ pub struct WgpuRenderer {
++    incremental: bool,
++    previous: Option<present_damage::Frame>,
+     /// Shared GPU context for device recovery coordination (unused on WASM).
+     #[allow(dead_code)]
+     context: Option<GpuContext>,
+@@ -348,7 +353,7 @@
+ 
+         let atlas = Arc::new(WgpuAtlas::from_context(context));
+ 
+-        Self::new_internal(
++        let mut renderer = Self::new_internal(
+             Some(Rc::clone(&gpu_context)),
+             context,
+             surface,
+@@ -356,7 +361,10 @@
+             surface_configured,
+             compositor_gpu,
+             atlas,
+-        )
++        )?;
++        renderer.incremental = matches!(window_handle.as_raw(), raw_window_handle::RawWindowHandle::Wayland(_))
++            && std::env::var_os("TJ_FULL_DAMAGE").is_none();
++        Ok(renderer)
+     }
+ 
+     #[cfg(target_family = "wasm")]
+@@ -506,6 +514,8 @@
+         let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
+ 
+         Ok(Self {
++            incremental: false,
++            previous: None,
+             context: gpu_context,
+             compositor_gpu,
+             state: RendererState::Ready { surface, core },
+@@ -1086,6 +1096,8 @@
+     }
+ 
+     pub fn draw(&mut self, scene: &Scene) -> bool {
++        // Any early return breaks continuity, including lost or outdated surfaces.
++        let previous = self.previous.take();
+         #[cfg(target_family = "wasm")]
+         if self.device_lost() {
+             if matches!(self.state, RendererState::Ready { .. }) {
+@@ -1163,6 +1175,24 @@
+             return false;
+         }
+ 
++        #[cfg(target_os = "linux")]
++        if self.incremental && self.failed_frame_count == 0
++            && let Some(bounds) = scene.animation_bounds()
++        {
++            let current = present_damage::Frame {
++                revision: scene.revision(),
++                size: [frame.texture.width(), frame.texture.height()],
++                bounds,
++            };
++            if let Some(rects) = previous.as_ref().and_then(|old| current.damage(old)) {
++                // SAFETY: pass only copied pixel coordinates. No ownership changes.
++                // The HAL guard drops before presentation. Other backends draw normally.
++                if let Some(vk) = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() } {
++                    vk.set_next_damage(&rects);
++                }
++            }
++            self.previous = Some(current);
++        }
+         core.resources.queue.present(frame);
+         true
+     }

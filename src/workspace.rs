@@ -3168,7 +3168,7 @@ impl Workspace {
         let theme = cx.theme();
         let (muted, accent_bg, fg) =
             (theme.sidebar_foreground.opacity(0.6), theme.sidebar_accent, theme.sidebar_foreground);
-        let (waiting, done, stopped) = (theme.primary, theme.success, theme.danger);
+        let (waiting, done, stopped) = (theme.warning, theme.success, theme.danger);
         // Floating over the content, the sidebar paints opaque so text behind it doesn't bleed through.
         let alpha = if overlay { 1.0 } else { crate::settings::sidebar_alpha(cx) };
         let sidebar_bg = theme.sidebar.opacity(alpha);
@@ -3182,7 +3182,7 @@ impl Workspace {
 
         let workspace = cx.entity();
         let renaming = self.renaming.clone();
-        let waving = self.active_thread().is_some_and(|t| t.read(cx).waving());
+
         let mut thread_row = |meta: &store::ThreadMeta, cx: &mut Context<Self>| {
             let id = meta.id.clone();
             let status = self.threads.get(&meta.id).map(|t| t.read(cx).status).unwrap_or(Status::Idle);
@@ -3198,22 +3198,14 @@ impl Workspace {
             let dot = (status == Status::AwaitingApproval && unseen.is_none()).then_some(waiting);
             let tint = if meta.archived { muted } else { fg };
             let running = status == Status::Running;
-            let mark = if let Some(icon) =
-                (running && !waving).then(|| crate::agent_icon::animated(meta.agent, tint)).flatten()
-            {
-                icon.size(px(MARK_SIZE)).flex_none().into_any_element()
-            } else {
-                let scale = if running {
-                    crate::working::breath(crate::working::tick(window, cx, crate::working::Cadence::Wave))
-                } else {
-                    1.0
-                };
-                img(crate::agent_icon::icon(meta.agent, tint))
-                    .size(px(MARK_SIZE * scale))
-                    .flex_none()
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element()
-            };
+            let bright = !running || crate::working::phase(window, cx, false).is_multiple_of(2);
+            let tint = if running && bright { cx.theme().primary } else { tint };
+            let mark = img(crate::agent_icon::icon(meta.agent, tint))
+                .size(px(MARK_SIZE))
+                .opacity(if bright { 1.0 } else { 0.52 })
+                .flex_none()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element();
             let selected = active.as_deref() == Some(meta.id.as_str());
             let editing = renaming
                 .as_ref()
