@@ -25,7 +25,7 @@ use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 use crate::notes::{Author, Notebook, NotesStore};
 use crate::notes_view::{ago, ago_long, pill_icon};
 use crate::tracked::{self, Checks, Forge, PrStatus, Review, TrackedPr};
-use crate::working::Spinner;
+use crate::working::ActivityDot;
 use crate::workspace::Workspace;
 
 pub const CONTEXT: &str = "Prs";
@@ -555,7 +555,7 @@ impl PrsView {
             .when_some(self.flash.clone(), |el, (ok, text)| {
                 el.child(div().text_xs().text_color(if ok { c.green } else { c.red }).child(text))
             })
-            .when(reading, |el| el.child(Spinner::new().small().color(c.muted)))
+            .when(reading, |el| el.child(ActivityDot::new().small().color(c.muted)))
             .child(
                 Button::new("prs-refresh")
                     .small()
@@ -706,7 +706,7 @@ impl PrsView {
                                         .child("·")
                                         .child(ago(pr.changed.unwrap_or(pr.added)))
                                         .child(div().flex_1())
-                                        .when(reading, |el| el.child(Spinner::new().xsmall().color(c.muted)))
+                                        .when(reading, |el| el.child(ActivityDot::new().xsmall().color(c.muted)))
                                         .when(pr.error.is_some(), |el| {
                                             el.child(Icon::new(IconName::TriangleAlert).xsmall().text_color(c.yellow))
                                         })

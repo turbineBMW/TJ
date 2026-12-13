@@ -1,33 +1,18 @@
-//! While an agent works, its mark in the sidebar breathes: it shrinks for a second and grows
-//! back for a second. Under the conversation, Claude Code's spinner verbs take
-//! turns, with a wave running through each one's letters.
-//!
-//! Let GPUI animate SVGs in the retained scene at 12 fps. A full window draw
-//! is only needed for changing text or a multicolour mark that needs img().
-
+//! All working indicators share a half-second grid and one wake per visible window.
+//! Keep the text readable in both phases. No intermediate animation frames.
+use gpui_kit::component::{ActiveTheme as _, Sizable, Size};
+use gpui_kit::{
+    App, AppContext, Entity, Global, Hsla, IntoElement, ParentElement as _, RenderOnce, Styled as _, Task, Window,
+    WindowId, div,
+};
 use std::{
     collections::HashMap,
     hash::BuildHasher,
     time::{Duration, Instant},
 };
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{Sizable, Size};
-use gpui_kit::{
-    App, AppContext, Easing, Entity, Global, Hsla, IntoElement, RenderOnce, Styled as _, Task, TimedTransformation,
-    Transformation, Window, WindowId, size, svg,
-};
-
-/// Shared cap for scene animations and the spinner verb.
-const STEPS_PER_SECOND: u32 = 12;
-/// One breath, in steps: shrink for half of it, grow back for the other half.
-const BREATH_STEPS: u64 = 2 * STEPS_PER_SECOND as u64;
-/// The smallest a breathing mark gets, as a share of its size.
-pub const SMALLEST: f32 = 0.7;
-/// How many steps each spinner verb shows (three seconds).
+const STEPS_PER_SECOND: u32 = 2;
 const VERB_STEPS: u64 = 3 * STEPS_PER_SECOND as u64;
-/// Steps of rest between one wave through a verb and the next.
-const WAVE_REST: u64 = 6;
 /// Claude Code's spinner verbs (its built-in list, as of 2.1.331).
 pub const VERBS: &[&str] = &[
     "Accomplishing",
@@ -241,7 +226,7 @@ impl Default for Beat {
 
 #[derive(Clone, Copy)]
 pub enum Cadence {
-    Wave,
+    Blink,
     Seconds,
 }
 
@@ -250,7 +235,7 @@ fn step(since: Duration, cadence: Cadence) -> (u64, Duration) {
     let every = Duration::from_secs(1) / STEPS_PER_SECOND;
     let n = (since.as_nanos() / every.as_nanos()) as u64;
     let interval = match cadence {
-        Cadence::Wave => every,
+        Cadence::Blink => every,
         Cadence::Seconds => Duration::from_secs(1),
     };
     let remainder = (since.as_nanos() % interval.as_nanos()) as u64;
@@ -260,7 +245,7 @@ fn step(since: Duration, cadence: Cadence) -> (u64, Duration) {
 /// Share the earliest requested wake in this window. A separate signal
 /// schedules the draw without invalidating every cached view or notifying
 /// observers of transcript changes. Hidden windows stop rearming it.
-pub fn tick(window: &mut Window, cx: &mut App, cadence: Cadence) -> u64 {
+fn tick(window: &mut Window, cx: &mut App, cadence: Cadence) -> u64 {
     let now = cx.try_global::<crate::caret::Clock>().and_then(|c| c.now).unwrap_or_else(Instant::now);
     let beat = cx.default_global::<Beat>();
     let (n, wait) = step(now.saturating_duration_since(beat.epoch), cadence);
@@ -289,32 +274,28 @@ pub fn tick(window: &mut Window, cx: &mut App, cadence: Cadence) -> u64 {
     n
 }
 
-/// How big a breathing mark is at `step`: 1 at the top of a breath, eased down to
-/// [`SMALLEST`] halfway and back, on a cosine so it slows at each end.
-pub fn breath(step: u64) -> f32 {
-    let phase = (step % BREATH_STEPS) as f32 / BREATH_STEPS as f32;
-    let depth = (1.0 - (phase * std::f32::consts::TAU).cos()) / 2.0;
-    1.0 - (1.0 - SMALLEST) * depth
+/// Reduced motion keeps a fixed accent. The elapsed-time label can still update.
+pub fn phase(window: &mut Window, cx: &mut App, elapsed: bool) -> u64 {
+    if cx.reduce_motion() || std::env::var_os("TJ_STATIC_ACTIVITY").is_some() {
+        if elapsed {
+            tick(window, cx, Cadence::Seconds);
+        }
+        return 0;
+    }
+    tick(window, cx, Cadence::Blink)
 }
 
-pub fn breathing() -> TimedTransformation {
-    TimedTransformation::new(Duration::from_secs(2))
-        .to(Transformation::scale(size(SMALLEST, SMALLEST)))
-        .with_scale_easing(Easing::EaseInOut)
-        .alternate()
-        .with_max_fps(STEPS_PER_SECOND as f32)
+pub fn color(step: u64, accent: Hsla, foreground: Hsla) -> Hsla {
+    if step.is_multiple_of(2) { accent } else { foreground }
 }
 
-/// A loading spinner that rotates in the retained scene. Use it instead of
-/// gpui-component's `Spinner`, whose animation asks for a frame on every draw: one of those
-/// on screen had the whole window drawn at the display's rate for as long as it showed.
 #[derive(IntoElement)]
-pub struct Spinner {
+pub struct ActivityDot {
     size: Size,
     color: Option<Hsla>,
 }
 
-impl Spinner {
+impl ActivityDot {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self { size: Size::Medium, color: None }
@@ -326,29 +307,25 @@ impl Spinner {
     }
 }
 
-impl Sizable for Spinner {
+impl Sizable for ActivityDot {
     fn with_size(mut self, size: impl Into<Size>) -> Self {
         self.size = size.into();
         self
     }
 }
 
-impl RenderOnce for Spinner {
-    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let icon = svg()
-            .path(IconName::LoaderCircle.path())
-            .flex_shrink_0()
-            .text_color(self.color.unwrap_or(window.text_style().color))
-            .with_timed_transformation(
-                TimedTransformation::rotation(Duration::from_secs(1), Transformation::default())
-                    .with_max_fps(STEPS_PER_SECOND as f32),
-            );
+impl RenderOnce for ActivityDot {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let step = phase(window, cx, false);
+        let accent = self.color.unwrap_or(cx.theme().primary);
+        let dot = div().rounded_full().bg(color(step, accent, cx.theme().foreground));
+        let slot = div().flex_none().flex().items_center().justify_center().child(dot.size_2());
         match self.size {
-            Size::Size(px) => icon.size(px),
-            Size::XSmall => icon.size_3(),
-            Size::Small => icon.size_3p5(),
-            Size::Medium => icon.size_4(),
-            Size::Large => icon.size_6(),
+            Size::Size(px) => slot.size(px),
+            Size::XSmall => slot.size_3(),
+            Size::Small => slot.size_3p5(),
+            Size::Medium => slot.size_4(),
+            Size::Large => slot.size_6(),
         }
     }
 }
@@ -376,39 +353,26 @@ fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
-/// How far each of a verb's `letters` is lifted `steps` into a turn, from 0 to 1. A crest
-/// moves one letter a step, starting over with each new verb: the letter under it is lifted
-/// all the way and its neighbours halfway. After the last letter it rests for [`WAVE_REST`]
-/// steps, then runs again.
-pub fn wave(steps: u64, letters: usize) -> impl Iterator<Item = f32> {
-    let crest = (steps % VERB_STEPS) % (letters as u64 + WAVE_REST);
-    (0..letters as u64).map(move |i| match i.abs_diff(crest) {
-        0 => 1.0,
-        1 => 0.5,
-        _ => 0.0,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_breath_shrinks_for_a_second_and_grows_back() {
-        let s = STEPS_PER_SECOND as u64;
-        assert_eq!(breath(0), 1.0);
-        assert!((breath(s) - SMALLEST).abs() < 1e-5, "smallest after a second");
-        assert!((breath(2 * s) - 1.0).abs() < 1e-5, "full again after two");
-        assert!((1..s).all(|n| breath(n) < breath(n - 1)), "shrinking");
-        assert!((s + 1..2 * s).all(|n| breath(n) > breath(n - 1)), "growing");
-        assert!((0..100).all(|n| (SMALLEST..=1.0).contains(&breath(n))));
+    fn indicators_switch_together_twice_a_second() {
+        let accent = gpui_kit::hsla(0.6, 1., 0.5, 1.);
+        let fg = gpui_kit::hsla(0., 0., 1., 1.);
+        for (ms, expected) in [(0, accent), (499, accent), (500, fg), (999, fg), (1000, accent), (1750, fg)] {
+            let (n, _) = step(Duration::from_millis(ms), Cadence::Blink);
+            assert_eq!(color(n, accent, fg), expected);
+        }
+        assert_eq!(VERB_STEPS, 6);
     }
 
     #[test]
     fn elapsed_labels_wake_on_second_boundaries() {
         let t = Duration::from_millis(1250);
         let (n, delay) = step(t, Cadence::Seconds);
-        assert_eq!(n, step(t, Cadence::Wave).0);
+        assert_eq!(n, step(t, Cadence::Blink).0);
         assert_eq!(delay, Duration::from_millis(750));
         assert_eq!(step(Duration::from_secs(1), Cadence::Seconds).1, Duration::from_secs(1));
     }
@@ -416,9 +380,9 @@ mod tests {
     #[test]
     fn steps_wake_on_a_grid() {
         let every = Duration::from_secs(1) / STEPS_PER_SECOND;
-        assert_eq!(step(every * 3 + Duration::from_millis(5), Cadence::Wave), (3, every - Duration::from_millis(5)));
-        assert_eq!(step(every * 3, Cadence::Wave), (3, every));
-        assert_eq!(step(Duration::ZERO, Cadence::Wave), (0, every));
+        assert_eq!(step(every * 3 + Duration::from_millis(5), Cadence::Blink), (3, every - Duration::from_millis(5)));
+        assert_eq!(step(every * 3, Cadence::Blink), (3, every));
+        assert_eq!(step(Duration::ZERO, Cadence::Blink), (0, every));
     }
 
     #[test]
@@ -430,17 +394,5 @@ mod tests {
             assert_eq!(shown.len(), VERBS.len(), "seed {seed}: every verb once before any repeats");
         }
         assert!(VERBS.iter().all(|v| !v.is_empty() && !v.ends_with('…')));
-    }
-
-    #[test]
-    fn the_wave_runs_one_letter_a_step_then_rests() {
-        let lifts = |steps| wave(steps, 4).collect::<Vec<_>>();
-        assert_eq!(lifts(0), [1.0, 0.5, 0.0, 0.0]);
-        assert_eq!(lifts(1), [0.5, 1.0, 0.5, 0.0]);
-        assert_eq!(lifts(3), [0.0, 0.0, 0.5, 1.0]);
-        assert_eq!(lifts(4), [0.0, 0.0, 0.0, 0.5], "the last letter settles");
-        assert_eq!(lifts(5), [0.0; 4], "then it rests");
-        assert_eq!(lifts(4 + WAVE_REST), [1.0, 0.5, 0.0, 0.0], "and runs again");
-        assert_eq!(lifts(VERB_STEPS), lifts(0), "a new verb starts its own wave");
     }
 }
