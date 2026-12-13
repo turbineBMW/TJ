@@ -285,6 +285,11 @@ pub fn phase(window: &mut Window, cx: &mut App, elapsed: bool) -> u64 {
     tick(window, cx, Cadence::Blink)
 }
 
+/// Hold each sidebar label for two seconds on the shared activity clock.
+pub fn show_checkout(step: u64) -> bool {
+    !(step / (2 * u64::from(STEPS_PER_SECOND))).is_multiple_of(2)
+}
+
 pub fn color(step: u64, accent: Hsla, foreground: Hsla) -> Hsla {
     if step.is_multiple_of(2) { accent } else { foreground }
 }
@@ -375,6 +380,14 @@ mod tests {
         assert_eq!(n, step(t, Cadence::Blink).0);
         assert_eq!(delay, Duration::from_millis(750));
         assert_eq!(step(Duration::from_secs(1), Cadence::Seconds).1, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn sidebar_labels_change_every_two_seconds() {
+        for ms in [0, 500, 1000, 1500, 1999, 2000, 2500, 3000, 3500, 3999, 4000] {
+            let (phase, _) = step(Duration::from_millis(ms), Cadence::Blink);
+            assert_eq!(super::show_checkout(phase), (2000..4000).contains(&ms));
+        }
     }
 
     #[test]

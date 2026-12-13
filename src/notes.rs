@@ -26,7 +26,12 @@ fn tidy_url(url: &str) -> String {
 }
 
 /// What Claude is told about the notes in every session that has the notes tools.
-pub const INSTRUCTIONS: &str = "TJ keeps a list of notes for this project (the `tj` MCP server's \
+pub const INSTRUCTIONS: &str = "For multi-step work, call the tj MCP tool overview_update just before starting, \
+then only when moving to a major new phase (usually 1–3 updates total). Give now as a short, concrete \
+phrase describing the work you are starting. Skip simple replies and individual commands. TJ summarizes \
+automatically at turn end.
+
+TJ keeps a list of notes for this project (the `tj` MCP server's \
 notes_list, note_read, note_add, note_update and note_delete tools). The notes are how deferred work \
 survives a long session:
 - When you and the user decide to put something off (a feature, fix, follow-up, idea or open question \
