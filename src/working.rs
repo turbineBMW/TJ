@@ -2,11 +2,8 @@
 //! back for a second. Under the conversation, Claude Code's spinner verbs take
 //! turns, with a wave running through each one's letters.
 //!
-//! Everything moves in steps on one shared clock, so it all changes on the same draw and one
-//! timer drives it. The timer wakes the window [`STEPS_PER_SECOND`] times a second rather than
-//! every frame: gpui draws the whole window each time, and a vsync-paced animation cost about
-//! 40% of a core while an agent worked, against about 4% for this. When nothing is working
-//! nothing asks for a wake-up, and the timer stops.
+//! Let GPUI animate SVGs in the retained scene at 12 fps. A full window draw
+//! is only needed for changing text or a multicolour mark that needs img().
 
 use std::{
     collections::HashMap,
@@ -15,12 +12,13 @@ use std::{
 };
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Sizable, Size};
+use gpui_kit::component::{Sizable, Size};
 use gpui_kit::{
-    App, Global, Hsla, IntoElement, RenderOnce, Styled as _, Task, Transformation, Window, WindowId, percentage,
+    App, AppContext, Easing, Entity, Global, Hsla, IntoElement, RenderOnce, Styled as _, Task, TimedTransformation,
+    Transformation, Window, WindowId, size, svg,
 };
 
-/// How often the window is drawn again while something works.
+/// Shared cap for scene animations and the spinner verb.
 const STEPS_PER_SECOND: u32 = 12;
 /// One breath, in steps: shrink for half of it, grow back for the other half.
 const BREATH_STEPS: u64 = 2 * STEPS_PER_SECOND as u64;
@@ -30,9 +28,6 @@ pub const SMALLEST: f32 = 0.7;
 const VERB_STEPS: u64 = 3 * STEPS_PER_SECOND as u64;
 /// Steps of rest between one wave through a verb and the next.
 const WAVE_REST: u64 = 6;
-/// How many steps a [`Spinner`] takes to turn once (one second).
-const SPIN_STEPS: u64 = STEPS_PER_SECOND as u64;
-
 /// Claude Code's spinner verbs (its built-in list, as of 2.1.331).
 pub const VERBS: &[&str] = &[
     "Accomplishing",
@@ -225,9 +220,15 @@ pub const VERBS: &[&str] = &[
 ];
 
 /// The shared clock, and each window's next wake-up.
+struct Wake {
+    at: Instant,
+    _task: Task<()>,
+    signal: Entity<()>,
+}
+
 struct Beat {
     epoch: Instant,
-    wakes: HashMap<WindowId, (Instant, Task<()>)>,
+    wakes: HashMap<WindowId, Wake>,
 }
 
 impl Global for Beat {}
@@ -238,30 +239,53 @@ impl Default for Beat {
     }
 }
 
-/// The step `since` the clock started falls in, and how long until the next one.
-fn step(since: Duration) -> (u64, Duration) {
-    let every = Duration::from_secs(1) / STEPS_PER_SECOND;
-    let n = (since.as_nanos() / every.as_nanos()) as u64;
-    (n, every * (n + 1) as u32 - since)
+#[derive(Clone, Copy)]
+pub enum Cadence {
+    Wave,
+    Seconds,
 }
 
-/// The step this frame is drawn at. Call it only while something works: it keeps the window
-/// drawing a step at a time until a frame goes by without it.
-pub fn tick(window: &mut Window, cx: &mut App) -> u64 {
+/// Return the step index on the shared grid, even for a seconds-only label.
+fn step(since: Duration, cadence: Cadence) -> (u64, Duration) {
+    let every = Duration::from_secs(1) / STEPS_PER_SECOND;
+    let n = (since.as_nanos() / every.as_nanos()) as u64;
+    let interval = match cadence {
+        Cadence::Wave => every,
+        Cadence::Seconds => Duration::from_secs(1),
+    };
+    let remainder = (since.as_nanos() % interval.as_nanos()) as u64;
+    (n, interval - Duration::from_nanos(remainder))
+}
+
+/// Share the earliest requested wake in this window. A separate signal
+/// schedules the draw without invalidating every cached view or notifying
+/// observers of transcript changes. Hidden windows stop rearming it.
+pub fn tick(window: &mut Window, cx: &mut App, cadence: Cadence) -> u64 {
     let now = cx.try_global::<crate::caret::Clock>().and_then(|c| c.now).unwrap_or_else(Instant::now);
     let beat = cx.default_global::<Beat>();
-    let (n, wait) = step(now.saturating_duration_since(beat.epoch));
-    let id = window.window_handle().window_id();
-    // The next step's start, exactly: every draw inside one step shares its wake-up.
+    let (n, wait) = step(now.saturating_duration_since(beat.epoch), cadence);
+    let handle = window.window_handle();
+    let id = handle.window_id();
     let at = now + wait;
-    if beat.wakes.get(&id).is_none_or(|(when, _)| *when != at) {
-        let handle = window.window_handle();
-        let task = cx.spawn(async move |cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = handle.update(cx, |_, window, _| window.refresh());
-        });
-        cx.global_mut::<Beat>().wakes.insert(id, (at, task));
-    }
+    let signal = if let Some(wake) = beat.wakes.get(&id) {
+        let signal = wake.signal.clone();
+        let pending = now < wake.at && wake.at <= at;
+        signal.read(cx);
+        if pending {
+            return n;
+        }
+        signal
+    } else {
+        let signal = cx.new(|_| ());
+        signal.read(cx);
+        signal
+    };
+    let entity = signal.entity_id();
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(wait).await;
+        let _ = handle.update(cx, |_, _, cx| cx.notify(entity));
+    });
+    cx.global_mut::<Beat>().wakes.insert(id, Wake { at, _task: task, signal });
     n
 }
 
@@ -273,12 +297,15 @@ pub fn breath(step: u64) -> f32 {
     1.0 - (1.0 - SMALLEST) * depth
 }
 
-/// How far round a [`Spinner`] is at `step`, as a share of a turn.
-fn spin(step: u64) -> f32 {
-    (step % SPIN_STEPS) as f32 / SPIN_STEPS as f32
+pub fn breathing() -> TimedTransformation {
+    TimedTransformation::new(Duration::from_secs(2))
+        .to(Transformation::scale(size(SMALLEST, SMALLEST)))
+        .with_scale_easing(Easing::EaseInOut)
+        .alternate()
+        .with_max_fps(STEPS_PER_SECOND as f32)
 }
 
-/// A loading spinner that turns a step at a time on the shared clock. Use it instead of
+/// A loading spinner that rotates in the retained scene. Use it instead of
 /// gpui-component's `Spinner`, whose animation asks for a frame on every draw: one of those
 /// on screen had the whole window drawn at the display's rate for as long as it showed.
 #[derive(IntoElement)]
@@ -307,14 +334,22 @@ impl Sizable for Spinner {
 }
 
 impl RenderOnce for Spinner {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let turn = spin(tick(window, cx));
-        let icon = Icon::new(IconName::LoaderCircle).with_size(self.size);
-        let icon = match self.color {
-            Some(color) => icon.text_color(color),
-            None => icon,
-        };
-        icon.transform(Transformation::rotate(percentage(turn)))
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let icon = svg()
+            .path(IconName::LoaderCircle.path())
+            .flex_shrink_0()
+            .text_color(self.color.unwrap_or(window.text_style().color))
+            .with_timed_transformation(
+                TimedTransformation::rotation(Duration::from_secs(1), Transformation::default())
+                    .with_max_fps(STEPS_PER_SECOND as f32),
+            );
+        match self.size {
+            Size::Size(px) => icon.size(px),
+            Size::XSmall => icon.size_3(),
+            Size::Small => icon.size_3p5(),
+            Size::Medium => icon.size_4(),
+            Size::Large => icon.size_6(),
+        }
     }
 }
 
@@ -359,14 +394,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_spinner_turns_once_a_second_in_even_steps() {
-        assert_eq!(spin(0), 0.0);
-        assert_eq!(spin(3), 0.25);
-        assert_eq!(spin(SPIN_STEPS), 0.0);
-        assert_eq!(spin(SPIN_STEPS + 6), 0.5);
-    }
-
-    #[test]
     fn a_breath_shrinks_for_a_second_and_grows_back() {
         let s = STEPS_PER_SECOND as u64;
         assert_eq!(breath(0), 1.0);
@@ -378,11 +405,20 @@ mod tests {
     }
 
     #[test]
+    fn elapsed_labels_wake_on_second_boundaries() {
+        let t = Duration::from_millis(1250);
+        let (n, delay) = step(t, Cadence::Seconds);
+        assert_eq!(n, step(t, Cadence::Wave).0);
+        assert_eq!(delay, Duration::from_millis(750));
+        assert_eq!(step(Duration::from_secs(1), Cadence::Seconds).1, Duration::from_secs(1));
+    }
+
+    #[test]
     fn steps_wake_on_a_grid() {
         let every = Duration::from_secs(1) / STEPS_PER_SECOND;
-        assert_eq!(step(every * 3 + Duration::from_millis(5)), (3, every - Duration::from_millis(5)));
-        assert_eq!(step(every * 3), (3, every));
-        assert_eq!(step(Duration::ZERO), (0, every));
+        assert_eq!(step(every * 3 + Duration::from_millis(5), Cadence::Wave), (3, every - Duration::from_millis(5)));
+        assert_eq!(step(every * 3, Cadence::Wave), (3, every));
+        assert_eq!(step(Duration::ZERO, Cadence::Wave), (0, every));
     }
 
     #[test]
