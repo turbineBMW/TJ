@@ -472,12 +472,10 @@ fn probe_once(binary: &Path, config: Option<&Path>, cwd: &Path, usage: bool) -> 
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Ok(mut message) = serde_json::from_str::<Value>(&line)
                 && let Some(response) = message.get_mut("response")
+                && (response["request_id"] == target
+                    || (response["request_id"] == init && response["subtype"] == "error"))
             {
-                if response["request_id"] == target
-                    || (response["request_id"] == init && response["subtype"] == "error")
-                {
-                    let _ = tx.send(response.take());
-                }
+                let _ = tx.send(response.take());
             }
         }
     });
