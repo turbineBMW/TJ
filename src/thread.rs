@@ -2750,6 +2750,10 @@ impl ThreadView {
     }
 
     fn ensure_agent(&mut self, cx: &mut Context<Self>) -> anyhow::Result<&dyn AgentSession> {
+        if self.agent.as_ref().is_some_and(|agent| agent.account_moved()) {
+            self.agent = None;
+            self._pump = None;
+        }
         if self.agent.is_none() {
             if let Some(reason) = self.live_block_reason(cx) {
                 anyhow::bail!("{reason}");

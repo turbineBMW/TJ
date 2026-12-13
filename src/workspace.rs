@@ -2112,9 +2112,9 @@ impl Workspace {
         let Some(account) = self.accounts.get(account_id).cloned() else {
             return Err("Account not found.".into());
         };
-        let prefix = match account.config_path(&self.home) {
+        let prefix = match crate::accounts::claude_home(account.config_path(&self.home).as_deref(), &self.home) {
             Some(dir) => format!("CLAUDE_CONFIG_DIR={}", shell_quote(&dir.display().to_string())),
-            None => "env -u CLAUDE_CONFIG_DIR".to_string(),
+            None => "env -u CLAUDE_CONFIG_DIR OMARCHY_AGENT_CLAUDE_HOME=".to_string(),
         };
         let command = if logout_first {
             format!("{prefix} claude auth logout; {prefix} claude auth login")

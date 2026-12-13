@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::AgentKind;
-use crate::store::{Account, Accounts};
+use crate::store::Accounts;
 
 /// The underlying provider identity of an account (no secrets or tokens).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,8 +279,9 @@ pub fn audit_claude_accounts(accounts: &Accounts, home: &Path) -> AccountAudit {
         .accounts
         .iter()
         .map(|account| {
-            let resolved_dir = resolved_claude_dir(account, home);
-            let (login, detected) = inspect_claude_dir(account.config_path(home).as_deref(), home);
+            let config = claude_home(account.config_path(home).as_deref(), home);
+            let resolved_dir = config.clone().unwrap_or_else(|| home.join(".claude"));
+            let (login, detected) = inspect_claude_dir(config.as_deref(), home);
             AccountStatus {
                 id: account.id.clone(),
                 name: account.name.clone(),
@@ -390,9 +391,31 @@ pub fn auto_pin_clean_identities(accounts: &mut Accounts, home: &Path) -> bool {
     changed
 }
 
-/// The directory Claude uses for `account` (`~/.claude` when `config_dir` is omitted).
-pub fn resolved_claude_dir(account: &Account, home: &Path) -> PathBuf {
-    account.config_path(home).unwrap_or_else(|| home.join(".claude"))
+/// Omarchy moves the seated login into ~/.claude and parks Main in .primary.
+/// Keep logical paths in saved threads and resolve them at each launch, independent
+/// of which account is active in the desktop launcher.
+pub(crate) fn claude_home(config: Option<&Path>, home: &Path) -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && home == crate::store::home_dir())
+        .unwrap_or_else(|| home.join(".local/state"));
+    let root = state.join("omarchy/agents/accounts");
+    let original = config.map(Path::to_path_buf);
+    let Some(registry) = read_json(&root.join("claude.json")) else { return original };
+    let Some(seated) = registry["seated"].as_str().filter(|id| !id.is_empty()) else { return original };
+    let Some(accounts) = registry["accounts"].as_array() else { return original };
+    let Some(row) = accounts.iter().find(|a| a["id"] == seated) else { return original };
+    if row["primary"] == true {
+        return original;
+    }
+    let Some(parked) = row["home"].as_str().map(Path::new).filter(|p| p.is_absolute()) else { return original };
+    if config.is_none() || config == Some(home.join(".claude").as_path()) {
+        Some(root.join("claude/.primary"))
+    } else if config == Some(parked) {
+        None
+    } else {
+        original
+    }
 }
 
 fn canonical_dir(path: &Path) -> PathBuf {
@@ -509,12 +532,36 @@ fn join_quoted(names: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::new_id;
+    use crate::store::{Account, new_id};
 
     fn temp_home(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tj-accounts-{name}-{}", new_id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn omarchy_seating_follows_logins_not_the_active_launcher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let root = home.join(".local/state/omarchy/agents/accounts");
+        fs::create_dir_all(&root).unwrap();
+        let work = root.join("claude/work");
+        let other = home.join(".claude-custom");
+        for seated in ["work", "main"] {
+            fs::write(
+                root.join("claude.json"),
+                serde_json::json!({
+                    "active":"work", "seated":seated,
+                    "accounts":[{"id":"main","primary":true},{"id":"work","home":work}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(claude_home(None, home), (seated == "work").then(|| root.join("claude/.primary")));
+            assert_eq!(claude_home(Some(&work), home), (seated == "main").then(|| work.clone()));
+            assert_eq!(claude_home(Some(&other), home), Some(other.clone()));
+        }
     }
 
     fn write_claude_login(home: &Path, config_dir: Option<&str>, id: &AccountIdentity, logged_in: bool) {
