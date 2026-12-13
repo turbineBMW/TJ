@@ -3230,7 +3230,8 @@ impl Workspace {
         let dot = (status == Status::AwaitingApproval && unseen.is_none()).then_some(waiting);
         let tint = if meta.archived { muted } else { fg };
         let running = status == Status::Running;
-        let bright = !running || crate::working::phase(window, cx, false).is_multiple_of(2);
+        let phase = if running { crate::working::phase(window, cx, false) } else { 0 };
+        let bright = phase.is_multiple_of(2);
         let tint = if running && bright { cx.theme().primary } else { tint };
         let mark = img(crate::agent_icon::icon(meta.agent, tint))
             .size(px(MARK_SIZE))
@@ -3250,7 +3251,7 @@ impl Workspace {
             (icon, branch, tip)
         });
         let text = match &entry {
-            Some((_, branch, _)) if !bright => branch.as_str(),
+            Some((_, branch, _)) if crate::working::show_checkout(phase) => branch.as_str(),
             _ => title,
         };
         let label = div()
