@@ -3204,6 +3204,7 @@ impl Workspace {
     fn thread_row(
         &self,
         meta: &store::ThreadMeta,
+        checkout: Option<(&Checkout, &Path)>,
         hover_bg: Hsla,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3242,6 +3243,16 @@ impl Workspace {
             .as_ref()
             .filter(|(target, _)| matches!(target, RenameTarget::Thread(id) if *id == meta.id))
             .map(|(_, input)| input.clone());
+        let title = meta.title.as_deref().unwrap_or("New thread");
+        let entry = checkout.map(|(tree, root)| {
+            let (icon, branch) = tree.sidebar_entry(root);
+            let tip = format!("{branch} · {title}\n{}", display_path(&tree.path, &self.home));
+            (icon, branch, tip)
+        });
+        let text = match &entry {
+            Some((_, branch, _)) if !bright => branch.as_str(),
+            _ => title,
+        };
         let label = div()
             .flex_1()
             .min_w_0()
@@ -3251,7 +3262,7 @@ impl Workspace {
             .text_sm()
             .text_color(if meta.archived { muted } else { fg })
             .when(unseen.is_some(), |el| el.font_weight(FontWeight::SEMIBOLD))
-            .child(meta.title.clone().unwrap_or_else(|| "New thread".into()));
+            .child(text.to_owned());
         let menu = {
             let (workspace, id, archived) = (workspace.clone(), meta.id.clone(), meta.archived);
             move |menu: gpui_kit::component::menu::PopupMenu, window: &mut Window, menu_cx: &mut Context<_>| {
@@ -3296,6 +3307,11 @@ impl Workspace {
                     this.open_thread(&id, window, cx);
                 }
             }))
+            .when_some(entry, |el, (icon, _, tip)| {
+                el.child(Icon::new(icon).xsmall()).tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+            })
             .map(|el| match editing {
                 Some(input) => el.child(
                     div()
@@ -3358,11 +3374,11 @@ impl Workspace {
         let archived_rows = archived
             .iter()
             .filter(|_| showing_archived)
-            .map(|t| self.thread_row(t, hover_bg, window, cx))
+            .map(|t| self.thread_row(t, None, hover_bg, window, cx))
             .collect::<Vec<_>>();
         let (shown, history) = store::recent_threads(&project.threads, Some(current));
         let history = history.len();
-        let open = shown.into_iter().map(|t| self.thread_row(t, hover_bg, window, cx)).collect::<Vec<_>>();
+        let open = shown.into_iter().map(|t| self.thread_row(t, None, hover_bg, window, cx)).collect::<Vec<_>>();
         if open.is_empty() && archived.is_empty() {
             return None;
         }
@@ -3468,42 +3484,56 @@ impl Workspace {
                 if selected && let Some(p) = known {
                     project_id = p.id.clone();
                 }
-                let path = tree.path.clone();
-                let tip = display_path(&path, &self.home);
-                let (icon, label) = tree.sidebar_entry(&project.path);
-                let row = h_flex()
-                    .id(SharedString::from(format!("checkout-{}", path.display())))
-                    .test_support()
-                    .mx_2()
-                    .px_2()
-                    .py_1()
-                    .gap_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(if selected { fg } else { muted })
-                    .map(|el| if selected { el.bg(selected_bg) } else { el.hover(|el| el.bg(hover_bg)) })
-                    .child(Icon::new(icon).xsmall())
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(id) = this.state.projects.iter().find(|p| p.path == path).map(|p| p.id.clone()) {
-                            this.open_project(&id, window, cx);
-                        } else if path.is_dir() {
-                            this.add_project(&path, window, cx);
-                        }
-                    }));
-                open.push(row.into_any_element());
+                // Keep the session click target and menu stable across both phases.
+                let combined = known.filter(|_| selected).and_then(|p| {
+                    let id = self.active.as_ref()?;
+                    if self.threads.get(id)?.read(cx).status == Status::Idle {
+                        return None;
+                    }
+                    p.threads.iter().find(|t| !t.archived && &t.id == id)
+                });
+                if let Some(t) = combined {
+                    open.push(self.thread_row(t, Some((tree, &project.path)), hover_bg, window, cx));
+                } else {
+                    let path = tree.path.clone();
+                    let tip = display_path(&path, &self.home);
+                    let (icon, label) = tree.sidebar_entry(&project.path);
+                    let row = h_flex()
+                        .id(SharedString::from(format!("checkout-{}", path.display())))
+                        .test_support()
+                        .mx_2()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .text_color(if selected { fg } else { muted })
+                        .map(|el| if selected { el.bg(selected_bg) } else { el.hover(|el| el.bg(hover_bg)) })
+                        .child(Icon::new(icon).xsmall())
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(id) = this.state.projects.iter().find(|p| p.path == path).map(|p| p.id.clone())
+                            {
+                                this.open_project(&id, window, cx);
+                            } else if path.is_dir() {
+                                this.add_project(&path, window, cx);
+                            }
+                        }));
+                    open.push(row.into_any_element());
+                }
                 if let Some(p) = known {
                     for t in &p.threads {
                         if !t.archived
+                            && combined.is_none_or(|active| active.id != t.id)
                             && (t.unseen.is_some()
                                 || self.threads.get(&t.id).is_some_and(|v| v.read(cx).status != Status::Idle)
                                 || matches!(&renaming, Some((RenameTarget::Thread(id), _)) if id == &t.id))
                         {
-                            open.push(self.thread_row(t, hover_bg, window, cx));
+                            open.push(self.thread_row(t, None, hover_bg, window, cx));
                         }
                     }
                 }
@@ -5905,6 +5935,26 @@ mod tests {
         assert!(!collapsed(cx), "Ctrl+Shift+S brings it back");
         cx.simulate_keystrokes("ctrl-shift-s");
         assert!(collapsed(cx), "and hides it again");
+    }
+
+    #[gpui_kit::test]
+    fn running_session_replaces_its_checkout_row_until_idle(cx: &mut TestAppContext) {
+        let (window, workspace, _, root) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (id, thread) = workspace.read_with(cx, |w, _| (w.active.clone().unwrap(), w.active_thread().unwrap()));
+        for running in [false, true, false] {
+            thread.update(cx, |t, cx| {
+                t.status = if running { super::Status::Running } else { super::Status::Idle };
+                cx.notify();
+            });
+            workspace.update(cx, |_, cx| cx.notify());
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                let checkout = SharedString::from(format!("checkout-{}", root.display()));
+                assert_eq!(window.try_find(checkout).is_some(), !running);
+                assert_eq!(window.try_find(SharedString::from(format!("thread-{id}"))).is_some(), running);
+            });
+        }
     }
 
     #[gpui_kit::test]
