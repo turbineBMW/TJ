@@ -32,6 +32,18 @@ fn source(kind: AgentKind) -> (ImageFormat, &'static [u8]) {
     }
 }
 
+/// A single tint works for monochrome SVGs. Keep multicolour images on
+/// the original path so their colours and gradients survive.
+pub fn animated(kind: AgentKind, color: Hsla) -> Option<gpui_kit::Svg> {
+    use gpui_kit::Styled;
+    let tint = match kind {
+        AgentKind::Claude => gpui_kit::rgb(0xd97757).into(),
+        AgentKind::Kiro | AgentKind::Muse | AgentKind::Antigravity => return None,
+        _ => color,
+    };
+    Some(gpui_kit::svg().data(source(kind).1).text_color(tint).with_timed_transformation(crate::working::breathing()))
+}
+
 /// `color` as `#rrggbb`, with alpha ignored.
 fn hex(color: Hsla) -> String {
     let rgb = color.to_rgb();
@@ -64,6 +76,14 @@ pub fn icon(kind: AgentKind, color: Hsla) -> Arc<Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_single_colour_marks_use_the_scene_transform() {
+        for kind in AgentKind::ALL {
+            let single = !matches!(kind, AgentKind::Kiro | AgentKind::Muse | AgentKind::Antigravity);
+            assert_eq!(animated(kind, gpui_kit::rgb(0xffffff).into()).is_some(), single, "{kind:?}");
+        }
+    }
 
     /// Every mark parses, fits the 32 px box gpui rasterizes it in, and draws something.
     #[test]
