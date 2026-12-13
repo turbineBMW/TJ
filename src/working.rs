@@ -285,9 +285,9 @@ pub fn phase(window: &mut Window, cx: &mut App, elapsed: bool) -> u64 {
     tick(window, cx, Cadence::Blink)
 }
 
-/// Hold each sidebar label for one second on the shared activity clock.
+/// Hold each sidebar label for two seconds on the shared activity clock.
 pub fn show_checkout(step: u64) -> bool {
-    !(step / u64::from(STEPS_PER_SECOND)).is_multiple_of(2)
+    !(step / (2 * u64::from(STEPS_PER_SECOND))).is_multiple_of(2)
 }
 
 pub fn color(step: u64, accent: Hsla, foreground: Hsla) -> Hsla {
@@ -383,10 +383,10 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_labels_change_only_on_whole_seconds() {
-        for ms in [0, 500, 999, 1000, 1500, 1999, 2000] {
+    fn sidebar_labels_change_every_two_seconds() {
+        for ms in [0, 500, 1000, 1500, 1999, 2000, 2500, 3000, 3500, 3999, 4000] {
             let (phase, _) = step(Duration::from_millis(ms), Cadence::Blink);
-            assert_eq!(super::show_checkout(phase), (1000..2000).contains(&ms));
+            assert_eq!(super::show_checkout(phase), (2000..4000).contains(&ms));
         }
     }
 

@@ -98,7 +98,7 @@ Next ideas are in [ROADMAP.md](ROADMAP.md); see [ROADMAP.md](ROADMAP.md).
 
 The installer uses `scripts/cargo-wayland build --locked --release`. When a timed animation is the only reason to draw, Wayland can sleep until the next frame is due. Input and content changes still request frames immediately.
 
-Working indicators switch together every 500 ms. While the active session runs, its sidebar row alternates between the checkout name and session title every second. Status text stays readable as it changes color, running tools show a dot, and sidebar logos alternate between bright and muted. Reduced motion or `TJ_STATIC_ACTIVITY=1` keeps these indicators steady. Elapsed time can still update.
+Working indicators switch together every 500 ms. While the active session runs, its sidebar row alternates between the checkout name and session title every two seconds. Status text stays readable as it changes color, running tools show a dot, and sidebar logos alternate between bright and muted. Reduced motion or `TJ_STATIC_ACTIVITY=1` keeps these indicators steady. Elapsed time can still update.
 
 Color changes trigger a full frame. Wayland can use Vulkan incremental presentation for retained sprite animations when supported. Set `TJ_FULL_DAMAGE=1` before starting TJ to disable those hints while keeping the frame timer.
 
