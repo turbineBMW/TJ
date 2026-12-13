@@ -103,8 +103,6 @@ fn message_line(text: &str, max: usize) -> String {
 /// How long the line in a notification about the thread may be.
 const NEEDS_YOU_DETAIL: usize = 180;
 
-/// How often a long turn's overview is refreshed while it runs.
-const OVERVIEW_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 /// Coalesce streamed text deltas at the 12/second animation cadence so rapid token chunks don't
 /// re-linkify Markdown and redraw the view dozens of times a second.
 const STREAM_FLUSH: std::time::Duration = std::time::Duration::from_millis(83);
@@ -823,7 +821,6 @@ pub struct ThreadView {
     latest_prompt_mark: usize,
     pub overview_busy: bool,
     overview_again: bool,
-    _overview_tick: Option<Task<()>>,
     /// Tokens in the latest request, and the model's context window.
     pub context_tokens: Option<u64>,
     pub context_window: Option<u64>,
@@ -833,6 +830,7 @@ pub struct ThreadView {
     pub model_choice: Option<String>,
     pub effort: Option<String>,
     scroller: Entity<MessageScrollerState>,
+    transcript_view: Entity<TranscriptView>,
     /// The user's message (counted from 0) that First, Previous, Next or Last message went to;
     /// kept until the transcript is scrolled by hand, as the last ones can't reach the top.
     message_pin: Option<usize>,
@@ -932,6 +930,13 @@ impl ThreadView {
 
         let records = setup.transcript.as_deref().map(crate::store::read_transcript).unwrap_or_default();
         let log = setup.transcript.as_deref().and_then(|path| TranscriptWriter::open(path).ok());
+        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let thread = cx.entity();
+        let transcript_view = cx.new(|cx| {
+            cx.observe(&thread, |_, _, cx| cx.notify()).detach();
+            cx.observe(&scroller, |_, _, cx| cx.notify()).detach();
+            TranscriptView(thread.downgrade())
+        });
         let mut this = Self {
             title: setup.title,
             named: setup.named,
@@ -958,13 +963,13 @@ impl ThreadView {
             latest_prompt_mark: 0,
             overview_busy: false,
             overview_again: false,
-            _overview_tick: None,
             context_tokens: None,
             context_window: None,
             menus: MenuContext::default(),
             model_choice: setup.model_choice.clone(),
             effort: setup.effort.clone(),
-            scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            scroller,
+            transcript_view,
             message_pin: None,
             transcript_bounds: Rc::new(Cell::new(Bounds::default())),
             labels: HashMap::new(),
@@ -1458,7 +1463,6 @@ impl ThreadView {
         }
         self.agent = None;
         self._pump = None;
-        self._overview_tick = None;
         crate::usage::Usage::finish_refresh(cx, &self.usage_key());
         self.end_orphaned_shells();
         self.current_text = None;
@@ -1668,7 +1672,6 @@ impl ThreadView {
         self.handoff = None;
         self.status = Status::Running;
         self.last_active = std::time::Instant::now();
-        self.start_overview_ticker(cx);
         cx.emit(ThreadChanged);
         cx.notify();
     }
@@ -2347,32 +2350,12 @@ impl ThreadView {
         self.status == Status::Running && self.latest_prompt_mark > 0 && self.overview_mark >= self.latest_prompt_mark
     }
 
-    /// While a turn runs, refresh the overview every [`OVERVIEW_EVERY`].
-    fn start_overview_ticker(&mut self, cx: &mut Context<Self>) {
-        if self._overview_tick.is_some() || !self.writes_overview() {
-            return;
-        }
-        self._overview_tick = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(OVERVIEW_EVERY).await;
-                let alive = this.update(cx, |t: &mut ThreadView, cx| {
-                    if t.status != Status::Idle {
-                        t.update_overview(cx);
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        }));
-    }
-
     /// Threads that run a real agent keep an overview (scripted ones don't).
     fn writes_overview(&self) -> bool {
         matches!(self.backend, Some(Backend::Claude(_) | Backend::Acp(_)))
     }
 
-    /// Ask the overview writer to read what's new. At most one update runs at a time.
+    /// Refresh on turn completion or manual request. At most one update runs at a time.
     pub fn update_overview(&mut self, cx: &mut Context<Self>) {
         if self.replaying || !self.writes_overview() || self.plain.len() <= self.overview_mark {
             return;
@@ -2970,7 +2953,6 @@ impl ThreadView {
             AgentEvent::TurnStarted => {
                 if !self.replaying && self.status == Status::Idle {
                     self.status = Status::Running;
-                    self.start_overview_ticker(cx);
                 }
             }
             AgentEvent::Started { version, permission_mode, commands } => {
@@ -3379,7 +3361,6 @@ impl ThreadView {
                     self.take_in(&message.text, &message.attachments, cx);
                     // Send now can end the turn before this message starts the next.
                     self.status = Status::Running;
-                    self.start_overview_ticker(cx);
                 }
             }
             AgentEvent::MessageDropped { id } => {
@@ -4054,6 +4035,43 @@ impl ThreadView {
     }
 }
 
+/// The transcript fills a definite viewport. Keep its layout and paint across
+/// animation ticks, invalidating on thread changes, scrolling and child updates.
+struct TranscriptView(WeakEntity<ThreadView>);
+
+impl Render for TranscriptView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(this) = self.0.upgrade() else { return div().into_any_element() };
+        let thread = this.read(cx);
+        let scroller = thread.scroller.clone();
+        let has_messages = thread.rows.iter().any(|row| matches!(row, Row::User(..)));
+        let bg = cx.theme().background;
+        let transcript = MessageScroller::new("transcript", scroller, move |ix, window, cx| {
+            this.update(cx, |thread, cx| {
+                let row =
+                    if ix < thread.rows.len() { thread.render_row(ix, window, cx) } else { div().into_any_element() };
+                // Rows stay centred and no wider than a comfortable reading width.
+                h_flex().w_full().justify_center().child(
+                    div()
+                        .debug_selector(move || format!("transcript-row-{ix}"))
+                        .w_full()
+                        .max_w(px(MAX_CONVERSATION_WIDTH))
+                        .child(row),
+                )
+            })
+        })
+        // Match the composer's bottom inset (`pb_2`) between every row and at both ends of the list.
+        .with_list_style(StyleRefinement::default().pt_0().pb_2())
+        .with_row_style(StyleRefinement::default().pt_2().pb_0())
+        .scrollbar(true)
+        // The message navigator has its own way to the end.
+        .jump_button(!has_messages)
+        .with_bottom_fade(bg);
+
+        transcript.into_any_element()
+    }
+}
+
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_view(window, cx)
@@ -4061,6 +4079,12 @@ impl Render for ThreadView {
 }
 
 impl ThreadView {
+    /// The sidebar can share the verb's redraws instead of asking the compositor
+    /// to pace a second animation during the wave.
+    pub(crate) fn waving(&self) -> bool {
+        self.status == Status::Running && self.activity_label().is_none()
+    }
+
     /// Only describe live tools. A replayed transcript may end mid-command.
     fn activity_label(&self) -> Option<String> {
         if self.status == Status::AwaitingApproval || (self.agent_kind == AgentKind::Codex && self.agent.is_some()) {
@@ -4122,11 +4146,13 @@ impl ThreadView {
     fn render_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.restore_given_back(window, cx);
         let bg = cx.theme().background;
-        let this = cx.entity();
         // While the agent works (not while it waits on the user), a spinner verb waves under the
         // conversation.
+        let activity = self.activity_label();
         let working = if self.status == Status::Running {
-            let step = crate::working::tick(window, cx);
+            let cadence =
+                if activity.is_some() { crate::working::Cadence::Seconds } else { crate::working::Cadence::Wave };
+            let step = crate::working::tick(window, cx, cadence);
             let (start, seed) = *self.working.get_or_insert_with(|| (step, crate::working::seed()));
             Some((step, step.saturating_sub(start), seed))
         } else {
@@ -4134,7 +4160,7 @@ impl ThreadView {
             None
         };
         let accent = cx.theme().primary;
-        let spinner = match self.activity_label() {
+        let spinner = match activity {
             Some(label) => Some(
                 div()
                     .debug_selector(|| "current-activity".into())
@@ -4151,27 +4177,7 @@ impl ThreadView {
 
         let nav = self.message_nav(cx);
         let has_messages = nav.count > 0;
-        let transcript = MessageScroller::new("transcript", self.scroller.clone(), move |ix, window, cx| {
-            this.update(cx, |thread, cx| {
-                let row =
-                    if ix < thread.rows.len() { thread.render_row(ix, window, cx) } else { div().into_any_element() };
-                // Rows stay centred and no wider than a comfortable reading width.
-                h_flex().w_full().justify_center().child(
-                    div()
-                        .debug_selector(move || format!("transcript-row-{ix}"))
-                        .w_full()
-                        .max_w(px(MAX_CONVERSATION_WIDTH))
-                        .child(row),
-                )
-            })
-        })
-        // Match the composer's bottom inset (`pb_2`) between every row and at both ends of the list.
-        .with_list_style(StyleRefinement::default().pt_0().pb_2())
-        .with_row_style(StyleRefinement::default().pt_2().pb_0())
-        .scrollbar(true)
-        // The message navigator has its own way to the end.
-        .jump_button(!has_messages)
-        .with_bottom_fade(bg);
+        let transcript = self.transcript_view.clone().cached(StyleRefinement::default().size_full());
 
         let menus = self.menus.clone();
         let (account_id, account_name, mode) = (self.account_id.clone(), self.account_name.clone(), self.mode);
@@ -6949,6 +6955,41 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn cached_transcript_tracks_new_rows_and_activity(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        thread.update(cx, |t, cx| t.send("check", cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(thread.read_with(cx, |t, _| t.waving()));
+        assert!(cx.debug_bounds("transcript-row-0").is_some());
+        assert!(cx.debug_bounds("transcript-row-1").is_none());
+
+        thread.update(cx, |t, cx| {
+            t.handle(
+                AgentEvent::ToolStarted {
+                    id: "run".into(),
+                    name: "exec_command".into(),
+                    input: serde_json::json!({"command": "cargo test"}),
+                },
+                cx,
+            );
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(!thread.read_with(cx, |t, _| t.waving()));
+        assert!(cx.debug_bounds("transcript-row-1").is_some());
+        assert!(cx.debug_bounds("current-activity").is_some());
+
+        thread.update(cx, |t, cx| {
+            t.handle(finished("run"), cx);
+            t.handle(AgentEvent::TextDelta("Ready".into()), cx);
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(thread.read_with(cx, |t, _| t.waving()));
+        assert!(cx.debug_bounds("transcript-row-2").is_some());
+        assert!(cx.debug_bounds("spinner-verb").is_some());
+    }
+
+    #[gpui_kit::test]
     fn the_spinner_and_message_navigator_share_the_composers_top_strip(cx: &mut TestAppContext) {
         let (window, thread) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
@@ -7453,6 +7494,28 @@ mod tests {
             "Claude: Hello world! More."
         );
         assert_eq!(thread.read_with(cx, |t, _| t.status), Status::Idle);
+    }
+
+    #[gpui_kit::test]
+    fn overview_refresh_waits_for_manual_request_or_turn_end(cx: &mut TestAppContext) {
+        let (_, thread) = open(cx);
+        thread.update(cx, |t, cx| {
+            t.backend = Some(Backend::Claude(Default::default()));
+            // An in-flight overview records follow-up requests without starting a real helper.
+            t.overview_busy = true;
+            t.push_prompt_row("Investigate", vec![], cx);
+            t.handle(AgentEvent::TurnStarted, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_secs(125));
+        cx.run_until_parked();
+        thread.update(cx, |t, cx| {
+            assert!(!t.overview_again, "elapsed time must not request an overview");
+            t.update_overview(cx);
+            assert!(std::mem::take(&mut t.overview_again), "manual refresh");
+            t.handle(turn_finished(None), cx);
+            assert!(t.overview_again, "completion during a refresh queues a follow-up");
+        });
     }
 
     #[gpui_kit::test]

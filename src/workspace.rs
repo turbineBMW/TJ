@@ -3165,9 +3165,6 @@ impl Workspace {
                 .tooltip(update.tooltip())
                 .on_click(cx.listener(|this, _, window, cx| this.open_update_modal(window, cx)))
         });
-        // A working thread's agent mark breathes instead of showing a dot.
-        let working = self.threads.values().any(|t| t.read(cx).status == Status::Running);
-        let breath = if working { crate::working::breath(crate::working::tick(window, cx)) } else { 1.0 };
         let theme = cx.theme();
         let (muted, accent_bg, fg) =
             (theme.sidebar_foreground.opacity(0.6), theme.sidebar_accent, theme.sidebar_foreground);
@@ -3185,7 +3182,8 @@ impl Workspace {
 
         let workspace = cx.entity();
         let renaming = self.renaming.clone();
-        let thread_row = |meta: &store::ThreadMeta, cx: &mut Context<Self>| {
+        let waving = self.active_thread().is_some_and(|t| t.read(cx).waving());
+        let mut thread_row = |meta: &store::ThreadMeta, cx: &mut Context<Self>| {
             let id = meta.id.clone();
             let status = self.threads.get(&meta.id).map(|t| t.read(cx).status).unwrap_or(Status::Idle);
             // Not looked at since it asked something (?), finished (✓) or stopped on a problem
@@ -3198,7 +3196,24 @@ impl Workspace {
                 _ => (IconName::CircleQuestionMark, waiting, "Waiting for you, not looked at yet"),
             });
             let dot = (status == Status::AwaitingApproval && unseen.is_none()).then_some(waiting);
-            let mark = MARK_SIZE * if status == Status::Running { breath } else { 1.0 };
+            let tint = if meta.archived { muted } else { fg };
+            let running = status == Status::Running;
+            let mark = if let Some(icon) =
+                (running && !waving).then(|| crate::agent_icon::animated(meta.agent, tint)).flatten()
+            {
+                icon.size(px(MARK_SIZE)).flex_none().into_any_element()
+            } else {
+                let scale = if running {
+                    crate::working::breath(crate::working::tick(window, cx, crate::working::Cadence::Wave))
+                } else {
+                    1.0
+                };
+                img(crate::agent_icon::icon(meta.agent, tint))
+                    .size(px(MARK_SIZE * scale))
+                    .flex_none()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            };
             let selected = active.as_deref() == Some(meta.id.as_str());
             let editing = renaming
                 .as_ref()
@@ -3299,12 +3314,7 @@ impl Workspace {
                             let label = meta.agent.label();
                             move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
                         })
-                        .child(
-                            img(crate::agent_icon::icon(meta.agent, if meta.archived { muted } else { fg }))
-                                .size(px(mark))
-                                .flex_none()
-                                .object_fit(ObjectFit::Contain),
-                        ),
+                        .child(mark),
                 )
                 .context_menu(menu)
         };
