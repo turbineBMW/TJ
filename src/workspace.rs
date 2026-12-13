@@ -220,6 +220,7 @@ pub struct Workspace {
     /// Per project: how many files have uncommitted changes, for the sidebar (missing: not a git
     /// repository, or not checked yet).
     dirty: HashMap<String, usize>,
+    checkouts: HashMap<PathBuf, Vec<Checkout>>,
     dirty_checking: bool,
     /// Each project's last check, which sets when its next one is due.
     dirty_checked: HashMap<String, DirtyChecked>,
@@ -355,6 +356,7 @@ impl Workspace {
             problem,
             changes: HashMap::new(),
             dirty: HashMap::new(),
+            checkouts: HashMap::new(),
             dirty_checking: false,
             dirty_checked: HashMap::new(),
             dirty_nudged: HashSet::new(),
@@ -735,7 +737,12 @@ impl Workspace {
                     ..Default::default()
                 }),
             };
-            let thread = cx.new(|cx| ThreadView::open(setup, backend, window, cx));
+            let owner = cx.entity().downgrade();
+            let thread = cx.new(|cx| {
+                let mut thread = ThreadView::open(setup, backend, window, cx);
+                thread.workspace = Some((owner, thread_id.to_owned()));
+                thread
+            });
             let id = thread_id.to_string();
             self._subscriptions.push(cx.subscribe(&thread, move |this, _, _: &ThreadChanged, cx| {
                 this.sync_thread(&id, cx);
@@ -1404,6 +1411,7 @@ impl Workspace {
         self.pr_changes.retain(|key, _| !key.starts_with(&format!("{project_id}#")));
         self.changes.remove(project_id);
         self.dirty.remove(project_id);
+        self.checkouts.remove(&project.path);
         self.dirty_checked.remove(project_id);
         self.dirty_nudged.remove(project_id);
         self.show_archived.remove(project_id);
@@ -1525,7 +1533,7 @@ impl Workspace {
 
     // ---------- history ----------
 
-    /// A thread the sidebar lists even past its first few: the open one, one being renamed,
+    /// A thread keyboard navigation keeps reachable beyond the five most recent: the open one, one being renamed,
     /// one working or waiting for the user, and one not looked at since it asked something or
     /// finished, so none of those is lost in the history.
     fn pinned(&self, meta: &store::ThreadMeta, cx: &App) -> bool {
@@ -1538,11 +1546,11 @@ impl Workspace {
             || meta.unseen.is_some()
     }
 
-    /// The project's threads the sidebar doesn't list, last touched first. Only their saved
+    /// The project's threads beyond the five recent sessions, last touched first. Only their saved
     /// details: a thread's conversation is read when it's opened.
-    pub(crate) fn history(&self, project_id: &str, cx: &App) -> Vec<store::ThreadMeta> {
+    pub(crate) fn history(&self, project_id: &str, _cx: &App) -> Vec<store::ThreadMeta> {
         let Some(project) = self.state.project(project_id) else { return Vec::new() };
-        store::split_threads(&project.threads, |t| self.pinned(t, cx)).1.into_iter().cloned().collect()
+        store::recent_threads(&project.threads, self.active.as_deref()).1.into_iter().cloned().collect()
     }
 
     fn open_history(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1670,7 +1678,7 @@ impl Workspace {
         }
         self.dirty_checking = true;
         cx.spawn(async move |this, cx| {
-            let counts: Vec<(String, Option<usize>, DirtyChecked)> = cx
+            let counts: Vec<_> = cx
                 .background_executor()
                 .spawn(async move {
                     folders
@@ -1678,7 +1686,12 @@ impl Workspace {
                         .map(|(id, path)| {
                             let start = Instant::now();
                             let count = crate::changes::dirty_count(&path);
-                            (id, count, DirtyChecked { at: Instant::now(), took: start.elapsed() })
+                            (
+                                id,
+                                count,
+                                git_checkouts(&path),
+                                DirtyChecked { at: Instant::now(), took: start.elapsed() },
+                            )
                         })
                         .collect()
                 })
@@ -1686,10 +1699,21 @@ impl Workspace {
             let _ = this.update(cx, |this: &mut Workspace, cx| {
                 this.dirty_checking = false;
                 let mut changed = false;
-                for (id, count, checked) in counts {
+                for (id, count, trees, checked) in counts {
                     // Removed while the check ran.
-                    if this.state.project(&id).is_none() {
-                        continue;
+                    let Some(project) = this.state.project(&id) else { continue };
+                    let path = &project.path;
+                    if this.checkouts.get(path) != Some(&trees) {
+                        // Refresh the whole group even when only one member was due
+                        // for a check. Otherwise an idle main checkout can mask a
+                        // branch change in the active worktree.
+                        for tree in &trees {
+                            if tree.path != *path && this.checkouts.contains_key(&tree.path) {
+                                this.checkouts.insert(tree.path.clone(), trees.clone());
+                            }
+                        }
+                        this.checkouts.insert(path.clone(), trees);
+                        changed = true;
                     }
                     this.dirty_checked.insert(id.clone(), checked);
                     changed |= match count {
@@ -2580,9 +2604,35 @@ impl Workspace {
 
     // ---------- moving between projects ----------
 
-    /// Scroll the sidebar so `project_id` is in view.
+    /// Opened worktrees keep their own panes and sessions. Show each repository
+    /// once, using its main checkout as the header when it is tracked.
+    fn sidebar_groups(&self) -> Vec<(&store::Project, Vec<Checkout>)> {
+        let mut seen = HashSet::new();
+        let mut groups = Vec::new();
+        for p in &self.state.projects {
+            if seen.contains(&p.path) {
+                continue;
+            }
+            let mut trees = self
+                .checkouts
+                .get(&p.path)
+                .filter(|ts| !ts.is_empty())
+                .or_else(|| self.checkouts.values().find(|ts| ts.iter().any(|t| t.path == p.path)))
+                .cloned()
+                .unwrap_or_else(|| vec![Checkout { path: p.path.clone(), branch: None }]);
+            trees.retain(|t| seen.insert(t.path.clone()));
+            let header = trees.iter().find_map(|t| self.state.projects.iter().find(|p| p.path == t.path)).unwrap_or(p);
+            trees.sort_by_key(|t| t.path != header.path);
+            groups.push((header, trees));
+        }
+        groups
+    }
+
     fn scroll_to_project(&self, project_id: &str) {
-        if let Some(ix) = self.state.projects.iter().position(|p| p.id == project_id) {
+        if let Some(project) = self.state.project(project_id)
+            && let Some(ix) =
+                self.sidebar_groups().iter().position(|(_, trees)| trees.iter().any(|t| t.path == project.path))
+        {
             self.sidebar_scroll.scroll_to_item(ix);
         }
     }
@@ -2632,11 +2682,12 @@ impl Workspace {
         self.open_project(&id, window, cx);
     }
 
-    /// Show the next (`step` 1) or previous (-1) thread listed in the sidebar for the active
+    /// Show the next (`step` 1) or previous (-1) thread in keyboard navigation for the active
     /// project, wrapping round.
     fn step_thread(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.active_project() else { return };
-        let (shown, _) = store::split_threads(&project.threads, |t| self.pinned(t, cx));
+        let (mut shown, older) = store::recent_threads(&project.threads, None);
+        shown.extend(older.into_iter().filter(|t| self.pinned(t, cx)));
         let count = shown.len() as isize;
         if count == 0 {
             return;
@@ -3150,6 +3201,230 @@ impl Workspace {
 
     // ---------- rendering ----------
 
+    fn thread_row(
+        &self,
+        meta: &store::ThreadMeta,
+        hover_bg: Hsla,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, fg) = (theme.muted_foreground, theme.foreground);
+        let (waiting, done, stopped) = (theme.warning, theme.success, theme.danger);
+        let selected_bg = theme.selection;
+        let workspace = cx.entity();
+        let active = &self.active;
+        let renaming = &self.renaming;
+        let id = meta.id.clone();
+        let status = self.threads.get(&meta.id).map(|t| t.read(cx).status).unwrap_or(Status::Idle);
+        // Not looked at since it asked something (?), finished (✓) or stopped on a problem
+        // (!): the row is outlined in the mark's colour and its title bold, with the mark
+        // where the waiting dot would be.
+        let unseen = meta.unseen.as_ref().map(|a| a.kind);
+        let unseen_mark = unseen.map(|kind| match kind {
+            AttentionKind::Finished => (IconName::CircleCheck, done, "Finished, not looked at yet"),
+            AttentionKind::Stopped => (IconName::CircleAlert, stopped, "Stopped on a problem, not looked at yet"),
+            _ => (IconName::CircleQuestionMark, waiting, "Waiting for you, not looked at yet"),
+        });
+        let dot = (status == Status::AwaitingApproval && unseen.is_none()).then_some(waiting);
+        let tint = if meta.archived { muted } else { fg };
+        let running = status == Status::Running;
+        let bright = !running || crate::working::phase(window, cx, false).is_multiple_of(2);
+        let tint = if running && bright { cx.theme().primary } else { tint };
+        let mark = img(crate::agent_icon::icon(meta.agent, tint))
+            .size(px(MARK_SIZE))
+            .opacity(if bright { 1.0 } else { 0.52 })
+            .flex_none()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element();
+        let selected = active.as_deref() == Some(meta.id.as_str());
+        let editing = renaming
+            .as_ref()
+            .filter(|(target, _)| matches!(target, RenameTarget::Thread(id) if *id == meta.id))
+            .map(|(_, input)| input.clone());
+        let label = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_sm()
+            .text_color(if meta.archived { muted } else { fg })
+            .when(unseen.is_some(), |el| el.font_weight(FontWeight::SEMIBOLD))
+            .child(meta.title.clone().unwrap_or_else(|| "New thread".into()));
+        let menu = {
+            let (workspace, id, archived) = (workspace.clone(), meta.id.clone(), meta.archived);
+            move |menu: gpui_kit::component::menu::PopupMenu, window: &mut Window, menu_cx: &mut Context<_>| {
+                let menu_entity = menu_cx.entity();
+                workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&menu_entity, window, cx));
+                let (w1, w2, w3) = (workspace.clone(), workspace.clone(), workspace.clone());
+                let (i1, i2, i3) = (id.clone(), id.clone(), id.clone());
+                menu.item(
+                    PopupMenuItem::new("Rename")
+                        .on_click(move |_, window, cx| w1.update(cx, |w, cx| w.start_rename(&i1, window, cx))),
+                )
+                .item(
+                    PopupMenuItem::new(if archived { "Unarchive" } else { "Archive" }).on_click(
+                        move |_, window, cx| w2.update(cx, |w, cx| w.set_archived(&i2, !archived, window, cx)),
+                    ),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Delete…")
+                        .on_click(move |_, window, cx| w3.update(cx, |w, cx| w.confirm_delete_thread(&i3, window, cx))),
+                )
+            }
+        };
+        h_flex()
+            .id(SharedString::from(format!("thread-{}", meta.id)))
+            .test_support()
+            .gap_2()
+            .mx_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            // Every row has the border, so outlining one doesn't shift its text.
+            .border_1()
+            .border_color(unseen_mark.map_or(transparent_black(), |(_, color, _)| color.opacity(0.8)))
+            .map(|el| if selected { el.bg(selected_bg) } else { el.hover(|el| el.bg(hover_bg)) })
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                // A double click renames, as in a file manager.
+                if event.click_count() >= 2 {
+                    this.start_rename(&id, window, cx);
+                } else {
+                    this.open_thread(&id, window, cx);
+                }
+            }))
+            .map(|el| match editing {
+                Some(input) => el.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, _, cx| {
+                            this.finish_rename(false, cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(Input::new(&input).xsmall())
+                        .child(crate::caret::overlay(&input)),
+                ),
+                None => el.child(label),
+            })
+            .when_some(dot, |el, color| el.child(div().size_2().rounded_full().bg(color)))
+            .when_some(unseen_mark, |el, (icon, color, tip)| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("thread-unseen-{}", meta.id)))
+                        .debug_selector({
+                            let id = meta.id.clone();
+                            move || format!("thread-unseen-{id}")
+                        })
+                        .flex_none()
+                        .child(Icon::new(icon).small().text_color(color))
+                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)),
+                )
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("thread-agent-{}", meta.id)))
+                    .flex_none()
+                    .size(px(MARK_SIZE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(meta.archived, |el| el.opacity(0.6))
+                    .tooltip({
+                        let label = meta.agent.label();
+                        move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
+                    })
+                    .child(mark),
+            )
+            .context_menu(menu)
+            .into_any_element()
+    }
+
+    pub(crate) fn recent_threads(
+        &self,
+        current: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (project, _) = self.state.thread(current)?;
+        let (muted, hover_bg) = (cx.theme().muted_foreground, cx.theme().secondary);
+        let toggle_id = project.id.clone();
+        let history_id = project.id.clone();
+        let showing_archived = self.show_archived.contains(&project.id);
+        let archived: Vec<_> = project.threads.iter().filter(|t| t.archived && t.id != current).collect();
+        let archived_rows = archived
+            .iter()
+            .filter(|_| showing_archived)
+            .map(|t| self.thread_row(t, hover_bg, window, cx))
+            .collect::<Vec<_>>();
+        let (shown, history) = store::recent_threads(&project.threads, Some(current));
+        let history = history.len();
+        let open = shown.into_iter().map(|t| self.thread_row(t, hover_bg, window, cx)).collect::<Vec<_>>();
+        if open.is_empty() && archived.is_empty() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .w_full()
+                .mt_3()
+                .when(!open.is_empty(), |el| {
+                    el.child(div().px_4().pb_1().text_xs().text_color(muted).child("Recent sessions"))
+                })
+                .children(open)
+                .when(history > 0, |el| {
+                    el.child(
+                        h_flex()
+                            .id(SharedString::from(format!("history-{}", project.id)))
+                            .test_support()
+                            .gap_1p5()
+                            .mx_2()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(muted)
+                            .cursor_pointer()
+                            .hover(|el| el.bg(hover_bg))
+                            .child(gpui_kit::component::Icon::new(IconName::Clock).xsmall())
+                            .child(div().flex_1().child("View more"))
+                            .child(format!("{history} more"))
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.open_history(&history_id, window, cx)),
+                            ),
+                    )
+                })
+                .when(!archived.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("archived-{}", project.id)))
+                            .test_support()
+                            .mx_2()
+                            .px_2()
+                            .py_0p5()
+                            .text_xs()
+                            .text_color(muted)
+                            .cursor_pointer()
+                            .child(format!(
+                                "{} Archived ({})",
+                                if showing_archived { "▾" } else { "▸" },
+                                archived.len()
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.show_archived.remove(&toggle_id) {
+                                    this.show_archived.insert(toggle_id.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .children(archived_rows)
+                .into_any_element(),
+        )
+    }
+
     fn sidebar(&self, overlay: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = Button::new("settings-button")
             .ghost()
@@ -3168,7 +3443,7 @@ impl Workspace {
         let theme = cx.theme();
         let (muted, accent_bg, fg) =
             (theme.sidebar_foreground.opacity(0.6), theme.sidebar_accent, theme.sidebar_foreground);
-        let (waiting, done, stopped) = (theme.warning, theme.success, theme.danger);
+
         // Floating over the content, the sidebar paints opaque so text behind it doesn't bleed through.
         let alpha = if overlay { 1.0 } else { crate::settings::sidebar_alpha(cx) };
         let sidebar_bg = theme.sidebar.opacity(alpha);
@@ -3178,149 +3453,61 @@ impl Workspace {
         let selected_bg = theme.selection;
         let card_alpha = if overlay { 0.5 } else { crate::settings::card_alpha(cx) };
         let hover_bg = if theme.is_dark() { accent_bg.opacity(card_alpha * 0.6) } else { fg.opacity(0.06) };
-        let active = self.active.clone();
 
         let workspace = cx.entity();
         let renaming = self.renaming.clone();
 
-        let mut thread_row = |meta: &store::ThreadMeta, cx: &mut Context<Self>| {
-            let id = meta.id.clone();
-            let status = self.threads.get(&meta.id).map(|t| t.read(cx).status).unwrap_or(Status::Idle);
-            // Not looked at since it asked something (?), finished (✓) or stopped on a problem
-            // (!): the row is outlined in the mark's colour and its title bold, with the mark
-            // where the waiting dot would be.
-            let unseen = meta.unseen.as_ref().map(|a| a.kind);
-            let unseen_mark = unseen.map(|kind| match kind {
-                AttentionKind::Finished => (IconName::CircleCheck, done, "Finished, not looked at yet"),
-                AttentionKind::Stopped => (IconName::CircleAlert, stopped, "Stopped on a problem, not looked at yet"),
-                _ => (IconName::CircleQuestionMark, waiting, "Waiting for you, not looked at yet"),
-            });
-            let dot = (status == Status::AwaitingApproval && unseen.is_none()).then_some(waiting);
-            let tint = if meta.archived { muted } else { fg };
-            let running = status == Status::Running;
-            let bright = !running || crate::working::phase(window, cx, false).is_multiple_of(2);
-            let tint = if running && bright { cx.theme().primary } else { tint };
-            let mark = img(crate::agent_icon::icon(meta.agent, tint))
-                .size(px(MARK_SIZE))
-                .opacity(if bright { 1.0 } else { 0.52 })
-                .flex_none()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element();
-            let selected = active.as_deref() == Some(meta.id.as_str());
-            let editing = renaming
-                .as_ref()
-                .filter(|(target, _)| matches!(target, RenameTarget::Thread(id) if *id == meta.id))
-                .map(|(_, input)| input.clone());
-            let label = div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_sm()
-                .text_color(if meta.archived { muted } else { fg })
-                .when(unseen.is_some(), |el| el.font_weight(FontWeight::SEMIBOLD))
-                .child(meta.title.clone().unwrap_or_else(|| "New thread".into()));
-            let menu =
-                {
-                    let (workspace, id, archived) = (workspace.clone(), meta.id.clone(), meta.archived);
-                    move |menu: gpui_kit::component::menu::PopupMenu, window: &mut Window, menu_cx: &mut Context<_>| {
-                        let menu_entity = menu_cx.entity();
-                        workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&menu_entity, window, cx));
-                        let (w1, w2, w3) = (workspace.clone(), workspace.clone(), workspace.clone());
-                        let (i1, i2, i3) = (id.clone(), id.clone(), id.clone());
-                        menu.item(
-                            PopupMenuItem::new("Rename")
-                                .on_click(move |_, window, cx| w1.update(cx, |w, cx| w.start_rename(&i1, window, cx))),
-                        )
-                        .item(PopupMenuItem::new(if archived { "Unarchive" } else { "Archive" }).on_click(
-                            move |_, window, cx| w2.update(cx, |w, cx| w.set_archived(&i2, !archived, window, cx)),
-                        ))
-                        .separator()
-                        .item(PopupMenuItem::new("Delete…").on_click(move |_, window, cx| {
-                            w3.update(cx, |w, cx| w.confirm_delete_thread(&i3, window, cx))
-                        }))
-                    }
-                };
-            h_flex()
-                .id(SharedString::from(format!("thread-{}", meta.id)))
-                .test_support()
-                .gap_2()
-                .mx_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                // Every row has the border, so outlining one doesn't shift its text.
-                .border_1()
-                .border_color(unseen_mark.map_or(transparent_black(), |(_, color, _)| color.opacity(0.8)))
-                .map(|el| if selected { el.bg(selected_bg) } else { el.hover(|el| el.bg(hover_bg)) })
-                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    // A double click renames, as in a file manager.
-                    if event.click_count() >= 2 {
-                        this.start_rename(&id, window, cx);
-                    } else {
-                        this.open_thread(&id, window, cx);
-                    }
-                }))
-                .map(|el| match editing {
-                    Some(input) => el.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, _, cx| {
-                                this.finish_rename(false, cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(Input::new(&input).xsmall())
-                            .child(crate::caret::overlay(&input)),
-                    ),
-                    None => el.child(label),
-                })
-                .when_some(dot, |el, color| el.child(div().size_2().rounded_full().bg(color)))
-                .when_some(unseen_mark, |el, (icon, color, tip)| {
-                    el.child(
-                        div()
-                            .id(SharedString::from(format!("thread-unseen-{}", meta.id)))
-                            .debug_selector({
-                                let id = meta.id.clone();
-                                move || format!("thread-unseen-{id}")
-                            })
-                            .flex_none()
-                            .child(Icon::new(icon).small().text_color(color))
-                            .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
-                            }),
-                    )
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!("thread-agent-{}", meta.id)))
-                        .flex_none()
-                        .size(px(MARK_SIZE))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(meta.archived, |el| el.opacity(0.6))
-                        .tooltip({
-                            let label = meta.agent.label();
-                            move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
-                        })
-                        .child(mark),
-                )
-                .context_menu(menu)
-        };
-
         let mut projects = Vec::new();
-        for project in &self.state.projects {
-            let project_id = project.id.clone();
-            let (shown, history) = store::split_threads(&project.threads, |t| self.pinned(t, cx));
-            let history = history.len();
-            let open: Vec<_> = shown.into_iter().map(|t| thread_row(t, cx)).collect();
-            let archived: Vec<&store::ThreadMeta> = project.threads.iter().filter(|t| t.archived).collect();
-            let showing_archived = self.show_archived.contains(&project.id);
-            let archived_rows: Vec<_> =
-                if showing_archived { archived.iter().map(|t| thread_row(t, cx)).collect() } else { Vec::new() };
+        let active_path = self.active_project().map(|p| &p.path);
+        for (project, trees) in self.sidebar_groups() {
+            let mut project_id = project.id.clone();
+            let mut open = Vec::new();
+            for tree in &trees {
+                let known = self.state.projects.iter().find(|p| p.path == tree.path);
+                let selected = active_path == Some(&tree.path);
+                if selected && let Some(p) = known {
+                    project_id = p.id.clone();
+                }
+                let path = tree.path.clone();
+                let tip = display_path(&path, &self.home);
+                let (icon, label) = tree.sidebar_entry(&project.path);
+                let row = h_flex()
+                    .id(SharedString::from(format!("checkout-{}", path.display())))
+                    .test_support()
+                    .mx_2()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(if selected { fg } else { muted })
+                    .map(|el| if selected { el.bg(selected_bg) } else { el.hover(|el| el.bg(hover_bg)) })
+                    .child(Icon::new(icon).xsmall())
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(id) = this.state.projects.iter().find(|p| p.path == path).map(|p| p.id.clone()) {
+                            this.open_project(&id, window, cx);
+                        } else if path.is_dir() {
+                            this.add_project(&path, window, cx);
+                        }
+                    }));
+                open.push(row.into_any_element());
+                if let Some(p) = known {
+                    for t in &p.threads {
+                        if !t.archived
+                            && (t.unseen.is_some()
+                                || self.threads.get(&t.id).is_some_and(|v| v.read(cx).status != Status::Idle)
+                                || matches!(&renaming, Some((RenameTarget::Thread(id), _)) if id == &t.id))
+                        {
+                            open.push(self.thread_row(t, hover_bg, window, cx));
+                        }
+                    }
+                }
+            }
             let image_choices = self.image_choices(&project.id, cx);
             let editing_project = renaming
                 .as_ref()
@@ -3328,11 +3515,12 @@ impl Workspace {
                 .map(|(_, input)| input.clone());
             let header_menu = {
                 let (workspace, id) = (workspace.clone(), project.id.clone());
+                let selected = project_id.clone();
                 move |menu: PopupMenu, window: &mut Window, menu_cx: &mut Context<_>| {
                     let menu_entity = menu_cx.entity();
                     workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&menu_entity, window, cx));
                     let (w1, w2, w3, w4) = (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
-                    let (i1, i2, i3, i4) = (id.clone(), id.clone(), id.clone(), id.clone());
+                    let (i1, i2, i3, i4) = (selected.clone(), id.clone(), selected.clone(), id.clone());
                     let menu = menu
                         .item(
                             PopupMenuItem::new("New thread")
@@ -3345,11 +3533,11 @@ impl Workspace {
                         .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
                             w4.update(cx, |w, cx| w.start_rename_project(&i4, window, cx))
                         }));
-                    let (owner, project) = (workspace.clone(), id.clone());
+                    let (owner, project) = (workspace.clone(), selected.clone());
                     let menu = menu.item(PopupMenuItem::new("Project commands…").on_click(move |_, window, cx| {
                         owner.update(cx, |w, cx| w.open_project_dialog(&project, ProjectPage::Commands, window, cx))
                     }));
-                    let (owner, project) = (workspace.clone(), id.clone());
+                    let (owner, project) = (workspace.clone(), selected.clone());
                     let menu = menu.item(PopupMenuItem::new("Create PR…").on_click(move |_, window, cx| {
                         owner.update(cx, |w, cx| {
                             w.focus_project_agent(&project, window, cx);
@@ -3361,12 +3549,10 @@ impl Workspace {
                     ))
                 }
             };
-            let toggle_id = project.id.clone();
-            let history_id = project.id.clone();
-            let notes_id = project.id.clone();
-            let pending_notes = self.notes.read(cx).pending(&project.id);
-            let dirty = self.dirty.get(&project.id).copied().unwrap_or(0);
-            let review_id = project.id.clone();
+            let notes_id = project_id.clone();
+            let pending_notes = self.notes.read(cx).pending(&project_id);
+            let dirty = self.dirty.get(&project_id).copied().unwrap_or(0);
+            let review_id = project_id.clone();
             projects.push(
                 v_flex()
                     .pb_2()
@@ -3451,54 +3637,7 @@ impl Workspace {
                             })
                             .context_menu(header_menu),
                     )
-                    .children(open)
-                    .when(history > 0, |el| {
-                        el.child(
-                            h_flex()
-                                .id(SharedString::from(format!("history-{}", project.id)))
-                                .test_support()
-                                .gap_1p5()
-                                .mx_2()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .text_xs()
-                                .text_color(muted)
-                                .cursor_pointer()
-                                .hover(|el| el.bg(hover_bg))
-                                .child(gpui_kit::component::Icon::new(IconName::Clock).xsmall())
-                                .child(div().flex_1().child("History"))
-                                .child(format!("{history} more"))
-                                .on_click(
-                                    cx.listener(move |this, _, window, cx| this.open_history(&history_id, window, cx)),
-                                ),
-                        )
-                    })
-                    .when(!archived.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .id(SharedString::from(format!("archived-{}", project.id)))
-                                .test_support()
-                                .mx_2()
-                                .px_2()
-                                .py_0p5()
-                                .text_xs()
-                                .text_color(muted)
-                                .cursor_pointer()
-                                .child(format!(
-                                    "{} Archived ({})",
-                                    if showing_archived { "▾" } else { "▸" },
-                                    archived.len()
-                                ))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.show_archived.remove(&toggle_id) {
-                                        this.show_archived.insert(toggle_id.clone());
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .children(archived_rows),
+                    .children(open),
             );
         }
 
@@ -3876,6 +4015,49 @@ pub(crate) fn display_path(path: &std::path::Path, home: &std::path::Path) -> St
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Checkout {
+    path: PathBuf,
+    branch: Option<String>,
+}
+
+impl Checkout {
+    fn sidebar_entry(&self, project: &Path) -> (IconName, String) {
+        match &self.branch {
+            None => (IconName::Folder, "Local folder".into()),
+            Some(branch) if self.path == project => (IconName::GitBranch, branch.clone()),
+            Some(branch) => {
+                let folder = self.path.file_name().unwrap_or_default().to_string_lossy();
+                (IconName::GitFork, format!("{branch} · {folder}"))
+            }
+        }
+    }
+}
+
+/// Piggyback on the background changes check. A plain checkout needs only HEAD.
+fn git_checkouts(root: &Path) -> Vec<Checkout> {
+    let dot = root.join(".git");
+    if (dot.is_file() || dot.join("worktrees").is_dir())
+        && let Ok(out) =
+            std::process::Command::new("git").current_dir(root).args(["worktree", "list", "--porcelain", "-z"]).output()
+        && out.status.success()
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let trees: Vec<_> = out
+            .stdout
+            .split(|b| *b == 0)
+            .filter_map(|field| {
+                let path = PathBuf::from(std::ffi::OsStr::from_bytes(field.strip_prefix(b"worktree ")?));
+                Some(Checkout { branch: Some(git_branch(&path)?), path })
+            })
+            .collect();
+        if trees.iter().any(|tree| tree.path == root) {
+            return trees;
+        }
+    }
+    git_branch(root).map(|branch| Checkout { path: root.to_owned(), branch: Some(branch) }).into_iter().collect()
 }
 
 /// The checked-out branch, read from `.git/HEAD` (a worktree's `.git` file points at its own
@@ -4623,6 +4805,8 @@ mod tests {
 
         cx.update(|window, cx| {
             window.render_frame(cx);
+            window.click(SharedString::from("header-tab-0"), cx);
+            window.render_frame(cx);
             window.click(SharedString::from(format!("thread-{first}")), cx);
         });
         assert_eq!(panes.read_with(cx, |p, _| p.shape()), vec![1, 1], "no tab per thread");
@@ -4866,8 +5050,8 @@ mod tests {
         let history = |cx: &mut VisualTestContext| {
             workspace.read_with(cx, |w, cx| w.history(&project_id, cx).into_iter().map(|t| t.id).collect::<Vec<_>>())
         };
-        // Seven threads: the sidebar lists five, the history the two oldest.
-        assert_eq!(history(cx).len(), 2);
+        // The current draft is excluded. Five previous sessions and one older session remain.
+        assert_eq!(history(cx).len(), 1);
         assert!(history(cx).contains(&oldest));
 
         cx.update(|window, cx| {
@@ -4882,7 +5066,7 @@ mod tests {
         });
         assert!(!cx.update(gpui_kit::component::WindowExt::has_active_dialog), "opening one closes the history");
         assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(oldest.clone()));
-        // While it's open the sidebar lists it, so the history no longer does.
+        // The selected thread is excluded from its own list.
         assert!(!history(cx).contains(&oldest));
         assert_eq!(history(cx).len(), 1);
     }
@@ -5723,6 +5907,66 @@ mod tests {
         assert!(collapsed(cx), "and hides it again");
     }
 
+    #[gpui_kit::test]
+    fn worktrees_share_a_sidebar_header_and_keep_separate_sessions(cx: &mut TestAppContext) {
+        let (window, workspace, _, root) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        workspace.read_with(cx, |w, _| {
+            let groups = w.sidebar_groups();
+            assert!(matches!(groups[0].1[0].sidebar_entry(&root), (super::IconName::Folder, _)));
+        });
+        let linked = root.with_file_name("side tree");
+        for args in [
+            vec!["init", "-b", "main"],
+            vec![
+                "-c",
+                "user.name=TJ",
+                "-c",
+                "user.email=tj@example.com",
+                "commit",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+            vec!["worktree", "add", "-b", "feature/topic", linked.to_str().unwrap()],
+        ] {
+            let result = std::process::Command::new("git").current_dir(&root).args(args).output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        }
+        let trees = super::git_checkouts(&root);
+        assert_eq!(trees, super::git_checkouts(&linked));
+        assert!(matches!(trees[0].sidebar_entry(&root), (super::IconName::GitBranch, label) if label == "main"));
+        assert!(
+            matches!(trees[1].sidebar_entry(&root), (super::IconName::GitFork, label) if label == "feature/topic · side tree")
+        );
+        let first = workspace.update(cx, |w, cx| {
+            w.checkouts.insert(root.clone(), trees);
+            cx.notify();
+            w.active.clone()
+        });
+        let click = |path: &std::path::Path, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.click(SharedString::from(format!("checkout-{}", path.display())), cx);
+            });
+        };
+        click(&linked, cx);
+        workspace.read_with(cx, |w, _| {
+            assert_eq!(w.active_project().unwrap().path, linked);
+            assert_ne!(w.active, first);
+            assert_eq!(w.sidebar_groups().len(), 1);
+        });
+        let header = workspace.read_with(cx, |w, _| w.sidebar_groups()[0].0.id.clone());
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from(format!("new-thread-{header}")), cx);
+        });
+        assert_eq!(workspace.read_with(cx, |w, _| w.active_project().unwrap().path.clone()), linked);
+        click(&root, cx);
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), first);
+    }
+
     #[test]
     fn branch_and_display_path() {
         let root = std::env::temp_dir().join(format!("tj-branch-{}", new_id()));
@@ -5846,7 +6090,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn ctrl_alt_j_and_k_cycle_sidebar_threads_in_the_active_project(cx: &mut TestAppContext) {
+    fn ctrl_alt_j_and_k_cycle_recent_threads_in_the_active_project(cx: &mut TestAppContext) {
         let (window, workspace, _, _) = open_quiet(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         let (first, second) = two_projects(&workspace, cx);
@@ -5854,16 +6098,16 @@ mod tests {
         workspace.update(cx, |w, _| {
             w.state.new_thread(&second);
         });
-        // Add enough threads to push the oldest past SIDEBAR_THREADS (5) into history, plus one archived.
+        // Add enough threads to push the oldest past RECENT_THREADS (5) into history, plus one archived.
         let (shown_ids, archived_id, history_id, pinned_history_id) = workspace.update(cx, |w, _| {
             let oldest = w.state.project(&first).unwrap().threads[0].id.clone();
             let pinned_old = w.state.new_thread(&first).unwrap();
             let archived = w.state.new_thread(&first).unwrap();
             w.state.thread_mut(&archived).unwrap().archived = true;
-            for _ in 0..crate::store::SIDEBAR_THREADS {
+            for _ in 0..crate::store::RECENT_THREADS {
                 w.state.new_thread(&first);
             }
-            // Mark the older thread unseen so the sidebar pins it after the first five.
+            // Mark the older thread unseen so keyboard navigation includes it after the first five.
             w.state.thread_mut(&pinned_old).unwrap().unseen = Some(crate::attention::Attention {
                 kind: crate::attention::AttentionKind::Finished,
                 detail: String::new(),
@@ -5876,7 +6120,7 @@ mod tests {
                 .threads
                 .iter()
                 .filter(|t| !t.archived)
-                .take(crate::store::SIDEBAR_THREADS)
+                .take(crate::store::RECENT_THREADS)
                 .map(|t| t.id.clone())
                 .collect();
             (shown, archived, oldest, pinned_old)
@@ -6737,10 +6981,10 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(window, cx);
         let (first, second) = two_projects(&workspace, cx);
         let first_thread_id = workspace.read_with(cx, |w, _| w.active.clone().unwrap());
-        // Push the first thread past the sidebar limit so it appears in history.
+        // Five previous sessions plus the current draft push the original into history.
         workspace.update(cx, |w, _| {
             w.state.thread_mut(&first_thread_id).unwrap().title = Some("Older target thread".into());
-            for _ in 0..crate::store::SIDEBAR_THREADS {
+            for _ in 0..=crate::store::RECENT_THREADS {
                 w.state.new_thread(&first);
             }
         });

@@ -332,27 +332,18 @@ fn is_false(b: &bool) -> bool {
     !b
 }
 
-/// How many of a project's threads the sidebar lists; the rest are in its history.
-pub const SIDEBAR_THREADS: usize = 5;
+/// Number of recent sessions on the start screen and in keyboard navigation.
+pub const RECENT_THREADS: usize = 5;
 
-/// A project's unarchived threads, split into those the sidebar lists and those only its
-/// history shows. The sidebar takes the first [`SIDEBAR_THREADS`], plus any later one `pinned`
-/// keeps there (the open thread, one working or waiting for the user). History is newest
-/// first by when each thread was last touched.
-pub fn split_threads(
-    threads: &[ThreadMeta],
-    pinned: impl Fn(&ThreadMeta) -> bool,
-) -> (Vec<&ThreadMeta>, Vec<&ThreadMeta>) {
-    let (mut shown, mut history) = (Vec::new(), Vec::new());
-    for (ix, meta) in threads.iter().filter(|t| !t.archived).enumerate() {
-        if ix < SIDEBAR_THREADS || pinned(meta) {
-            shown.push(meta);
-        } else {
-            history.push(meta);
-        }
-    }
-    history.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-    (shown, history)
+/// Leave the current composer out of its own list.
+pub fn recent_threads<'a>(
+    threads: &'a [ThreadMeta],
+    current: Option<&str>,
+) -> (Vec<&'a ThreadMeta>, Vec<&'a ThreadMeta>) {
+    let mut sessions: Vec<_> = threads.iter().filter(|t| !t.archived && Some(t.id.as_str()) != current).collect();
+    sessions.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    let older = sessions.split_off(sessions.len().min(RECENT_THREADS));
+    (sessions, older)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1910,7 +1901,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sidebar_lists_five_threads_and_history_holds_the_rest() {
+    fn recent_sessions_exclude_the_draft_and_archives_and_history_holds_the_rest() {
         let mut state = State::default();
         let project = state.add_project(&temp_dir("split")).id.clone();
         // Eight threads; the newest is first. Each was touched one second after the last.
@@ -1922,22 +1913,21 @@ mod tests {
         let threads = &state.project(&project).unwrap().threads;
         let names = |list: Vec<&ThreadMeta>| list.into_iter().map(|t| t.id.clone()).collect::<Vec<_>>();
 
-        let (shown, history) = split_threads(threads, |_| false);
+        let (shown, history) = recent_threads(threads, None);
         assert_eq!(names(shown), vec![ids[7].clone(), ids[6].clone(), ids[5].clone(), ids[4].clone(), ids[2].clone()]);
         assert_eq!(names(history), vec![ids[1].clone(), ids[0].clone()], "archived threads are in neither");
 
-        // A pinned thread from history stays in the sidebar, after the five.
-        let (shown, history) = split_threads(threads, |t| t.id == ids[0]);
-        assert_eq!(shown.len(), 6);
-        assert_eq!(shown[5].id, ids[0]);
-        assert_eq!(names(history), vec![ids[1].clone()]);
+        let (shown, history) = recent_threads(threads, Some(&ids[7]));
+        assert_eq!(shown.len(), 5);
+        assert_eq!(shown[4].id, ids[1]);
+        assert_eq!(names(history), vec![ids[0].clone()]);
 
         // Messaging a thread from history brings it back to the top.
         state.touch_thread(&ids[0]);
         let threads = &state.project(&project).unwrap().threads;
         assert_eq!(threads[0].id, ids[0]);
         assert!(threads[0].updated_at > 7);
-        assert_eq!(names(split_threads(threads, |_| false).1), vec![ids[2].clone(), ids[1].clone()]);
+        assert_eq!(names(recent_threads(threads, None).1), vec![ids[2].clone(), ids[1].clone()]);
     }
 
     #[test]

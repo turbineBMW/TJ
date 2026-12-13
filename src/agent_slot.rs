@@ -148,7 +148,7 @@ impl AgentSlot {
             v_flex().gap_0p5().child(label(name)).child(div().text_sm().text_color(color).child(value.to_owned()))
         };
         let running = t.overview_is_live();
-        let now = ov.now.as_ref().filter(|_| running);
+        let now = t.overview_now();
         let current = ov.tasks.iter().position(|task| !task.done).filter(|_| running);
         let tasks = ov.tasks.iter().enumerate().map(|(ix, task)| {
             let active = current == Some(ix);

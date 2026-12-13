@@ -769,6 +769,7 @@ impl MessageNav {
 }
 
 pub struct ThreadView {
+    pub(crate) workspace: Option<(gpui_kit::WeakEntity<crate::workspace::Workspace>, String)>,
     pub title: Option<String>,
     /// The user named the thread, so the overview's title doesn't replace it.
     pub named: bool,
@@ -805,6 +806,9 @@ pub struct ThreadView {
     pub touched: HashSet<String>,
     /// Goal, Now, Next and tasks, kept by a cheap model.
     pub overview: Overview,
+    /// A short live update from the working agent, independent of the saved summary.
+    milestone: Option<String>,
+    milestone_calls: HashSet<String>,
     /// How much of `plain` the overview has read.
     overview_mark: usize,
     /// How much of `plain` the overview must cover to describe the latest request.
@@ -948,6 +952,9 @@ impl ThreadView {
             making_way: false,
             unsent_switch: None,
             touched: HashSet::new(),
+            workspace: None,
+            milestone: None,
+            milestone_calls: HashSet::new(),
             overview: Overview::default(),
             overview_mark: 0,
             latest_prompt_mark: 0,
@@ -2340,6 +2347,13 @@ impl ThreadView {
         self.status == Status::Running && self.latest_prompt_mark > 0 && self.overview_mark >= self.latest_prompt_mark
     }
 
+    pub fn overview_now(&self) -> Option<&str> {
+        self.milestone
+            .as_deref()
+            .filter(|_| self.status == Status::Running)
+            .or_else(|| self.overview.now.as_deref().filter(|_| self.overview_is_live()))
+    }
+
     /// Threads that run a real agent keep an overview (scripted ones don't).
     fn writes_overview(&self) -> bool {
         matches!(self.backend, Some(Backend::Claude(_) | Backend::Acp(_)))
@@ -2402,6 +2416,7 @@ impl ThreadView {
             0 => format!("User: {text}"),
             n => format!("User: {text} [{n} image{}]", if n == 1 { "" } else { "s" }),
         });
+        self.milestone = None;
         self.latest_prompt_mark = self.plain.len();
         self.plain_current = None;
         self.current_text = None;
@@ -2763,10 +2778,10 @@ impl ThreadView {
     pub fn status_signature(&self) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.overview_now().hash(&mut h);
         self.overview_is_live().hash(&mut h);
         (self.latest_prompt_mark != 0).hash(&mut h);
         self.overview.goal.hash(&mut h);
-        self.overview.now.hash(&mut h);
         self.overview.next.hash(&mut h);
         self.overview.tasks.len().hash(&mut h);
         for task in &self.overview.tasks {
@@ -2883,6 +2898,27 @@ impl ThreadView {
     // ---------- events ----------
 
     pub fn handle(&mut self, mut event: AgentEvent, cx: &mut Context<Self>) {
+        // Keep transient updates out of the transcript and helper delta. ACP may
+        // wrap MCP arguments, while Claude supplies the arguments directly.
+        match &event {
+            AgentEvent::ToolStarted { id, name, input } | AgentEvent::ToolUpdated { id, name, input }
+                if matches!(
+                    name.as_str(),
+                    "overview_update" | "mcp__tj__overview_update" | "tj/overview_update" | "tj.overview_update"
+                ) || (input["server"] == "tj" && input["tool"] == "overview_update") =>
+            {
+                self.milestone_calls.insert(id.clone());
+                if !self.replaying
+                    && let Some(now) = crate::notes_mcp::milestone(input.get("arguments").unwrap_or(input))
+                {
+                    self.milestone = Some(now.to_owned());
+                    cx.notify();
+                }
+                return;
+            }
+            AgentEvent::ToolFinished { id, .. } if self.milestone_calls.remove(id) => return,
+            _ => {}
+        }
         if let AgentEvent::ToolFinished { images, .. } = &mut event {
             self.save_tool_images(images);
         }
@@ -3297,6 +3333,8 @@ impl ThreadView {
                 });
                 self.current_text = None;
                 self.status = Status::Idle;
+                self.milestone = None;
+                self.milestone_calls.clear();
                 self.update_overview(cx);
                 // Spending limits only come from get_usage, so ask again after each turn.
                 if let (false, Some(agent)) = (self.replaying, &self.agent) {
@@ -4403,7 +4441,7 @@ impl ThreadView {
         let card =
             self.render_composer_card(status_strip, attach, account_menu, mode_menu, model_menu, cx).into_any_element();
         if fresh {
-            return self.render_intro(card, cx).into_any_element();
+            return self.render_intro(card, window, cx).into_any_element();
         }
 
         let questions = self.render_questions(window, cx);
@@ -4851,7 +4889,7 @@ impl ThreadView {
 
     /// Before the first message: a heading, a large prompt card, and where the session will run.
     /// Like T3 Code's new-session screen.
-    fn render_intro(&self, card: impl IntoElement, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_intro(&self, card: impl IntoElement, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (bg, muted, fg) = (theme.background, theme.muted_foreground, theme.foreground);
         let project = if self.menus.project_name.is_empty() {
@@ -4868,18 +4906,24 @@ impl ThreadView {
                 .child(text)
         };
 
-        // A little above centre, like T3 Code's start screen.
+        let recent = self
+            .workspace
+            .as_ref()
+            .and_then(|(owner, id)| owner.update(cx, |w, cx| w.recent_threads(id, window, cx)).ok().flatten());
         v_flex()
             .size_full()
             .rounded_t(px(crate::panes::CONTENT_RADIUS))
             .bg(bg)
             .items_center()
-            .justify_center()
+            .id("thread-intro")
+            .overflow_y_scroll()
             .px_6()
-            .pb(px(140.))
+            .py_4()
+            .child(div().flex_1())
             .child(
                 v_flex()
                     .w_full()
+                    .flex_none()
                     .max_w(px(MAX_CONVERSATION_WIDTH - 80.0))
                     .gap_2()
                     .child(
@@ -4903,8 +4947,10 @@ impl ThreadView {
                                 el.child(footnote(gpui_kit::assets::IconName::GitBranch, branch))
                             })
                             .child(footnote(gpui_kit::assets::IconName::Shield, self.mode_choice(self.mode).name)),
-                    ),
+                    )
+                    .children(recent),
             )
+            .child(div().flex_1())
     }
 }
 
@@ -7525,10 +7571,36 @@ mod tests {
         cx.executor().advance_clock(std::time::Duration::from_secs(125));
         cx.run_until_parked();
         thread.update(cx, |t, cx| {
-            assert!(!t.overview_again, "elapsed time must not request an overview");
+            let before = t.status_signature();
+            let delta = t.plain.clone();
+            for (name, input, expected) in [
+                ("mcp__tj__overview_update", serde_json::json!({"now":"Inspecting logs"}), "Inspecting logs"),
+                (
+                    "MCP",
+                    serde_json::json!({"server":"tj","tool":"overview_update","arguments":{"now":"Testing fix"}}),
+                    "Testing fix",
+                ),
+            ] {
+                t.handle(AgentEvent::ToolStarted { id: name.into(), name: name.into(), input }, cx);
+                assert_eq!(t.overview_now(), Some(expected));
+                t.handle(
+                    AgentEvent::ToolFinished {
+                        id: name.into(),
+                        output: "Updated".into(),
+                        is_error: false,
+                        images: vec![],
+                        took_ms: None,
+                    },
+                    cx,
+                );
+            }
+            assert_ne!(before, t.status_signature());
+            assert_eq!(t.plain, delta);
+            assert!(!t.overview_again, "elapsed time and live updates must not request an overview");
             t.update_overview(cx);
             assert!(std::mem::take(&mut t.overview_again), "manual refresh");
             t.handle(turn_finished(None), cx);
+            assert!(t.milestone.is_none());
             assert!(t.overview_again, "completion during a refresh queues a follow-up");
         });
     }

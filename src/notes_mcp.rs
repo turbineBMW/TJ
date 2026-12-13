@@ -118,6 +118,11 @@ fn tools() -> Value {
     let kinds: Vec<&str> = Kind::ALL.iter().map(|k| k.name()).collect();
     json!([
         {
+            "name": "overview_update",
+            "description": "Show the major step you are starting in this thread’s Now field.",
+            "inputSchema": {"type":"object", "properties":{"now":{"type":"string","minLength":1,"maxLength":160}}, "required":["now"]}
+        },
+        {
             "name": "notes_list",
             "description": "List this project's notes: number, status, kind and title, with the first line of each body. By default only notes still to be done (open or in progress).",
             "inputSchema": {
@@ -254,11 +259,21 @@ fn kind(args: &Value) -> anyhow::Result<Option<Kind>> {
     }
 }
 
+pub fn milestone(args: &Value) -> Option<&str> {
+    let now = args.get("now")?.as_str()?.trim();
+    (!now.is_empty() && now.chars().count() <= 160 && !now.contains(['\n', '\r'])).then_some(now)
+}
+
 fn call(name: &str, args: &Value, cx: &Context) -> anyhow::Result<String> {
     let edit = |change: &mut dyn FnMut(&mut notes::Notebook) -> anyhow::Result<String>| {
         notes::update(&cx.file, &cx.project_name, &cx.project_dir, change)?
     };
     match name {
+        // The thread consumes the tool call directly from its agent event stream.
+        "overview_update" => {
+            anyhow::ensure!(milestone(args).is_some(), "Give one short line of up to 160 characters");
+            Ok("Updated".into())
+        }
         "notes_list" => {
             let which = string(args, "status").unwrap_or_else(|| "pending".into());
             let book = notes::load(&cx.file).unwrap_or_default();
@@ -554,6 +569,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "overview_update",
                 "notes_list",
                 "note_read",
                 "note_add",
@@ -567,6 +583,16 @@ mod tests {
         );
         let unknown = handle(&json!({"id": 3, "method": "resources/list"}), &cx).unwrap();
         assert_eq!(unknown["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn milestones_are_short_single_lines_and_leave_notes_untouched() {
+        let cx = context("milestone");
+        assert_eq!(call_tool(&cx, "overview_update", json!({"now":"Running tests"})), ("Updated".into(), false));
+        for now in ["  ", "one\ntwo", &"x".repeat(161)] {
+            assert!(call_tool(&cx, "overview_update", json!({"now":now})).1);
+        }
+        assert!(!cx.file.exists());
     }
 
     #[test]

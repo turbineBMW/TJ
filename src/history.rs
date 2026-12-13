@@ -1,4 +1,4 @@
-//! A project's history: the threads past the few the sidebar lists, last touched first, in a
+//! A project's history: the threads past the five on the start screen, last touched first, in a
 //! dialog with a filter. Only their saved titles and dates are held; a thread's conversation
 //! is read from disk when it's opened from here.
 
@@ -47,7 +47,7 @@ impl HistoryView {
                 _ => {}
             }
         })];
-        // Keep up with the workspace: a thread renamed, archived or brought back to the sidebar.
+        // Keep up with the workspace: a thread renamed, archived or brought back to recent sessions.
         if let Some(workspace) = workspace.upgrade() {
             subscriptions.push(cx.observe(&workspace, |_, _, cx| cx.notify()));
         }
