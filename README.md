@@ -42,7 +42,7 @@ Named after Tony Jay, who voiced Judge Claude Frollo.
   | `Ctrl+Alt+N` / `Ctrl+Alt+P` | Next / previous project (down / up the sidebar, wrapping round). A project comes back as you left it: the same thread, panes and tabs. |
   | `Ctrl+Alt+J` / `Ctrl+Alt+K` | Next / previous thread in the project on show (cycle through recent threads and those needing attention) |
   | `Ctrl+Shift+P` | Add a project (type or pick a folder, or create a new one) |
-  | `Ctrl+Shift+O` | A new thread in the project on show (its start screen) |
+  | `Ctrl+Shift+O` | Start a thread in the current project. If the new-thread screen is already focused, keep the current draft. |
   | `Ctrl+Shift+L` | Back to the project's agent, with the caret in its prompt box, from any tab or split (a terminal, the GitHub tab, the review). A closed agent opens again in its own tab |
   | `Ctrl+Alt+A` | In a terminal, send the selected text to the project's agent as a chip in its prompt box (with the shell's directory), and put the caret there. Also on the terminal's right-click menu, beside Copy and Paste. In the GitHub tab, send the picked run's failed jobs, or a pull request's review feedback |
   | `Ctrl+Shift+G` | The project's GitHub tab: pull requests, reviews, merging, branches, pull and push, on the project's own account |

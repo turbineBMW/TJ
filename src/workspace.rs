@@ -2712,6 +2712,13 @@ impl Workspace {
         let project =
             self.active_project().map(|p| p.id.clone()).or_else(|| self.state.projects.first().map(|p| p.id.clone()));
         if let Some(project) = project {
+            // Only the focused start screen consumes the shortcut. Other tabs
+            // can still start a thread even when the agent has an unsent draft.
+            if let Some(id) = self.panes.get(&project).and_then(|p| p.read(cx).active_thread_id(cx))
+                && self.threads.get(&id).is_some_and(|t| t.read(cx).is_fresh())
+            {
+                return;
+            }
             self.new_thread(&project, window, cx);
         }
     }
@@ -6133,6 +6140,18 @@ mod tests {
             "coming back shows the thread it was left on"
         );
 
+        let view = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        cx.simulate_keystrokes("ctrl-shift-o");
+        view.update_in(cx, |t, window, cx| t.set_prompt("Unsent draft", window, cx));
+        cx.simulate_keystrokes("ctrl-shift-o");
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(second_thread.clone()));
+        assert_eq!(workspace.read_with(cx, |w, _| w.state.project(&second).unwrap().threads.len()), 1);
+        assert_eq!(view.read_with(cx, |t, cx| t.prompt_text(cx)), "Unsent draft");
+
+        view.update(cx, |t, cx| {
+            t.handle(crate::agent::AgentEvent::TextStarted, cx);
+            t.handle(crate::agent::AgentEvent::TextDelta("Hello".into()), cx);
+        });
         cx.simulate_keystrokes("ctrl-shift-o");
         let (active, threads) = workspace
             .read_with(cx, |w, _| (w.active.clone().unwrap(), w.state.project(&second).unwrap().threads.len()));
