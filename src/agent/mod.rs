@@ -489,6 +489,11 @@ pub struct PromptImage {
 
 /// Commands from the UI to a running session.
 pub trait AgentSession {
+    /// A desktop account switch can move a live session's login to another directory.
+    fn account_moved(&self) -> bool {
+        false
+    }
+
     /// The next user message: text, and images to go with it.
     fn send_message(&self, text: &str, images: &[PromptImage]) -> anyhow::Result<()>;
     /// Text only (the live tests use it).

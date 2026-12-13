@@ -9,12 +9,13 @@
 use std::{
     collections::{HashSet, VecDeque},
     io::{BufRead, BufReader, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
@@ -146,7 +147,10 @@ impl SessionOptions {
 
 /// A running `claude` process.
 pub struct ClaudeSession {
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Mutex<ChildStdin>,
+    config: Option<PathBuf>,
+    launched_home: Option<PathBuf>,
+    running: Arc<AtomicBool>,
     child: Arc<Mutex<Child>>,
     next_id: AtomicU64,
 }
@@ -162,15 +166,22 @@ impl ClaudeSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        apply_config_dir(&mut command, options.config_dir.as_deref());
+        let launched_home = apply_config_dir(&mut command, options.config_dir.as_deref());
         let mut child = command.spawn().with_context(|| format!("could not start {}", binary.display()))?;
         let stdin = child.stdin.take().context("claude stdin")?;
         let stdout = child.stdout.take().context("claude stdout")?;
         let stderr = child.stderr.take().context("claude stderr")?;
 
         let (tx, rx) = smol::channel::unbounded();
-        let session =
-            Self { stdin: Arc::new(Mutex::new(stdin)), child: Arc::new(Mutex::new(child)), next_id: AtomicU64::new(1) };
+        let running = Arc::new(AtomicBool::new(false));
+        let session = Self {
+            stdin: Mutex::new(stdin),
+            config: options.config_dir.clone(),
+            launched_home,
+            running: running.clone(),
+            child: Arc::new(Mutex::new(child)),
+            next_id: AtomicU64::new(1),
+        };
 
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
         {
@@ -191,13 +202,34 @@ impl ClaudeSession {
                 let mut parser = Parser::default();
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     for event in parser.parse_line(&line) {
-                        if tx.send_blocking(event).is_err() {
-                            return;
+                        if matches!(event, AgentEvent::MessageTaken { .. }) {
+                            running.store(true, Ordering::Relaxed);
                         }
+                        if let AgentEvent::TurnFinished { error, .. } = &event {
+                            running.store(false, Ordering::Relaxed);
+                            if let Some(error) = error.as_deref().filter(|e| e.contains("OAuth")) {
+                                let reason = if refresh_busy(error) {
+                                    "refresh contention"
+                                } else if error.contains("revoked") {
+                                    "revoked"
+                                } else {
+                                    "failure"
+                                };
+                                eprintln!("tj: Claude OAuth {reason}");
+                            }
+                        }
+                        let _ = tx.send_blocking(event);
                     }
                 }
                 // stdout closed: the process is ending.
-                let code = child.lock().unwrap().wait().ok().and_then(|status| status.code());
+                let code = loop {
+                    let status = child.lock().unwrap().try_wait();
+                    match status {
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                        Ok(Some(status)) => break status.code(),
+                        Err(_) => break None,
+                    }
+                };
                 let stderr = stderr_tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
                 let _ = tx.send_blocking(AgentEvent::Exited { code, stderr });
             });
@@ -208,6 +240,10 @@ impl ClaudeSession {
     }
 
     fn write(&self, message: &Value) -> anyhow::Result<()> {
+        if message["type"] == "user" {
+            anyhow::ensure!(!self.account_moved(), "Claude account moved during the turn. Resend after it finishes.");
+            self.running.store(true, Ordering::Relaxed);
+        }
         let mut stdin = self.stdin.lock().unwrap();
         serde_json::to_writer(&mut *stdin, message)?;
         stdin.write_all(b"\n")?;
@@ -228,6 +264,10 @@ impl ClaudeSession {
 }
 
 impl AgentSession for ClaudeSession {
+    fn account_moved(&self) -> bool {
+        self.launched_home != crate::accounts::claude_home(self.config.as_deref(), &crate::store::home_dir())
+    }
+
     fn send_message(&self, text: &str, images: &[super::PromptImage]) -> anyhow::Result<()> {
         self.write(&json!({
             "type": "user",
@@ -286,6 +326,7 @@ impl AgentSession for ClaudeSession {
     }
 
     fn request_usage(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.account_moved(), "Claude account has moved");
         self.control("get_usage", json!({}))
     }
 }
@@ -342,59 +383,8 @@ pub fn fetch_usage(config_dir: Option<&std::path::Path>) -> anyhow::Result<Usage
 }
 
 fn fetch_usage_from(binary: &std::path::Path, config_dir: Option<&std::path::Path>) -> anyhow::Result<UsageSnapshot> {
-    let mut command = Command::new(binary);
-    command
-        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
-        // Only the usage snapshot is wanted: the user's SessionStart hooks needn't run for it.
-        .args(["--settings", r#"{"disableAllHooks":true}"#])
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    apply_config_dir(&mut command, config_dir);
-    let mut child = command.spawn().with_context(|| format!("could not start {}", binary.display()))?;
-    let mut stdin = child.stdin.take().context("claude stdin")?;
-    let stdout = child.stdout.take().context("claude stdout")?;
-    let write_requests = (|| -> std::io::Result<()> {
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "type": "control_request", "request_id": "tj-init", "request": { "subtype": "initialize" } })
-        )?;
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "type": "control_request", "request_id": "tj-usage", "request": { "subtype": "get_usage" } })
-        )?;
-        stdin.flush()
-    })();
-    if let Err(err) = write_requests {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(err.into());
-    }
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(message) = serde_json::from_str::<Value>(&line)
-                && message["response"]["request_id"] == "tj-usage"
-            {
-                let _ = tx.send(message);
-                return;
-            }
-        }
-    });
-    let reply = rx.recv_timeout(std::time::Duration::from_secs(20));
-    let _ = child.kill();
-    let _ = child.wait();
-    let reply = reply.map_err(|err| match err {
-        std::sync::mpsc::RecvTimeoutError::Timeout => anyhow::anyhow!("claude did not answer get_usage in time"),
-        std::sync::mpsc::RecvTimeoutError::Disconnected => {
-            anyhow::anyhow!("claude exited before answering get_usage")
-        }
-    })?;
-    parse_usage_response(&reply["response"])
+    let reply = probe(binary, config_dir, &std::env::temp_dir(), true)?;
+    parse_usage_response(&reply)
 }
 
 fn parse_usage_response(response: &Value) -> anyhow::Result<UsageSnapshot> {
@@ -409,53 +399,115 @@ fn parse_usage_response(response: &Value) -> anyhow::Result<UsageSnapshot> {
     })
 }
 
-/// Point `claude` at an account's config directory, or clear any inherited `CLAUDE_CONFIG_DIR`
-/// so the default account always uses `~/.claude`.
-fn apply_config_dir(command: &mut Command, config_dir: Option<&std::path::Path>) {
-    match config_dir {
+/// Pin the current physical login directory, including an implicit ~/.claude.
+fn apply_config_dir(command: &mut Command, config_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = crate::accounts::claude_home(config_dir, &crate::store::home_dir());
+    // Omarchy's dispatcher resolves an unset CLAUDE_CONFIG_DIR through its
+    // desktop selection unless the implicit home is pinned explicitly.
+    command.env("OMARCHY_AGENT_CLAUDE_HOME", dir.as_deref().unwrap_or(Path::new("")));
+    match &dir {
         Some(dir) => command.env("CLAUDE_CONFIG_DIR", dir),
         None => command.env_remove("CLAUDE_CONFIG_DIR"),
     };
+    dir
 }
 
-/// The `initialize` reply of a session in `cwd` that is stopped straight after.
-fn initialize_reply(config_dir: Option<&std::path::Path>, cwd: &std::path::Path) -> anyhow::Result<Value> {
-    let mut command = Command::new("claude");
+fn initialize_reply(config_dir: Option<&Path>, cwd: &Path) -> anyhow::Result<Value> {
+    let mut response = probe(Path::new("claude"), config_dir, cwd, false)?;
+    Ok(response["response"].take())
+}
+
+// Serialize short-lived processes for one logical login, including their cleanup.
+// Interactive sessions must never wait on a background lock on the UI thread.
+fn background_lock(config: Option<&Path>) -> Arc<Mutex<()>> {
+    type Locks = std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>;
+    static LOCKS: std::sync::LazyLock<Mutex<Locks>> = std::sync::LazyLock::new(Default::default);
+    let key = config.map(Path::to_owned).unwrap_or_else(|| crate::store::home_dir().join(".claude"));
+    let mut locks = LOCKS.lock().unwrap();
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(&key).and_then(|l| l.upgrade()) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+fn refresh_busy(error: &str) -> bool {
+    error.contains("another Claude Code process is refreshing it")
+}
+
+fn probe(binary: &Path, config: Option<&Path>, cwd: &Path, usage: bool) -> anyhow::Result<Value> {
+    let lock = background_lock(config);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let run = || probe_once(binary, config, cwd, usage);
+    let mut response = run()?;
+    // Only replay read-only controls. A user turn may already have run tools.
+    if response["error"].as_str().is_some_and(refresh_busy) {
+        eprintln!("tj: Claude OAuth refresh busy, retrying read-only check once");
+        std::thread::sleep(Duration::from_secs(2));
+        response = run()?;
+    }
+    Ok(response)
+}
+
+fn probe_once(binary: &Path, config: Option<&Path>, cwd: &Path, usage: bool) -> anyhow::Result<Value> {
+    let mut command = Command::new(binary);
     command
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
-        // Only the lists are wanted: the user's SessionStart hooks needn't run for it.
         .args(["--settings", r#"{"disableAllHooks":true}"#])
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    apply_config_dir(&mut command, config_dir);
+    apply_config_dir(&mut command, config);
     let mut child = command.spawn().context("could not start claude")?;
-    let mut stdin = child.stdin.take().context("claude stdin")?;
-    let stdout = child.stdout.take().context("claude stdout")?;
-    writeln!(
-        stdin,
-        "{}",
-        json!({ "type": "control_request", "request_id": "tj-models", "request": { "subtype": "initialize" } })
-    )?;
-    stdin.flush()?;
-
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let init = if usage { "tj-init" } else { "tj-models" };
+    let target = if usage { "tj-usage" } else { init };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        // Keep draining stdout during shutdown so Claude can finish writing.
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(message) = serde_json::from_str::<Value>(&line)
-                && message["response"]["request_id"] == "tj-models"
+            if let Ok(mut message) = serde_json::from_str::<Value>(&line)
+                && let Some(response) = message.get_mut("response")
             {
-                let _ = tx.send(message);
-                return;
+                if response["request_id"] == target
+                    || (response["request_id"] == init && response["subtype"] == "error")
+                {
+                    let _ = tx.send(response.take());
+                }
             }
         }
     });
-    let reply = rx.recv_timeout(std::time::Duration::from_secs(20));
-    let _ = child.kill();
+    let result = (|| -> anyhow::Result<Value> {
+        writeln!(stdin, "{}", json!({"type":"control_request","request_id":init,"request":{"subtype":"initialize"}}))?;
+        if usage {
+            writeln!(
+                stdin,
+                "{}",
+                json!({"type":"control_request","request_id":target,"request":{"subtype":"get_usage"}})
+            )?;
+        }
+        stdin.flush()?;
+        rx.recv_timeout(Duration::from_secs(20)).with_context(|| format!("Claude did not answer {target}"))
+    })();
+    drop(stdin);
+    finish_child(&mut child);
+    result
+}
+
+fn finish_child(child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if matches!(child.try_wait(), Ok(None)) {
+        eprintln!("tj: Claude pid {} did not exit after stdin closed, forcing shutdown", child.id());
+        let _ = child.kill();
+    }
     let _ = child.wait();
-    let mut reply = reply.context("claude did not answer in time")?;
-    Ok(reply["response"]["response"].take())
 }
 
 pub fn parse_commands(commands: &Value) -> Vec<SlashCommand> {
@@ -502,7 +554,14 @@ pub fn parse_models(models: &Value) -> Vec<super::ModelChoice> {
 
 impl Drop for ClaudeSession {
     fn drop(&mut self) {
-        let _ = self.child.lock().unwrap().kill();
+        // Cancel an active turn immediately. Idle sessions receive EOF when
+        // stdin drops, with a bounded grace period off the UI thread.
+        if self.running.load(Ordering::Relaxed) {
+            let _ = self.child.lock().unwrap().kill();
+        } else {
+            let child = self.child.clone();
+            std::thread::spawn(move || finish_child(&mut child.lock().unwrap()));
+        }
     }
 }
 
@@ -1057,6 +1116,8 @@ pub fn oneshot(
     schema: &Value,
     input: &str,
 ) -> anyhow::Result<Value> {
+    let lock = background_lock(config_dir);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut command = Command::new("claude");
     command
         .args(["-p", "--model", model, "--output-format", "json", "--tools", "", "--no-session-persistence"])
@@ -1500,6 +1561,64 @@ mod tests {
         assert!(!missing.iter().any(|e| matches!(e, AgentEvent::Usage { .. })));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn idle_session_closes_stdin_and_allows_cleanup() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude");
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\necho finished > cleanup\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let options = SessionOptions {
+            binary: Some(script),
+            cwd: dir.path().to_owned(),
+            config_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let (session, events) = ClaudeSession::spawn(&options).unwrap();
+        drop(session);
+        assert!(matches!(events.recv_blocking().unwrap(), AgentEvent::Exited { code: Some(0), .. }));
+        assert!(dir.path().join("cleanup").exists());
+    }
+
+    #[test]
+    fn probes_share_a_lock_only_for_the_same_account() {
+        let a = background_lock(None);
+        let same = background_lock(Some(&crate::store::home_dir().join(".claude")));
+        let other = background_lock(Some(Path::new("/tmp/tj-other")));
+        assert!(Arc::ptr_eq(&a, &same));
+        assert!(!Arc::ptr_eq(&a, &other));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initialization_retries_refresh_contention_once_and_pins_main() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude");
+        std::fs::write(&script, r#"#!/bin/sh
+read -r line
+echo attempt >> calls
+if test -e first; then
+  echo '{"response":{"request_id":"tj-models","subtype":"success"}}'
+else
+  touch first
+  echo '{"response":{"request_id":"tj-models","subtype":"error","error":"another Claude Code process is refreshing it"}}'
+fi
+cat >/dev/null
+echo done >> calls
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reply = probe(&script, Some(dir.path()), dir.path(), false).unwrap();
+        assert_eq!(reply["subtype"], "success");
+        assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "attempt\ndone\nattempt\ndone\n");
+        assert!(!refresh_busy("OAuth token revoked"));
+        let mut cmd = Command::new("claude");
+        let home = apply_config_dir(&mut cmd, None);
+        assert!(cmd.get_envs().any(|(k, v)| k == "OMARCHY_AGENT_CLAUDE_HOME"
+            && v == Some(home.as_deref().unwrap_or(Path::new("")).as_os_str())));
+    }
+
     #[test]
     fn fetch_usage_reads_control_response_without_sending_a_prompt() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1518,10 +1637,10 @@ mod tests {
                    case \"$line\" in\n\
                      *'\"get_usage\"'*)\n\
                        printf '%s\\n' '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"tj-usage\",\"response\":{{\"subscription_type\":\"max\",\"rate_limits\":{{\"limits\":[{{\"kind\":\"session\",\"group\":\"session\",\"percent\":35,\"severity\":\"normal\",\"resets_at\":null,\"scope\":null}}]}}}}}}}}'\n\
-                       sleep 5\n\
                        ;;\n\
                    esac\n\
-                 done\n",
+                 done\n\
+                 echo EOF >> \"{log}\"\n",
                 log = log.display()
             ),
         )
@@ -1537,6 +1656,7 @@ mod tests {
 
         let seen = std::fs::read_to_string(&log).unwrap();
         assert!(seen.starts_with(&format!("{}\n", config.display())));
+        assert!(seen.ends_with("EOF\n"));
         assert!(seen.contains("\"initialize\""));
         assert!(seen.contains("\"get_usage\""));
         assert!(!seen.contains("\"user\""), "no prompt is sent");
