@@ -1,0 +1,104 @@
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -761,6 +761,7 @@
+     AwaitingCallback,
+     Scheduled,
+     RetryScheduled,
++    AnimationScheduled(Instant),
+     Parked,
+ }
+
+@@ -976,7 +977,7 @@
+         let mut state = self.state.borrow_mut();
+
+         let frame_loop = self.frame_loop.get();
+-        if frame_loop == FrameLoop::AwaitingCallback {
++        if matches!(frame_loop, FrameLoop::AwaitingCallback | FrameLoop::AnimationScheduled(_)) {
+             return;
+         }
+
+@@ -1034,8 +1035,15 @@
+         }
+     }
+
+-    pub fn retry_timer_fired(&self, signal_at: Instant) {
+-        if self.frame_loop.get() == FrameLoop::RetryScheduled {
++    pub fn retry_timer_fired(&self, signal_at: Instant, animation: bool) {
++        // A real redraw can preempt an animation timer. Ignore stale callbacks,
++        // including those superseded by a later animation deadline.
++        let expected = if animation {
++            FrameLoop::AnimationScheduled(signal_at)
++        } else {
++            FrameLoop::RetryScheduled
++        };
++        if self.frame_loop.get() == expected {
+             self.frame(
+                 PlatformFrameSignal::capture(|| signal_at),
+                 FrameRequestSource::LocalSchedule,
+@@ -1049,7 +1057,7 @@
+
+     pub fn schedule_frame(&self) {
+         match self.frame_loop.get() {
+-            FrameLoop::Parked => {
++            FrameLoop::Parked | FrameLoop::AnimationScheduled(_) => {
+                 self.frame_loop.set(FrameLoop::Scheduled);
+                 self.scheduled_frame_at
+                     .set(PlatformFrameSignal::capture(Instant::now));
+@@ -2095,6 +2103,21 @@
+         }
+     }
+
++    fn schedule_animation_frame(&self, delay: std::time::Duration) -> bool {
++        if self.0.frame_loop.get() != FrameLoop::Ticking {
++            return false;
++        }
++        let state = self.0.state.borrow();
++        let Some(deadline) = Instant::now().checked_add(delay) else {
++            return false;
++        };
++        if !state.client.schedule_tick(&state.surface.id(), Some(deadline)) {
++            return false;
++        }
++        self.0.frame_loop.set(FrameLoop::AnimationScheduled(deadline));
++        true
++    }
++
+     fn schedule_frame(&self) {
+         self.0.schedule_frame();
+     }
+--- a/src/linux/wayland/client.rs
++++ b/src/linux/wayland/client.rs
+@@ -637,25 +637,31 @@
+     /// retry would spin against the frame-rate throttle that deferred the draw in the
+     /// first place.
+     pub fn schedule_frame_retry(&self, surface_id: &ObjectId) {
++        self.schedule_tick(surface_id, None);
++    }
++
++    pub fn schedule_tick(&self, surface_id: &ObjectId, animation: Option<Instant>) -> bool {
+         let client = self.get_client();
+         let state = client.borrow();
+         let surface_id = surface_id.clone();
+         let this = self.clone();
+         if let Err(err) = state.loop_handle.insert_source(
+-            Timer::from_duration(FRAME_RETRY_INTERVAL),
++            Timer::from_deadline(animation.unwrap_or_else(|| Instant::now() + FRAME_RETRY_INTERVAL)),
+             move |deadline, _, _| {
+                 let Some(client) = this.0.upgrade() else {
+                     return TimeoutAction::Drop;
+                 };
+                 let window = get_window(&mut client.borrow_mut(), &surface_id);
+                 if let Some(window) = window {
+-                    window.retry_timer_fired(deadline);
++                    window.retry_timer_fired(deadline, animation.is_some());
+                 }
+                 TimeoutAction::Drop
+             },
+         ) {
+             log::error!("Failed to schedule frame retry: {err}");
++            return false;
+         }
++        true
+     }
+
+     pub fn get_serial(&self, kind: SerialKind) -> Serial {

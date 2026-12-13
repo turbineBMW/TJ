@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Private path overrides for the two locked GPUI crates. No registry or lockfile edits.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+core=ab22c23c1304a0b3f34f64568f59a4ce2abbfab3727273a90c66b37924d31089
+linux=9515d52d8378c5dda95b3b2536d3d05ea2431bc25d1d8bb4cdeb32f21090f4a1
+for sha in "$core" "$linux"; do
+    if ! grep -Fqx "checksum = \"$sha\"" Cargo.lock; then
+        echo "Using stock GPUI until the Wayland patches are reviewed for this release." >&2
+        exec cargo "$@"
+    fi
+done
+
+prepare_crate() {
+    local crate=$1 sha=$2 patch=$3 dest=$4 file
+    mkdir "$dest"
+    for file in "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/"$crate.crate"; do
+        [[ -f $file ]] || continue
+        [[ $(sha256sum < "$file" | cut -d' ' -f1) == "$sha" ]] || continue
+        tar -xzf "$file" --strip-components=1 -C "$dest"
+        git apply --no-index --directory="$dest" "$patch"
+        return
+    done
+    echo "Missing verified $crate archive. Check Cargo's registry cache." >&2
+    exit 1
+}
+
+key=$(cat scripts/gpui-{wayland,linux}.patch | sha256sum | cut -d' ' -f1)
+dir="target/wayland-$key"
+if [[ ! -d $dir ]]; then
+    cargo tree --locked -i gpui-pre@0.3.14 --depth 0
+    mkdir -p target
+    stage=$(mktemp -d target/gpui.XXXXXXXX)
+    trap 'rm -rf -- "$stage"' EXIT
+    prepare_crate gpui-pre-0.3.14 "$core" scripts/gpui-wayland.patch "$stage/core"
+    prepare_crate gpui-pre-linux-0.3.14 "$linux" scripts/gpui-linux.patch "$stage/linux"
+    mv -T "$stage" "$dir" || [[ -d $dir ]]
+fi
+
+cargo --config "paths = ['$dir/core', '$dir/linux']" "$@"

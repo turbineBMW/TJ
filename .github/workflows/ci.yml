@@ -33,4 +33,4 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         # The live Claude test is #[ignore]d: CI has no Claude login.
-        run: cargo test
+        run: scripts/cargo-wayland test --locked

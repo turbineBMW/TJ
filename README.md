@@ -94,6 +94,12 @@ Next ideas are in [ROADMAP.md](ROADMAP.md); see [ROADMAP.md](ROADMAP.md).
 
 `install.sh` installs any missing system packages with pacman (Vulkan loader, xkbcommon, xcb, git), builds a release binary and puts TJ in the app launcher. TJ runs agents through the `claude` command (Claude Code), which you install and log in to yourself; the script says so if it's missing. The window's app ID is `dev.turbinebmw.TJ`, matching the launcher entry, so the running window shows TJ's icon. The icon ships as PNGs from 16 to 512 px plus an SVG wrapping the 512 px art, so launchers that prefer SVG (Omarchy's does) draw it sharp instead of scaling up a small PNG.
 
+### Wayland animation pacing
+
+The installer uses `scripts/cargo-wayland build --locked --release`. This applies a small patch to private copies of gpui-pre and gpui-pre-linux 0.3.14 under `target/`. When a timed animation is the only reason to draw, Wayland can sleep until the next frame is due. Input and content changes still request frames immediately. The patch leaves X11 alone.
+
+Use `scripts/cargo-wayland run` or `scripts/cargo-wayland test` to exercise the installed build path. Plain Cargo commands use stock GPUI for comparison. The wrapper checks both archives against their locked SHA-256 values and leaves Cargo's registry untouched. Review both `scripts/gpui-*.patch` files when updating GPUI. A different locked release uses stock scheduling.
+
 ## Run
 
 ```bash
