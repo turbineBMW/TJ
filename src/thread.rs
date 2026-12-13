@@ -103,8 +103,6 @@ fn message_line(text: &str, max: usize) -> String {
 /// How long the line in a notification about the thread may be.
 const NEEDS_YOU_DETAIL: usize = 180;
 
-/// How often a long turn's overview is refreshed while it runs.
-const OVERVIEW_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 /// Coalesce streamed text deltas at the 12/second animation cadence so rapid token chunks don't
 /// re-linkify Markdown and redraw the view dozens of times a second.
 const STREAM_FLUSH: std::time::Duration = std::time::Duration::from_millis(83);
@@ -823,7 +821,6 @@ pub struct ThreadView {
     latest_prompt_mark: usize,
     pub overview_busy: bool,
     overview_again: bool,
-    _overview_tick: Option<Task<()>>,
     /// Tokens in the latest request, and the model's context window.
     pub context_tokens: Option<u64>,
     pub context_window: Option<u64>,
@@ -958,7 +955,6 @@ impl ThreadView {
             latest_prompt_mark: 0,
             overview_busy: false,
             overview_again: false,
-            _overview_tick: None,
             context_tokens: None,
             context_window: None,
             menus: MenuContext::default(),
@@ -1458,7 +1454,6 @@ impl ThreadView {
         }
         self.agent = None;
         self._pump = None;
-        self._overview_tick = None;
         crate::usage::Usage::finish_refresh(cx, &self.usage_key());
         self.end_orphaned_shells();
         self.current_text = None;
@@ -1668,7 +1663,6 @@ impl ThreadView {
         self.handoff = None;
         self.status = Status::Running;
         self.last_active = std::time::Instant::now();
-        self.start_overview_ticker(cx);
         cx.emit(ThreadChanged);
         cx.notify();
     }
@@ -2347,32 +2341,12 @@ impl ThreadView {
         self.status == Status::Running && self.latest_prompt_mark > 0 && self.overview_mark >= self.latest_prompt_mark
     }
 
-    /// While a turn runs, refresh the overview every [`OVERVIEW_EVERY`].
-    fn start_overview_ticker(&mut self, cx: &mut Context<Self>) {
-        if self._overview_tick.is_some() || !self.writes_overview() {
-            return;
-        }
-        self._overview_tick = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(OVERVIEW_EVERY).await;
-                let alive = this.update(cx, |t: &mut ThreadView, cx| {
-                    if t.status != Status::Idle {
-                        t.update_overview(cx);
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        }));
-    }
-
     /// Threads that run a real agent keep an overview (scripted ones don't).
     fn writes_overview(&self) -> bool {
         matches!(self.backend, Some(Backend::Claude(_) | Backend::Acp(_)))
     }
 
-    /// Ask the overview writer to read what's new. At most one update runs at a time.
+    /// Refresh on turn completion or manual request. At most one update runs at a time.
     pub fn update_overview(&mut self, cx: &mut Context<Self>) {
         if self.replaying || !self.writes_overview() || self.plain.len() <= self.overview_mark {
             return;
@@ -2970,7 +2944,6 @@ impl ThreadView {
             AgentEvent::TurnStarted => {
                 if !self.replaying && self.status == Status::Idle {
                     self.status = Status::Running;
-                    self.start_overview_ticker(cx);
                 }
             }
             AgentEvent::Started { version, permission_mode, commands } => {
@@ -3379,7 +3352,6 @@ impl ThreadView {
                     self.take_in(&message.text, &message.attachments, cx);
                     // Send now can end the turn before this message starts the next.
                     self.status = Status::Running;
-                    self.start_overview_ticker(cx);
                 }
             }
             AgentEvent::MessageDropped { id } => {
@@ -7453,6 +7425,28 @@ mod tests {
             "Claude: Hello world! More."
         );
         assert_eq!(thread.read_with(cx, |t, _| t.status), Status::Idle);
+    }
+
+    #[gpui_kit::test]
+    fn overview_refresh_waits_for_manual_request_or_turn_end(cx: &mut TestAppContext) {
+        let (_, thread) = open(cx);
+        thread.update(cx, |t, cx| {
+            t.backend = Some(Backend::Claude(Default::default()));
+            // An in-flight overview records follow-up requests without starting a real helper.
+            t.overview_busy = true;
+            t.push_prompt_row("Investigate", vec![], cx);
+            t.handle(AgentEvent::TurnStarted, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_secs(125));
+        cx.run_until_parked();
+        thread.update(cx, |t, cx| {
+            assert!(!t.overview_again, "elapsed time must not request an overview");
+            t.update_overview(cx);
+            assert!(std::mem::take(&mut t.overview_again), "manual refresh");
+            t.handle(turn_finished(None), cx);
+            assert!(t.overview_again, "completion during a refresh queues a follow-up");
+        });
     }
 
     #[gpui_kit::test]

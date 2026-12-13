@@ -6,8 +6,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// How much new conversation one update reads (the newest part wins).
-pub const MAX_DELTA_CHARS: usize = 24_000;
+/// Byte budget for new conversation in a single overview update.
+const MAX_DELTA_BYTES: usize = 24_000;
 const MAX_OPEN_TASKS: usize = 5;
 const MAX_DONE_TASKS: usize = 4;
 
@@ -63,12 +63,13 @@ pub fn schema() -> Value {
 
 /// The model's input: the current overview, then the new part of the conversation.
 pub fn input(current: &Overview, delta: &str) -> String {
-    let delta = if delta.len() > MAX_DELTA_CHARS {
-        let mut start = delta.len() - MAX_DELTA_CHARS;
-        while !delta.is_char_boundary(start) {
-            start += 1;
-        }
-        format!("…(earlier part cut)\n{}", &delta[start..])
+    let delta = if delta.len() > MAX_DELTA_BYTES {
+        // A long turn can fill the budget before the first refresh. Keep the opening
+        // request alongside the latest progress, without splitting UTF-8 characters.
+        const GAP: &str = "\n…(middle cut)\n";
+        let head = delta.floor_char_boundary(4_000);
+        let tail = delta.ceil_char_boundary(delta.len() - (MAX_DELTA_BYTES - head - GAP.len()));
+        format!("{}{GAP}{}", &delta[..head], &delta[tail..])
     } else {
         delta.to_string()
     };
@@ -150,17 +151,20 @@ mod tests {
     }
 
     #[test]
-    fn input_carries_the_current_overview_and_cuts_long_deltas_from_the_front() {
+    fn long_turn_keeps_the_overview_request_and_result() {
         let current = Overview {
             goal: Some("Ship TJ".into()),
             tasks: vec![Task { text: "Write tests".into(), done: false }],
             ..Default::default()
         };
-        let delta = format!("{}END", "x".repeat(30_000));
+        let delta = format!("User: Check the build\n{}END", "測試".repeat(5_000));
         let text = input(&current, &delta);
         assert!(text.contains("\"goal\":\"Ship TJ\""));
         assert!(text.contains("Write tests"));
-        assert!(text.contains("…(earlier part cut)"));
+        let (_, excerpt) = text.split_once("Newest part of the conversation:\n").unwrap();
+        assert!(excerpt.starts_with("User: Check the build"));
+        assert!(excerpt.contains("…(middle cut)"));
+        assert!(excerpt.len() <= super::MAX_DELTA_BYTES);
         assert!(text.ends_with("END"));
     }
 
