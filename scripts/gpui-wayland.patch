@@ -1,0 +1,38 @@
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -1409,6 +1409,10 @@
+     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
+     fn draw(&self, scene: &Scene);
+     fn schedule_frame(&self) {}
++    /// Arm a preemptible animation-only tick. False keeps the normal retry path.
++    fn schedule_animation_frame(&self, _delay: Duration) -> bool {
++        false
++    }
+     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+     fn is_subpixel_rendering_supported(&self) -> bool;
+
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -2002,6 +2002,22 @@
+                 // Idle display-link ticks must neither consume a frame slot nor
+                 // wake a demand-driven frame source.
+                 if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval) {
++                    // Only timed sprites are pending. Input, dirty views and explicit
++                    // requests still use the regular path, including power limits.
++                    if let Some(interval) = animation_frame_interval
++                        && Some(interval) == min_frame_interval
++                        && let Some(last) = frame_pacer.last_frame
++                    {
++                        let delay = (last + interval).saturating_duration_since(now);
++                        if handle
++                            .update(&mut cx, |_, window, _| {
++                                window.platform_window.schedule_animation_frame(delay)
++                            })
++                            .unwrap_or(false)
++                        {
++                            return;
++                        }
++                    }
+                     // Don't lose a pending forced render to throttling.
+                     deferred_force_render |= force_render;
+                     // Deferred by throttling: ask demand-driven platforms to retry.

@@ -19,7 +19,7 @@ if ! command -v cargo >/dev/null; then
   echo "cargo is needed to build TJ: install Rust (pacman -S rust, or rustup)" >&2
   exit 1
 fi
-cargo build --release
+scripts/cargo-wayland build --locked --release
 install -Dm755 target/release/tj ~/.local/bin/tj
 # Launchers often lack ~/.local/bin on PATH, and .desktop files don't expand ~,
 # so bake the absolute binary path into the installed copy.
