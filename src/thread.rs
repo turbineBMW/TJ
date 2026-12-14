@@ -366,18 +366,6 @@ const MODEL_MENU_WIDTH: f32 = 400.0;
 const MAX_CONVERSATION_WIDTH: f32 = 860.0;
 /// The stop button's square.
 const STOP_SIZE: f32 = 10.0;
-/// Keep a whole word on one baseline, even as its colour changes.
-fn working_line(seed: u64, steps: u64, color: Hsla) -> impl IntoElement {
-    div()
-        .debug_selector(|| "spinner-verb".into())
-        .id("spinner-verb")
-        .test_support()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(color)
-        .child(format!("{}…", crate::working::verb(seed, steps)))
-}
-
 /// Who the thread is and where it keeps its transcript.
 #[derive(Clone, Default)]
 pub struct ThreadSetup {
@@ -872,9 +860,6 @@ pub struct ThreadView {
     /// The assistant text row that deltas go to.
     current_text: Option<usize>,
     pub status: Status,
-    /// While the agent works: the animation step it started at, and the seed for its spinner
-    /// verbs.
-    working: Option<(u64, u64)>,
     pub mode: PermissionMode,
     pub session_id: Option<String>,
     pub model: Option<String>,
@@ -994,7 +979,6 @@ impl ThreadView {
             version_warned: false,
             current_text: None,
             status: Status::Idle,
-            working: None,
             mode,
             session_id: None,
             model: None,
@@ -4119,6 +4103,25 @@ enum ActivityKind {
 }
 
 impl ThreadView {
+    /// What the model is doing when no tool runs: the turn's kind of work, or whether text
+    /// is coming in.
+    fn model_status(&self) -> &'static str {
+        let writing = matches!(self.rows.last(), Some(Row::Assistant(_)));
+        let prompt = self.rows.iter().rev().find_map(|row| match row {
+            Row::User(_, text, _) => Some(text.trim_start()),
+            _ => None,
+        });
+        let command = prompt.and_then(|p| p.strip_prefix('/')).and_then(|p| p.split_whitespace().next());
+        match command {
+            Some("compact") => "Compacting",
+            Some(c) if c.contains("review") => "Reviewing",
+            Some("init") => "Exploring",
+            _ if self.mode == PermissionMode::Plan => "Planning",
+            _ if writing => "Writing",
+            _ => "Thinking",
+        }
+    }
+
     /// Only describe live tools. A replayed transcript may end mid-command.
     #[cfg(test)]
     fn activity_label(&self) -> Option<String> {
@@ -4163,23 +4166,12 @@ impl ThreadView {
                 && (foreground || self.background.contains(&tool.id))
                 && (tool.status == ToolStatus::Running || tool.background.as_ref().is_some_and(|b| b.ended.is_none()))
             {
-                let title = if matches!(tool.name.as_str(), "Agent" | "Task") {
-                    "Subagent".into()
-                } else if tool.background.is_some() {
-                    "Background command".into()
+                let title = if tool.background.is_some() && tool_card::is_terminal(&tool.name) {
+                    "Running in background".into()
                 } else {
-                    tool_card::title(&tool.name)
+                    crate::working::tool_status(&tool.name)
                 };
-                let detail = match tool.name.as_str() {
-                    "Agent" | "Task" => tool.subagent.as_ref().and_then(|s| s.now.as_deref()).unwrap_or(&tool.summary),
-                    "Bash" | "exec_command" | "Guardian Review" | "WebSearch" | "Read" | "Edit" | "Write" | "Grep"
-                    | "Glob" => &tool.summary,
-                    _ => "",
-                };
-                return (
-                    ActivityKind::Tool,
-                    Some(if detail.is_empty() { title } else { format!("{title} · {}", one_line(detail, 100)) }),
-                );
+                return (ActivityKind::Tool, Some(format!("{title}…")));
             }
         }
         if self.status != Status::Running {
@@ -4187,44 +4179,36 @@ impl ThreadView {
         }
         let secs = self.last_active.elapsed().as_secs();
         if secs < 15 {
-            return (ActivityKind::Thinking, None);
+            return (ActivityKind::Thinking, Some(format!("{}…", self.model_status())));
         }
         let elapsed = if secs < 60 { format!("{secs}s") } else { format!("{}m {}s", secs / 60, secs % 60) };
-        (ActivityKind::Thinking, Some(format!("Waiting for {} · No activity for {elapsed}", self.agent_kind.label())))
+        (ActivityKind::Thinking, Some(format!("Waiting for {} · No activity for {elapsed}…", self.agent_kind.label())))
     }
 
     fn render_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.restore_given_back(window, cx);
         let bg = cx.theme().background;
         let (kind, activity) = self.status_label();
-        let working =
-            if kind == ActivityKind::Tool || (self.status == Status::Running && kind != ActivityKind::Approval) {
-                let step = crate::working::phase(window, cx, kind == ActivityKind::Thinking);
-                let (start, seed) = *self.working.get_or_insert_with(|| (step, crate::working::seed()));
-                Some((step, step.saturating_sub(start), seed))
-            } else {
-                self.working = None;
-                None
-            };
+        let working = (kind == ActivityKind::Tool
+            || (self.status == Status::Running && kind != ActivityKind::Approval))
+            .then(|| crate::working::phase(window, cx, kind == ActivityKind::Thinking));
         let accent = match working {
-            Some((step, _, _)) => crate::working::color(step, cx.theme().primary, cx.theme().foreground),
+            Some(step) => crate::working::color(step, cx.theme().primary),
             None if kind == ActivityKind::Approval || self.status == Status::AwaitingApproval => cx.theme().warning,
             None => cx.theme().primary,
         };
-        let spinner = match activity {
-            Some(label) => Some(
-                div()
-                    .debug_selector(|| "current-activity".into())
-                    .id("current-activity")
-                    .test_support()
-                    .text_xs()
-                    .text_color(accent)
-                    .truncate()
-                    .child(label)
-                    .into_any_element(),
-            ),
-            None => working.map(|(_, steps, seed)| working_line(seed, steps, accent).into_any_element()),
-        };
+        let spinner = activity.map(|label| {
+            div()
+                .debug_selector(|| "current-activity".into())
+                .id("current-activity")
+                .test_support()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(accent)
+                .truncate()
+                .child(label)
+                .into_any_element()
+        });
 
         let nav = self.message_nav(cx);
         let has_messages = nav.count > 0;
@@ -6466,7 +6450,7 @@ mod tests {
         assert_eq!(sub.as_ref().map(|s| s.0.clone()), Some(None));
         assert_eq!(thread.read_with(cx, |t, _| t.status), Status::Idle, "the first turn ended");
 
-        assert!(thread.read_with(cx, |t, _| t.activity_label().unwrap().starts_with("Subagent")));
+        assert!(thread.read_with(cx, |t, _| t.activity_label().unwrap().starts_with("Delegating")));
         // Claude's own follow-up turn: the subagent finishes, then Claude reports.
         let mut saw_running = false;
         for event in events[first_turn_end + 1..].iter().cloned() {
@@ -7004,14 +6988,14 @@ mod tests {
             t.agent_kind = crate::agent::AgentKind::Codex;
             t.handle(AgentEvent::TurnStarted, cx);
             assert_eq!(t.status, Status::Running);
-            assert_eq!(t.activity_label(), None);
+            assert_eq!(t.activity_label().as_deref(), Some("Thinking…"));
             t.handle(bash("test"), cx);
             t.last_active -= std::time::Duration::from_secs(134);
-            assert_eq!(t.activity_label().as_deref(), Some("Terminal · cargo test"));
+            assert_eq!(t.activity_label().as_deref(), Some("Running…"));
             t.handle(finished("test"), cx);
             t.last_active -= std::time::Duration::from_secs(134);
             t.handle(AgentEvent::Usage { windows: vec![], complete: true }, cx);
-            assert_eq!(t.activity_label().as_deref(), Some("Waiting for Codex · No activity for 2m 14s"));
+            assert_eq!(t.activity_label().as_deref(), Some("Waiting for Codex · No activity for 2m 14s…"));
             assert_eq!(t.status, Status::Running);
             t.handle(turn_finished(None), cx);
             assert_eq!(t.status, Status::Idle);
@@ -7020,12 +7004,34 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_status_names_the_kind_of_work(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let label = |cx: &mut VisualTestContext| thread.read_with(cx, |t, _| t.activity_label());
+        thread.update(cx, |t, cx| t.send("/code-review high", cx));
+        assert_eq!(label(cx).as_deref(), Some("Reviewing…"));
+        thread.update(cx, |t, cx| {
+            t.handle(turn_finished(None), cx);
+            t.send("/compact", cx);
+        });
+        assert_eq!(label(cx).as_deref(), Some("Compacting…"));
+        thread.update(cx, |t, cx| {
+            t.handle(turn_finished(None), cx);
+            t.set_mode(crate::agent::PermissionMode::Plan, cx);
+            t.send("How should we split this module?", cx);
+        });
+        assert_eq!(label(cx).as_deref(), Some("Planning…"));
+    }
+
+    #[gpui_kit::test]
     fn cached_transcript_tracks_new_rows_and_activity(cx: &mut TestAppContext) {
         let (window, thread) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
+        let thinking =
+            |t: &ThreadView| t.status == Status::Running && t.status_label().0 == super::ActivityKind::Thinking;
         thread.update(cx, |t, cx| t.send("check", cx));
         cx.update(|window, cx| window.render_frame(cx));
-        assert!(thread.read_with(cx, |t, _| t.status == Status::Running && t.activity_label().is_none()));
+        assert!(thread.read_with(cx, |t, _| thinking(t)));
         assert!(cx.debug_bounds("transcript-row-0").is_some());
         assert!(cx.debug_bounds("transcript-row-1").is_none());
 
@@ -7040,7 +7046,7 @@ mod tests {
             );
         });
         cx.update(|window, cx| window.render_frame(cx));
-        assert!(!thread.read_with(cx, |t, _| t.status == Status::Running && t.activity_label().is_none()));
+        assert!(!thread.read_with(cx, |t, _| thinking(t)));
         assert!(cx.debug_bounds("transcript-row-1").is_some());
         assert!(cx.debug_bounds("current-activity").is_some());
 
@@ -7049,9 +7055,10 @@ mod tests {
             t.handle(AgentEvent::TextDelta("Ready".into()), cx);
         });
         cx.update(|window, cx| window.render_frame(cx));
-        assert!(thread.read_with(cx, |t, _| t.status == Status::Running && t.activity_label().is_none()));
+        assert!(thread.read_with(cx, |t, _| thinking(t)));
+        assert_eq!(thread.read_with(cx, |t, _| t.activity_label()).as_deref(), Some("Writing…"));
         assert!(cx.debug_bounds("transcript-row-2").is_some());
-        assert!(cx.debug_bounds("spinner-verb").is_some());
+        assert!(cx.debug_bounds("current-activity").is_some());
     }
 
     #[gpui_kit::test]
@@ -7062,7 +7069,7 @@ mod tests {
         cx.update(|window, cx| window.render_frame(cx));
 
         let card_running = cx.debug_bounds("composer-card").expect("composer card");
-        let spinner = cx.debug_bounds("spinner-verb").expect("working spinner");
+        let spinner = cx.debug_bounds("current-activity").expect("working status");
         let nav = cx.debug_bounds("message-nav").expect("message navigator");
         assert!(spinner.right() < nav.left(), "spinner on the left, navigator on the right");
         assert!(spinner.bottom() > nav.top() && nav.bottom() > spinner.top(), "both share one row");

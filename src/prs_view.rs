@@ -555,7 +555,7 @@ impl PrsView {
             .when_some(self.flash.clone(), |el, (ok, text)| {
                 el.child(div().text_xs().text_color(if ok { c.green } else { c.red }).child(text))
             })
-            .when(reading, |el| el.child(ActivityDot::new().small().color(c.muted)))
+            .when(reading, |el| el.child(ActivityDot::new().small()))
             .child(
                 Button::new("prs-refresh")
                     .small()
@@ -706,7 +706,7 @@ impl PrsView {
                                         .child("·")
                                         .child(ago(pr.changed.unwrap_or(pr.added)))
                                         .child(div().flex_1())
-                                        .when(reading, |el| el.child(ActivityDot::new().xsmall().color(c.muted)))
+                                        .when(reading, |el| el.child(ActivityDot::new().xsmall()))
                                         .when(pr.error.is_some(), |el| {
                                             el.child(Icon::new(IconName::TriangleAlert).xsmall().text_color(c.yellow))
                                         })

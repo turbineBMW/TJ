@@ -1,209 +1,17 @@
 //! All working indicators share a half-second grid and one wake per visible window.
-//! Keep the text readable in both phases. No intermediate animation frames.
+//! Keep the text readable in both phases. No intermediate animation frames: the dots
+//! move one place per step.
 use gpui_kit::component::{ActiveTheme as _, Sizable, Size};
 use gpui_kit::{
-    App, AppContext, Entity, Global, Hsla, IntoElement, ParentElement as _, RenderOnce, Styled as _, Task, Window,
-    WindowId, div,
+    App, AppContext, Entity, Global, Hsla, IntoElement, ParentElement as _, Pixels, RenderOnce, Styled as _, Task,
+    Window, WindowId, div, px,
 };
 use std::{
     collections::HashMap,
-    hash::BuildHasher,
     time::{Duration, Instant},
 };
 
 const STEPS_PER_SECOND: u32 = 2;
-const VERB_STEPS: u64 = 3 * STEPS_PER_SECOND as u64;
-/// Claude Code's spinner verbs (its built-in list, as of 2.1.331).
-pub const VERBS: &[&str] = &[
-    "Accomplishing",
-    "Actioning",
-    "Actualizing",
-    "Architecting",
-    "Baking",
-    "Beaming",
-    "Beboppin'",
-    "Befuddling",
-    "Billowing",
-    "Blanching",
-    "Bloviating",
-    "Boogieing",
-    "Boondoggling",
-    "Booping",
-    "Bootstrapping",
-    "Brewing",
-    "Bunning",
-    "Burrowing",
-    "Calculating",
-    "Caramelizing",
-    "Cascading",
-    "Catapulting",
-    "Cerebrating",
-    "Channeling",
-    "Choreographing",
-    "Churning",
-    "Clauding",
-    "Coalescing",
-    "Cogitating",
-    "Combobulating",
-    "Composing",
-    "Computing",
-    "Concocting",
-    "Considering",
-    "Contemplating",
-    "Cooking",
-    "Crafting",
-    "Creating",
-    "Crunching",
-    "Crystallizing",
-    "Cultivating",
-    "Deciphering",
-    "Deliberating",
-    "Determining",
-    "Dilly-dallying",
-    "Discombobulating",
-    "Doing",
-    "Doodling",
-    "Drizzling",
-    "Ebbing",
-    "Effecting",
-    "Elucidating",
-    "Embellishing",
-    "Enchanting",
-    "Envisioning",
-    "Fermenting",
-    "Fiddle-faddling",
-    "Finagling",
-    "Flambéing",
-    "Flibbertigibbeting",
-    "Flowing",
-    "Flummoxing",
-    "Fluttering",
-    "Forging",
-    "Forming",
-    "Frolicking",
-    "Frosting",
-    "Gallivanting",
-    "Galloping",
-    "Garnishing",
-    "Generating",
-    "Gesticulating",
-    "Germinating",
-    "Gitifying",
-    "Grooving",
-    "Gusting",
-    "Harmonizing",
-    "Hashing",
-    "Hatching",
-    "Herding",
-    "Honking",
-    "Hullaballooing",
-    "Hyperspacing",
-    "Ideating",
-    "Imagining",
-    "Improvising",
-    "Incubating",
-    "Inferring",
-    "Infusing",
-    "Ionizing",
-    "Jitterbugging",
-    "Julienning",
-    "Kerfuffling",
-    "Kneading",
-    "Leavening",
-    "Levitating",
-    "Lollygagging",
-    "Manifesting",
-    "Marinating",
-    "Meandering",
-    "Metamorphosing",
-    "Misting",
-    "Moonwalking",
-    "Moseying",
-    "Mulling",
-    "Mustering",
-    "Nebulizing",
-    "Nesting",
-    "Newspapering",
-    "Noodling",
-    "Nucleating",
-    "Onioning",
-    "Orbiting",
-    "Orchestrating",
-    "Osmosing",
-    "Perambulating",
-    "Percolating",
-    "Perusing",
-    "Philosophizing",
-    "Photosynthesizing",
-    "Polishing",
-    "Pollinating",
-    "Pondering",
-    "Pontificating",
-    "Pouncing",
-    "Precipitating",
-    "Prestidigitating",
-    "Processing",
-    "Proofing",
-    "Propagating",
-    "Puttering",
-    "Puzzling",
-    "Quantumizing",
-    "Razzle-dazzling",
-    "Razzmatazzing",
-    "Recombobulating",
-    "Reticulating",
-    "Roosting",
-    "Ruminating",
-    "Sautéing",
-    "Scampering",
-    "Schlepping",
-    "Scurrying",
-    "Seasoning",
-    "Shenaniganing",
-    "Shimmying",
-    "Simmering",
-    "Skedaddling",
-    "Sketching",
-    "Slithering",
-    "Smooshing",
-    "Sock-hopping",
-    "Spelunking",
-    "Spinning",
-    "Sprouting",
-    "Stewing",
-    "Sublimating",
-    "Swirling",
-    "Swooping",
-    "Symbioting",
-    "Synthesizing",
-    "Tempering",
-    "Thinking",
-    "Thundering",
-    "Tinkering",
-    "Tomfoolering",
-    "Topsy-turvying",
-    "Transfiguring",
-    "Transmogrifying",
-    "Transmuting",
-    "Twisting",
-    "Undulating",
-    "Unfurling",
-    "Unraveling",
-    "Vibing",
-    "Waddling",
-    "Wandering",
-    "Warping",
-    "Whatchamacalliting",
-    "Whirlpooling",
-    "Whirring",
-    "Whisking",
-    "Wibbling",
-    "Working",
-    "Wrangling",
-    "Zesting",
-    "Zigzagging",
-];
-
 /// The shared clock, and each window's next wake-up.
 struct Wake {
     at: Instant,
@@ -303,25 +111,59 @@ pub fn show_checkout(step: u64) -> bool {
     !(step / (SIDEBAR_SECONDS * u64::from(STEPS_PER_SECOND))).is_multiple_of(2)
 }
 
-pub fn color(step: u64, accent: Hsla, foreground: Hsla) -> Hsla {
-    if step.is_multiple_of(2) { accent } else { foreground }
+/// Pulse between the accent and the accent at half strength, so a dark theme never
+/// flashes the foreground colour.
+pub fn color(step: u64, accent: Hsla) -> Hsla {
+    if step.is_multiple_of(2) { accent } else { dim(accent) }
 }
 
+/// The accent's off beat.
+pub fn dim(accent: Hsla) -> Hsla {
+    Hsla { a: accent.a * 0.5, ..accent }
+}
+
+/// What the agent is doing while `name` runs, in a word or two, with no detail after it. The same tools from Claude,
+/// Codex and Antigravity land on one word, since the ACP agents' calls are mapped to
+/// Claude's names when they arrive.
+pub fn tool_status(name: &str) -> String {
+    let word = match name {
+        "Bash" | "exec_command" | "BashOutput" => "Running",
+        "KillShell" | "KillBash" | "TaskStop" => "Stopping",
+        "Read" | "NotebookRead" => "Reading",
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "Editing",
+        "Grep" | "Glob" | "LS" | "LSP" => "Searching",
+        "WebSearch" => "Searching Web",
+        "WebFetch" => "Browsing",
+        "Agent" | "Task" => "Delegating",
+        "Workflow" => "Orchestrating",
+        "TodoWrite" | "EnterPlanMode" | "ExitPlanMode" | "update_plan" => "Planning",
+        "ReportFindings" | "Guardian Review" => "Reviewing",
+        "Skill" => "Loading skill",
+        "ToolSearch" => "Loading tools",
+        "Monitor" => "Monitoring",
+        "ScheduleWakeup" | "CronCreate" => "Scheduling",
+        "SendMessage" => "Messaging",
+        "AskUserQuestion" => "Asking",
+        _ => {
+            let Some(rest) = name.strip_prefix("mcp__") else { return "Working".into() };
+            let server = rest.split_once("__").map_or(rest, |(server, _)| server);
+            let server = server.strip_prefix("claude_ai_").unwrap_or(server).replace('_', " ");
+            return format!("Using {server}");
+        }
+    };
+    word.into()
+}
+
+/// Three dots in the muted text colour; each step the next one is the big one.
 #[derive(IntoElement)]
 pub struct ActivityDot {
     size: Size,
-    color: Option<Hsla>,
 }
 
 impl ActivityDot {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        Self { size: Size::Medium, color: None }
-    }
-
-    pub fn color(mut self, color: Hsla) -> Self {
-        self.color = Some(color);
-        self
+        Self { size: Size::Medium }
     }
 }
 
@@ -332,43 +174,30 @@ impl Sizable for ActivityDot {
     }
 }
 
+/// Which of the three dots is big at `step`.
+pub fn big_dot(step: u64) -> usize {
+    (step % 3) as usize
+}
+
 impl RenderOnce for ActivityDot {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let step = phase(window, cx, false);
-        let accent = self.color.unwrap_or(cx.theme().primary);
-        let dot = div().rounded_full().bg(color(step, accent, cx.theme().foreground));
-        let slot = div().flex_none().flex().items_center().justify_center().child(dot.size_2());
-        match self.size {
-            Size::Size(px) => slot.size(px),
-            Size::XSmall => slot.size_3(),
-            Size::Small => slot.size_3p5(),
-            Size::Medium => slot.size_4(),
-            Size::Large => slot.size_6(),
-        }
+        let lit = big_dot(phase(window, cx, false));
+        let color = cx.theme().muted_foreground;
+        let height: Pixels = match self.size {
+            Size::Size(px) => px,
+            Size::XSmall => px(12.),
+            Size::Small => px(14.),
+            Size::Medium => px(16.),
+            Size::Large => px(24.),
+        };
+        let (small, big) = (height * 0.25, height * 0.42);
+        // Each dot sits in a cell as wide as the big one, so nothing shifts as it moves.
+        let dots = (0..3).map(move |i| {
+            let dot = div().rounded_full().bg(color).size(if i == lit { big } else { small });
+            div().flex_none().size(big).flex().items_center().justify_center().child(dot)
+        });
+        div().flex_none().h(height).flex().items_center().gap(small * 0.5).children(dots)
     }
-}
-
-/// A random seed for a turn's verbs.
-pub fn seed() -> u64 {
-    std::collections::hash_map::RandomState::new().hash_one(Instant::now())
-}
-
-/// The spinner verb `steps` into a turn whose verbs come from `seed`: a new one every
-/// [`VERB_STEPS`]. The seed picks a start and a stride through the list that shares no factor
-/// with its length, so every verb shows once before any repeats.
-pub fn verb(seed: u64, steps: u64) -> &'static str {
-    let len = VERBS.len() as u64;
-    let slot = steps / VERB_STEPS;
-    let start = seed % len;
-    let mut stride = 1 + (seed / len) % (len - 1);
-    while gcd(stride, len) != 1 {
-        stride = stride % (len - 1) + 1;
-    }
-    VERBS[((start + slot % len * stride) % len) as usize]
-}
-
-fn gcd(a: u64, b: u64) -> u64 {
-    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 #[cfg(test)]
@@ -378,12 +207,17 @@ mod tests {
     #[test]
     fn indicators_switch_together_twice_a_second() {
         let accent = gpui_kit::hsla(0.6, 1., 0.5, 1.);
-        let fg = gpui_kit::hsla(0., 0., 1., 1.);
-        for (ms, expected) in [(0, accent), (499, accent), (500, fg), (999, fg), (1000, accent), (1750, fg)] {
+        let half = gpui_kit::hsla(0.6, 1., 0.5, 0.5);
+        for (ms, expected) in [(0, accent), (499, accent), (500, half), (999, half), (1000, accent), (1750, half)] {
             let (n, _) = step(Duration::from_millis(ms), Cadence::Blink);
-            assert_eq!(color(n, accent, fg), expected);
+            assert_eq!(color(n, accent), expected);
         }
-        assert_eq!(VERB_STEPS, 6);
+    }
+
+    #[test]
+    fn the_big_dot_steps_left_to_right() {
+        let order: Vec<usize> = (0..6).map(big_dot).collect();
+        assert_eq!(order, [0, 1, 2, 0, 1, 2]);
     }
 
     #[test]
@@ -415,13 +249,22 @@ mod tests {
     }
 
     #[test]
-    fn verbs_hold_then_change_without_repeating() {
-        for seed in [0, 1, 42, 187, 188, u64::MAX, super::seed()] {
-            assert_eq!(verb(seed, 0), verb(seed, VERB_STEPS - 1), "one verb for its whole slot");
-            let shown: std::collections::HashSet<_> =
-                (0..VERBS.len() as u64).map(|slot| verb(seed, slot * VERB_STEPS)).collect();
-            assert_eq!(shown.len(), VERBS.len(), "seed {seed}: every verb once before any repeats");
+    fn every_agent_tool_has_a_plain_status() {
+        for (name, word) in [
+            ("Bash", "Running"),
+            ("exec_command", "Running"),
+            ("Read", "Reading"),
+            ("Write", "Editing"),
+            ("Glob", "Searching"),
+            ("WebFetch", "Browsing"),
+            ("Agent", "Delegating"),
+            ("Guardian Review", "Reviewing"),
+            ("TodoWrite", "Planning"),
+            ("mcp__claude_ai_Google_Drive__search_files", "Using Google Drive"),
+            ("mcp__tj__note_add", "Using tj"),
+            ("SomethingNew", "Working"),
+        ] {
+            assert_eq!(tool_status(name), word, "{name}");
         }
-        assert!(VERBS.iter().all(|v| !v.is_empty() && !v.ends_with('…')));
     }
 }

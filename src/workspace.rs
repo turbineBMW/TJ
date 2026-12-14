@@ -3271,8 +3271,9 @@ impl Workspace {
         } else {
             0
         };
+        // The mark keeps the accent and fades to half on the off beat (`bright`).
         let bright = !running || phase.is_multiple_of(2);
-        let tint = if running && bright { cx.theme().primary } else { tint };
+        let tint = if running { cx.theme().primary } else { tint };
         let selected = active.as_deref() == Some(meta.id.as_str());
         let editing = renaming
             .as_ref()

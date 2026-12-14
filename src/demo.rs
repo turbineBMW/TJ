@@ -34,6 +34,77 @@ pub fn sample_stream(fast: bool) -> Vec<(Duration, AgentEvent)> {
     events
 }
 
+/// `--demo status`: one turn that walks through the working statuses, a few seconds each,
+/// so the status line's words and pulse can be watched without running a model.
+pub fn status_tour() -> Vec<(Duration, AgentEvent)> {
+    use serde_json::json;
+    let hold = Duration::from_millis(2500);
+    let mut events = vec![
+        (Duration::ZERO, AgentEvent::SessionInfo { session_id: "demo".into(), model: Some("claude-opus-5-5".into()) }),
+        (Duration::ZERO, AgentEvent::Context { tokens: Some(42_000), window: Some(1_000_000) }),
+    ];
+    // Thinking, then Writing while a sentence streams in.
+    events.push((hold, AgentEvent::TextStarted));
+    for chunk in chunk_words("Let me look around the project before changing anything. ", 2) {
+        events.push((Duration::from_millis(250), AgentEvent::TextDelta(chunk)));
+    }
+    let tools = [
+        ("Read", json!({ "file_path": "src/working.rs" })),
+        ("Grep", json!({ "pattern": "fn tool_status", "path": "src" })),
+        ("Glob", json!({ "pattern": "src/**/*.rs" })),
+        ("Edit", json!({ "file_path": "src/working.rs", "old_string": "Clauding", "new_string": "Thinking" })),
+        ("Bash", json!({ "command": "cargo test working", "description": "Run the working tests" })),
+        ("WebSearch", json!({ "query": "gpui hsla opacity" })),
+        ("WebFetch", json!({ "url": "https://docs.rs/gpui", "prompt": "How is alpha applied?" })),
+        ("Agent", json!({ "description": "Check every caller of working::color", "prompt": "Find callers" })),
+        ("Skill", json!({ "skill": "simplify" })),
+        ("ToolSearch", json!({ "query": "select:Monitor" })),
+        ("mcp__claude_ai_Gmail__search_threads", json!({ "query": "status line" })),
+        ("TodoWrite", json!({ "todos": [{ "content": "Swap verbs for statuses", "status": "in_progress" }] })),
+        ("ReportFindings", json!({ "findings": [] })),
+        ("SomethingNew", json!({})),
+    ];
+    for (i, (name, input)) in tools.into_iter().enumerate() {
+        let id = format!("demo-tool-{i}");
+        events.push((Duration::from_millis(600), AgentEvent::ToolStarted { id: id.clone(), name: name.into(), input }));
+        if name == "Agent" {
+            let progress = AgentEvent::SubagentProgress {
+                tool_use_id: id.clone(),
+                description: "Reading src/thread.rs".into(),
+                tool_uses: Some(3),
+                tokens: Some(8_400),
+            };
+            events.push((Duration::from_millis(800), progress));
+        }
+        let subagent = (name == "Agent").then(|| AgentEvent::SubagentFinished {
+            tool_use_id: id.clone(),
+            status: "completed".into(),
+            summary: Some("Four callers; all use the accent now.".into()),
+            output_file: None,
+        });
+        let finished =
+            AgentEvent::ToolFinished { id, output: "ok".into(), is_error: false, images: Vec::new(), took_ms: None };
+        events.push((hold, finished));
+        events.extend(subagent.map(|e| (Duration::ZERO, e)));
+    }
+    // Thinking again, then the wrap-up.
+    events.push((hold, AgentEvent::TextStarted));
+    for chunk in chunk_words("That's every status. The pulse stays on the accent the whole time.", 2) {
+        events.push((Duration::from_millis(250), AgentEvent::TextDelta(chunk)));
+    }
+    events.push((
+        Duration::ZERO,
+        AgentEvent::TurnFinished {
+            cost_usd: Some(0.0),
+            process_total_usd: None,
+            duration_ms: Some(60_000),
+            is_error: false,
+            error: None,
+        },
+    ));
+    events
+}
+
 /// A subscription part way through its windows, so the status column's meters have
 /// something to show.
 fn sample_usage() -> Vec<UsageWindow> {
