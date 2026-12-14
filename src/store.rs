@@ -332,7 +332,7 @@ fn is_false(b: &bool) -> bool {
     !b
 }
 
-/// Number of recent sessions on the start screen and in keyboard navigation.
+/// Number of recent sessions on the start screen.
 pub const RECENT_THREADS: usize = 5;
 
 /// Leave the current composer out of its own list.

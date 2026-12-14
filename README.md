@@ -39,8 +39,8 @@ Named after Tony Jay, who voiced Judge Claude Frollo.
   | `Ctrl+Alt+R` / `Ctrl+Alt+B` | Run the project / run checks |
   | `Ctrl+Alt+C` | Select files to commit. Use `Alt+↑/↓` to move, `Alt+Space` to toggle, `Alt+D` to draft a subject and `Alt+Enter` for the displayed action |
   | `Ctrl+Alt+G` | Prepare a pull request for the current commit |
-  | `Ctrl+Alt+N` / `Ctrl+Alt+P` | Next / previous project (down / up the sidebar, wrapping round). A project comes back as you left it: the same thread, panes and tabs. |
-  | `Ctrl+Alt+J` / `Ctrl+Alt+K` | Next / previous thread in the project on show (cycle through recent threads and those needing attention) |
+  | `Ctrl+Alt+N` / `Ctrl+Alt+P` | Next / previous project (down / up the sidebar, wrapping round). A project comes back as you left it: the same checkout, thread, panes and tabs. |
+  | `Ctrl+Alt+J` / `Ctrl+Alt+K` | Next / previous checkout in the current project, wrapping through the main checkout and linked worktrees in sidebar order. |
   | `Ctrl+Shift+P` | Add a project (type or pick a folder, or create a new one) |
   | `Ctrl+Shift+O` | Start a thread in the current project. If the new-thread screen is already focused, keep the current draft. |
   | `Ctrl+Shift+L` | Back to the project's agent, with the caret in its prompt box, from any tab or split (a terminal, the GitHub tab, the review). A closed agent opens again in its own tab |
