@@ -2009,7 +2009,7 @@ impl GitHubView {
                                 .gap_1p5()
                                 .text_xs()
                                 .text_color(c.muted)
-                                .child(ActivityDot::new().xsmall().color(c.accent))
+                                .child(ActivityDot::new().xsmall())
                                 .child(busy),
                         )
                     })
@@ -2222,7 +2222,7 @@ impl GitHubView {
                                     .text_sm()
                                     .text_color(c.muted)
                                     .child(if self.prs_loading {
-                                        ActivityDot::new().small().color(c.accent).into_any_element()
+                                        ActivityDot::new().small().into_any_element()
                                     } else {
                                         Icon::new(IconName::GitPullRequest)
                                             .large()
@@ -2259,7 +2259,7 @@ impl GitHubView {
                         .text_sm()
                         .text_color(c.muted)
                         .child(if self.detail_loading || self.selected.is_some() {
-                            ActivityDot::new().color(c.accent).into_any_element()
+                            ActivityDot::new().into_any_element()
                         } else {
                             Icon::new(IconName::GitPullRequestArrow)
                                 .large()
@@ -3881,7 +3881,7 @@ impl GitHubView {
                                 .text_sm()
                                 .text_color(c.muted)
                                 .child(if self.runs_loading {
-                                    ActivityDot::new().small().color(c.accent).into_any_element()
+                                    ActivityDot::new().small().into_any_element()
                                 } else {
                                     Icon::new(IconName::Workflow)
                                         .large()
@@ -4021,7 +4021,7 @@ impl GitHubView {
 
         let jobs = self.jobs.as_ref().filter(|(id, _)| *id == run.id).map(|(_, jobs)| jobs);
         let body = match jobs {
-            None => v_flex().pt_10().items_center().child(ActivityDot::new().color(c.accent)).into_any_element(),
+            None => v_flex().pt_10().items_center().child(ActivityDot::new()).into_any_element(),
             Some(jobs) if jobs.is_empty() => {
                 div().p_5().text_sm().text_color(c.muted).child("This run has no jobs yet.").into_any_element()
             }
@@ -4086,7 +4086,7 @@ impl GitHubView {
         let log_view = open.then(|| {
             let lines = log.cloned().flatten();
             v_flex().border_t_1().border_color(c.border).bg(c.bg).map(|el| match lines {
-                None => el.p_3().items_center().child(ActivityDot::new().small().color(c.accent)),
+                None => el.p_3().items_center().child(ActivityDot::new().small()),
                 Some(lines) => {
                     let text = lines.join("\n");
                     el.child(
@@ -4239,7 +4239,7 @@ impl Render for GitHubView {
                 .gap_3()
                 .text_sm()
                 .text_color(c.muted)
-                .child(ActivityDot::new().large().color(c.accent))
+                .child(ActivityDot::new().large())
                 .child("Finding the repository and its GitHub account…")
                 .into_any_element(),
             Phase::NoGh => self.render_message(
@@ -4476,7 +4476,7 @@ fn run_look(state: RunState, c: &Colors) -> (Hsla, Icon) {
 fn run_icon(state: RunState, xsmall: bool, c: &Colors) -> AnyElement {
     let (color, icon) = run_look(state, c);
     if state == RunState::Running {
-        let spinner = ActivityDot::new().color(color);
+        let spinner = ActivityDot::new();
         return if xsmall { spinner.xsmall() } else { spinner.small() }.into_any_element();
     }
     let icon = icon.text_color(color);

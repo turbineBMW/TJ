@@ -61,7 +61,8 @@ use workspace::{Launch, Workspace};
 /// Command-line options. The test hooks let a window be exercised without clicks.
 #[derive(Default)]
 struct Args {
-    /// `stream` or `firehose`: play the canned sample reply.
+    /// `stream` or `firehose`: play the canned sample reply; `status`: walk through the
+    /// working statuses.
     demo: Option<String>,
     /// Play back a recorded session file through the real parser.
     replay: Option<PathBuf>,
@@ -102,7 +103,10 @@ impl Args {
         let scripted = if let Some(path) = &self.replay {
             Some(demo::replay(path).unwrap_or_default())
         } else {
-            self.demo.as_ref().map(|kind| demo::sample_stream(kind != "stream"))
+            self.demo.as_deref().map(|kind| match kind {
+                "status" => demo::status_tour(),
+                kind => demo::sample_stream(kind != "stream"),
+            })
         };
         // Demos and replays run in a throwaway folder so they never touch saved projects.
         let paths = scripted
