@@ -21,6 +21,7 @@ use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 use crate::agent::{AgentEvent, AgentKind, acp::AcpOptions, claude::SessionOptions};
 use crate::agent_slot::{AgentSlot, AgentSlotEvent};
 use crate::attention::{self, Attention, AttentionKind, Reminder};
+use crate::changes::CheckoutStatus;
 use crate::changes::{ProjectChanges, ReviewEvent, ReviewView, Summarizer};
 use crate::github_view::{GitHubEvent, GitHubView};
 use crate::notes::NotesStore;
@@ -121,7 +122,7 @@ const IDLE_STOP: Duration = Duration::from_secs(10 * 60);
 const IDLE_KEEP: usize = 3;
 /// How often reminders picked on a notification are checked for being due.
 const REMINDER_CHECK: Duration = Duration::from_secs(15);
-/// How often the sidebar's counts of uncommitted files are looked over, and the least time
+/// How often the sidebar checks Git status, and the least time
 /// between two checks of one project's folder.
 const DIRTY_CHECK: Duration = Duration::from_secs(5);
 /// How often a quiet project's folder is checked: one with no agent working in it that isn't
@@ -217,9 +218,6 @@ pub struct Workspace {
     problem: Option<SharedString>,
     /// Per project: its uncommitted changes, kept fresh.
     changes: HashMap<String, Entity<ProjectChanges>>,
-    /// Per project: how many files have uncommitted changes, for the sidebar (missing: not a git
-    /// repository, or not checked yet).
-    dirty: HashMap<String, usize>,
     checkouts: HashMap<PathBuf, Vec<Checkout>>,
     dirty_checking: bool,
     /// Each project's last check, which sets when its next one is due.
@@ -355,7 +353,6 @@ impl Workspace {
             type_text: launch.type_text,
             problem,
             changes: HashMap::new(),
-            dirty: HashMap::new(),
             checkouts: HashMap::new(),
             dirty_checking: false,
             dirty_checked: HashMap::new(),
@@ -1410,7 +1407,6 @@ impl Workspace {
         self.prs_views.remove(project_id);
         self.pr_changes.retain(|key, _| !key.starts_with(&format!("{project_id}#")));
         self.changes.remove(project_id);
-        self.dirty.remove(project_id);
         self.checkouts.remove(&project.path);
         self.dirty_checked.remove(project_id);
         self.dirty_nudged.remove(project_id);
@@ -1648,7 +1644,7 @@ impl Workspace {
         lively
     }
 
-    /// Count, in the background, the files with uncommitted changes in each project that is
+    /// Refresh checkout labels and Git status in the background for each project that is
     /// due a check: every few seconds for a lively project, every ten minutes for the rest,
     /// and less often for a folder `git status` is slow in (see [`dirty_wait`]). A call while
     /// a check runs is dropped: the poll comes round again in a few seconds.
@@ -1678,20 +1674,25 @@ impl Workspace {
         }
         self.dirty_checking = true;
         cx.spawn(async move |this, cx| {
-            let counts: Vec<_> = cx
+            let results: Vec<_> = cx
                 .background_executor()
                 .spawn(async move {
+                    // Several open projects can share the same worktree list.
+                    let mut scanned = HashMap::<PathBuf, Vec<Checkout>>::new();
                     folders
                         .into_iter()
                         .map(|(id, path)| {
                             let start = Instant::now();
-                            let count = crate::changes::dirty_count(&path);
-                            (
-                                id,
-                                count,
-                                git_checkouts(&path),
-                                DirtyChecked { at: Instant::now(), took: start.elapsed() },
-                            )
+                            let trees = scanned.remove(&path).unwrap_or_else(|| {
+                                let trees = git_checkouts(&path);
+                                for tree in &trees {
+                                    if tree.path != path {
+                                        scanned.insert(tree.path.clone(), trees.clone());
+                                    }
+                                }
+                                trees
+                            });
+                            (id, trees, DirtyChecked { at: Instant::now(), took: start.elapsed() })
                         })
                         .collect()
                 })
@@ -1699,7 +1700,7 @@ impl Workspace {
             let _ = this.update(cx, |this: &mut Workspace, cx| {
                 this.dirty_checking = false;
                 let mut changed = false;
-                for (id, count, trees, checked) in counts {
+                for (id, trees, checked) in results {
                     // Removed while the check ran.
                     let Some(project) = this.state.project(&id) else { continue };
                     let path = &project.path;
@@ -1715,11 +1716,7 @@ impl Workspace {
                         this.checkouts.insert(path.clone(), trees);
                         changed = true;
                     }
-                    this.dirty_checked.insert(id.clone(), checked);
-                    changed |= match count {
-                        Some(n) => this.dirty.insert(id, n) != Some(n),
-                        None => this.dirty.remove(&id).is_some(),
-                    };
+                    this.dirty_checked.insert(id, checked);
                 }
                 if changed {
                     cx.notify();
@@ -1727,14 +1724,6 @@ impl Workspace {
             });
         })
         .detach();
-    }
-
-    /// Show the project with its review of every uncommitted file.
-    fn review_project(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_project().is_none_or(|p| p.id != project_id) {
-            self.open_project(project_id, window, cx);
-        }
-        self.open_review(None, window, cx);
     }
 
     // ---------- project pictures ----------
@@ -2619,7 +2608,9 @@ impl Workspace {
                 .filter(|ts| !ts.is_empty())
                 .or_else(|| self.checkouts.values().find(|ts| ts.iter().any(|t| t.path == p.path)))
                 .cloned()
-                .unwrap_or_else(|| vec![Checkout { path: p.path.clone(), branch: None }]);
+                .unwrap_or_else(|| {
+                    vec![Checkout { path: p.path.clone(), branch: None, status: CheckoutStatus::Clean }]
+                });
             trees.retain(|t| seen.insert(t.path.clone()));
             let header = trees.iter().find_map(|t| self.state.projects.iter().find(|p| p.path == t.path)).unwrap_or(p);
             trees.sort_by_key(|t| t.path != header.path);
@@ -3518,7 +3509,11 @@ impl Workspace {
                         .text_sm()
                         .text_color(if selected { fg } else { muted })
                         .map(|el| if selected { el.bg(selected_bg) } else { el.hover(|el| el.bg(hover_bg)) })
-                        .child(Icon::new(icon).xsmall())
+                        .child(Icon::new(icon).xsmall().map(|icon| match tree.indicator(selected) {
+                            CheckoutStatus::Clean => icon,
+                            CheckoutStatus::Dirty => icon.text_color(cx.theme().danger),
+                            CheckoutStatus::Unpushed => icon.text_color(cx.theme().warning),
+                        }))
                         .child(div().flex_1().min_w_0().truncate().child(label))
                         .tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
@@ -3589,8 +3584,6 @@ impl Workspace {
             };
             let notes_id = project_id.clone();
             let pending_notes = self.notes.read(cx).pending(&project_id);
-            let dirty = self.dirty.get(&project_id).copied().unwrap_or(0);
-            let review_id = project_id.clone();
             projects.push(
                 v_flex()
                     .pb_2()
@@ -3630,22 +3623,6 @@ impl Workspace {
                                             .text_color(muted)
                                             .child(project.name.to_uppercase()),
                                     )
-                                    .when(dirty > 0, |el| {
-                                        el.child(
-                                            Button::new(SharedString::from(format!("project-dirty-{}", project.id)))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Icon::new(IconName::FileDiff).text_color(cx.theme().danger))
-                                                .label(dirty.to_string())
-                                                .tooltip(format!(
-                                                    "{dirty} file{} with uncommitted changes",
-                                                    if dirty == 1 { "" } else { "s" }
-                                                ))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.review_project(&review_id, window, cx)
-                                                })),
-                                        )
-                                    })
                                     .when(pending_notes > 0, |el| {
                                         el.child(
                                             Button::new(SharedString::from(format!("project-notes-{}", project.id)))
@@ -4059,9 +4036,22 @@ pub(crate) fn display_path(path: &std::path::Path, home: &std::path::Path) -> St
 struct Checkout {
     path: PathBuf,
     branch: Option<String>,
+    status: CheckoutStatus,
 }
 
 impl Checkout {
+    fn read(path: &Path) -> Option<Self> {
+        Some(Self {
+            path: path.to_owned(),
+            branch: Some(git_branch(path)?),
+            status: crate::changes::checkout_status(path),
+        })
+    }
+
+    fn indicator(&self, selected: bool) -> CheckoutStatus {
+        if selected { CheckoutStatus::Clean } else { self.status }
+    }
+
     fn sidebar_entry(&self, project: &Path) -> (IconName, String) {
         match &self.branch {
             None => (IconName::Folder, "Local folder".into()),
@@ -4074,7 +4064,7 @@ impl Checkout {
     }
 }
 
-/// Piggyback on the background changes check. A plain checkout needs only HEAD.
+/// Include linked worktrees even before they have been opened in TJ.
 fn git_checkouts(root: &Path) -> Vec<Checkout> {
     let dot = root.join(".git");
     if (dot.is_file() || dot.join("worktrees").is_dir())
@@ -4088,14 +4078,14 @@ fn git_checkouts(root: &Path) -> Vec<Checkout> {
             .split(|b| *b == 0)
             .filter_map(|field| {
                 let path = PathBuf::from(std::ffi::OsStr::from_bytes(field.strip_prefix(b"worktree ")?));
-                Some(Checkout { branch: Some(git_branch(&path)?), path })
+                Checkout::read(&path)
             })
             .collect();
         if trees.iter().any(|tree| tree.path == root) {
             return trees;
         }
     }
-    git_branch(root).map(|branch| Checkout { path: root.to_owned(), branch: Some(branch) }).into_iter().collect()
+    Checkout::read(root).into_iter().collect()
 }
 
 /// The checked-out branch, read from `.git/HEAD` (a worktree's `.git` file points at its own
@@ -5992,7 +5982,13 @@ mod tests {
             let result = std::process::Command::new("git").current_dir(&root).args(args).output().unwrap();
             assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         }
+        std::fs::write(linked.join("untracked"), "change").unwrap();
         let trees = super::git_checkouts(&root);
+        use super::CheckoutStatus::*;
+        assert_eq!(trees[0].indicator(false), Unpushed);
+        assert_eq!(trees[1].indicator(false), Dirty);
+        assert_eq!(trees[0].indicator(true), Clean);
+        assert_eq!(trees[1].indicator(true), Clean);
         assert_eq!(trees, super::git_checkouts(&linked));
         assert!(matches!(trees[0].sidebar_entry(&root), (super::IconName::GitBranch, label) if label == "main"));
         assert!(

@@ -84,26 +84,40 @@ fn git(root: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
     Command::new("git").arg("-C").arg(root).args(args).stdin(Stdio::null()).output().context("could not run git")
 }
 
-/// How many files in the project have uncommitted changes (new files included); `None` when
-/// it isn't a git repository. Cheap next to [`collect`], for every project in the sidebar.
-/// Blocking: run it off the UI thread.
-pub fn dirty_count(root: &Path) -> Option<usize> {
-    // No optional locks, so polling never gets in the way of the user's own git commands.
-    let out = Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain", "--untracked-files=all"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status.success().then(|| count_porcelain(&String::from_utf8_lossy(&out.stdout)))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckoutStatus {
+    Clean,
+    Unpushed,
+    Dirty,
 }
 
-/// The files in `git status --porcelain` output.
-fn count_porcelain(text: &str) -> usize {
-    text.lines().filter(|l| !l.is_empty() && !l.starts_with("!!")).count()
+/// Blocking sidebar poll. No optional locks, so it doesn't interfere with the user's Git commands.
+pub fn checkout_status(root: &Path) -> CheckoutStatus {
+    use CheckoutStatus::*;
+    let Ok(out) = git(
+        root,
+        &["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--ahead-behind", "--untracked-files=normal"],
+    ) else {
+        return Clean;
+    };
+    if !out.status.success() {
+        return Clean;
+    }
+    let status = crate::github::parse_status(&String::from_utf8_lossy(&out.stdout));
+    if status.dirty > 0 {
+        return Dirty;
+    }
+    // Unpublished branches have no upstream to compare against. Check whether
+    // any remote-tracking branch already contains HEAD, without fetching.
+    if status.ahead > 0
+        || (status.upstream.is_none()
+            && git(root, &["rev-list", "-1", "HEAD", "--not", "--remotes"])
+                .is_ok_and(|out| out.status.success() && !out.stdout.is_empty()))
+    {
+        Unpushed
+    } else {
+        Clean
+    }
 }
 
 /// Read the project's changes. Blocking: run it off the UI thread.
@@ -1131,8 +1145,8 @@ pub fn touched_relative(root: &Path, touched: &HashSet<String>) -> HashSet<Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangeKind, FileChange, SUMMARY_FILE_CHARS, collect, dirty_count, from_patch, git, parse_summaries, summarize,
-        summary_prompt,
+        ChangeKind, FileChange, SUMMARY_FILE_CHARS, checkout_status, collect, from_patch, git, parse_summaries,
+        summarize, summary_prompt,
     };
     use std::{
         fs,
@@ -1190,21 +1204,26 @@ mod tests {
     }
 
     #[test]
-    fn counts_uncommitted_files_including_ones_in_new_folders() {
+    fn checkout_status_prioritizes_changes_over_unpushed_commits() {
+        use super::CheckoutStatus::*;
         let dir = repo();
+        assert_eq!(checkout_status(&dir), Clean);
         fs::write(dir.join("keep.rs"), "a\n").unwrap();
         commit_all(&dir);
-        assert_eq!(dirty_count(&dir), Some(0));
-
+        assert_eq!(checkout_status(&dir), Unpushed);
+        assert!(git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap().status.success());
+        assert_eq!(checkout_status(&dir), Clean);
+        assert!(git(&dir, &["remote", "add", "origin", "."]).unwrap().status.success());
+        assert!(git(&dir, &["branch", "-u", "origin/main"]).unwrap().status.success());
+        assert_eq!(checkout_status(&dir), Clean);
         fs::write(dir.join("keep.rs"), "b\n").unwrap();
+        commit_all(&dir);
+        assert_eq!(checkout_status(&dir), Unpushed);
         fs::create_dir_all(dir.join("new")).unwrap();
         fs::write(dir.join("new/one.rs"), "1\n").unwrap();
-        fs::write(dir.join("new/two.rs"), "2\n").unwrap();
-        assert_eq!(dirty_count(&dir), Some(3));
-
-        let outside = std::env::temp_dir().join(format!("tj-not-a-repo-{}", crate::store::new_id()));
-        fs::create_dir_all(&outside).unwrap();
-        assert_eq!(dirty_count(&outside), None);
+        assert_eq!(checkout_status(&dir), Dirty);
+        assert!(git(&dir, &["add", "-A"]).unwrap().status.success());
+        assert_eq!(checkout_status(&dir), Dirty);
     }
 
     #[test]
