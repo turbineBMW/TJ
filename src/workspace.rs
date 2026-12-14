@@ -790,6 +790,7 @@ impl Workspace {
                             this.open_settings_tab(crate::settings_view::SettingsTab::Accounts, window, cx)
                         }
                         ThreadAction::RunInTerminal(command) => this.run_in_terminal(command, window, cx),
+                        ThreadAction::Resume => this.open_resume(&id, window, cx),
                     }
                 },
             ));
@@ -1534,18 +1535,35 @@ impl Workspace {
 
     /// The project's threads beyond the five recent sessions, last touched first. Only their saved
     /// details: a thread's conversation is read when it's opened.
-    pub(crate) fn history(&self, project_id: &str, _cx: &App) -> Vec<store::ThreadMeta> {
+    /// The project's sessions past the start screen's recent ones, last touched first; with
+    /// `all`, the recent ones too. The session on show and archived ones are left out.
+    pub(crate) fn history(&self, project_id: &str, all: bool) -> Vec<store::ThreadMeta> {
         let Some(project) = self.state.project(project_id) else { return Vec::new() };
-        store::recent_threads(&project.threads, self.active.as_deref()).1.into_iter().cloned().collect()
+        let (recent, older) = store::recent_threads(&project.threads, self.active.as_deref());
+        let shown = if all { [recent, older].concat() } else { older };
+        shown.into_iter().cloned().collect()
     }
 
     fn open_history(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_history_dialog(project_id, false, window, cx);
+    }
+
+    /// `/resume`: every other session in the thread's project, to switch to without going
+    /// through a new thread's start screen.
+    fn open_resume(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project_id) = self.state.thread(thread_id).map(|(p, _)| p.id.clone()) {
+            self.open_history_dialog(&project_id, true, window, cx);
+        }
+    }
+
+    fn open_history_dialog(&mut self, project_id: &str, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.close_hover_overlay(cx);
         let Some(name) = self.state.project(project_id).map(|p| p.name.clone()) else { return };
         let workspace = cx.entity().downgrade();
         let id = project_id.to_string();
-        let view = cx.new(|cx| crate::history::HistoryView::new(workspace, id, window, cx));
-        let title = SharedString::from(format!("{name} history"));
+        let view = cx.new(|cx| crate::history::HistoryView::new(workspace, id, all, window, cx));
+        let title =
+            SharedString::from(if all { format!("Resume a session in {name}") } else { format!("{name} history") });
         let shown = view.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             // Enter is the view's: letting the dialog confirm too schedules a deferred focus
@@ -2538,12 +2556,13 @@ impl Workspace {
         view.update(cx, |v, cx| v.focus(window, cx));
     }
 
-    /// Every project, each followed by its threads (newest first, archived ones last), for the
-    /// switcher.
+    /// Every project, each followed by its checkouts (the main branch, then linked worktrees),
+    /// grouped as the sidebar groups them, for the switcher.
     pub(crate) fn switcher_entries(&self) -> Vec<crate::switcher::Entry> {
         use crate::switcher::{Entry, EntryKind};
+        let active = self.active_project().map(|p| p.path.clone());
         let mut entries = Vec::new();
-        for project in &self.state.projects {
+        for (project, trees) in self.sidebar_groups() {
             entries.push(Entry {
                 kind: EntryKind::Project,
                 id: project.id.clone(),
@@ -2551,22 +2570,25 @@ impl Workspace {
                 title: project.name.clone(),
                 detail: display_path(&project.path, &self.home),
                 project_name: project.name.clone(),
-                updated_at: 0,
-                agent: Default::default(),
-                archived: false,
+                path: None,
+                icon: IconName::Folder,
+                status: CheckoutStatus::Clean,
+                current: false,
             });
-            let mut threads: Vec<&store::ThreadMeta> = project.threads.iter().collect();
-            threads.sort_by_key(|t| (t.archived, std::cmp::Reverse(t.updated_at)));
-            entries.extend(threads.into_iter().map(|t| Entry {
-                kind: EntryKind::Thread,
-                id: t.id.clone(),
-                project_id: project.id.clone(),
-                title: t.title.clone().unwrap_or_else(|| "New thread".into()),
-                detail: String::new(),
-                project_name: project.name.clone(),
-                updated_at: t.updated_at,
-                agent: t.agent,
-                archived: t.archived,
+            entries.extend(trees.iter().map(|tree| {
+                let (icon, label) = tree.sidebar_entry(&project.path);
+                Entry {
+                    kind: EntryKind::Checkout,
+                    id: tree.path.display().to_string(),
+                    project_id: project.id.clone(),
+                    title: label,
+                    detail: display_path(&tree.path, &self.home),
+                    project_name: project.name.clone(),
+                    path: Some(tree.path.clone()),
+                    icon,
+                    status: tree.status,
+                    current: active.as_ref() == Some(&tree.path),
+                }
             }));
         }
         entries
@@ -2681,7 +2703,7 @@ impl Workspace {
         self.open_project(&id, window, cx);
     }
 
-    fn open_checkout(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_checkout(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.state.projects.iter().find(|p| p.path == path).map(|p| p.id.clone()) {
             self.open_project(&id, window, cx);
         } else if path.is_dir() {
@@ -5110,7 +5132,7 @@ mod tests {
             workspace.update_in(cx, |w, window, cx| w.new_thread(&project_id, window, cx));
         }
         let history = |cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |w, cx| w.history(&project_id, cx).into_iter().map(|t| t.id).collect::<Vec<_>>())
+            workspace.read_with(cx, |w, _| w.history(&project_id, false).into_iter().map(|t| t.id).collect::<Vec<_>>())
         };
         // The current draft is excluded. Five previous sessions and one older session remain.
         assert_eq!(history(cx).len(), 1);
@@ -5131,6 +5153,40 @@ mod tests {
         // The selected thread is excluded from its own list.
         assert!(!history(cx).contains(&oldest));
         assert_eq!(history(cx).len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn resume_lists_every_other_session_and_opens_the_one_picked(cx: &mut TestAppContext) {
+        let (window, workspace, _, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (project_id, oldest) =
+            workspace.read_with(cx, |w, _| (w.state.projects[0].id.clone(), w.active.clone().unwrap()));
+        workspace.update(cx, |w, _| w.state.thread_mut(&oldest).unwrap().title = Some("Resume target".into()));
+        for _ in 0..3 {
+            workspace.update_in(cx, |w, window, cx| w.new_thread(&project_id, window, cx));
+        }
+        let current = workspace.read_with(cx, |w, _| w.active.clone().unwrap());
+        let all = workspace.read_with(cx, |w, _| w.history(&project_id, true));
+        assert_eq!(all.len(), 3, "every session but the one on show, recent ones included");
+        assert!(all.iter().all(|t| t.id != current));
+        assert!(workspace.read_with(cx, |w, _| w.history(&project_id, false)).is_empty());
+
+        let thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        cx.update(|window, cx| window.render_frame(cx));
+        thread.update_in(cx, |t, window, cx| {
+            t.set_prompt("/resume", window, cx);
+            t.submit(window, cx);
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog), "/resume opens the picker");
+        assert!(thread.read_with(cx, |t, cx| t.prompt_text(cx).is_empty()), "and isn't sent");
+        assert!(thread.read_with(cx, |t, _| t.is_fresh()), "nothing went to the agent");
+
+        cx.simulate_input("target");
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(!cx.update(gpui_kit::component::WindowExt::has_active_dialog));
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(oldest));
     }
 
     #[gpui_kit::test]
@@ -6114,6 +6170,22 @@ mod tests {
         assert_eq!(workspace.read_with(cx, |w, _| w.active_project().unwrap().path.clone()), linked);
         click(&root, cx);
         assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), first);
+
+        // The switcher lists the same rows under the same header, and opens a worktree as its row does.
+        let rows = workspace.read_with(cx, |w, _| {
+            w.switcher_entries().into_iter().map(|e| (e.kind, e.title, e.current)).collect::<Vec<_>>()
+        });
+        use crate::switcher::EntryKind;
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows[0].0, EntryKind::Project);
+        assert_eq!(rows[1], (EntryKind::Checkout, "main".to_string(), true));
+        assert_eq!(rows[2], (EntryKind::Checkout, "feature/topic · side tree".to_string(), false));
+        cx.simulate_keystrokes("ctrl-space");
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_input("topic");
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(workspace.read_with(cx, |w, _| w.active_project().unwrap().path.clone()), linked);
     }
 
     #[test]
@@ -6516,19 +6588,25 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn ctrl_space_finds_a_project_or_a_thread(cx: &mut TestAppContext) {
+    fn ctrl_space_finds_a_project_or_a_checkout(cx: &mut TestAppContext) {
         let (window, workspace, _, _) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
-        let (project_id, first, second) = two_threads(&workspace, cx);
+        let (project_id, _, second) = two_threads(&workspace, cx);
         cx.update(|window, cx| window.render_frame(cx));
         assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(second.clone()));
 
-        // The list: the project, then its threads, newest first. The older thread is third.
+        // The list: the project, then its checkouts, as the sidebar lists them; no sessions.
+        let kinds =
+            workspace.read_with(cx, |w, _| w.switcher_entries().into_iter().map(|e| e.kind).collect::<Vec<_>>());
+        assert_eq!(kinds, [crate::switcher::EntryKind::Project, crate::switcher::EntryKind::Checkout]);
+        // Picking the checkout comes back to the session it last showed.
         cx.simulate_keystrokes("ctrl-space");
         assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog));
-        cx.simulate_keystrokes("down down enter");
+        cx.simulate_keystrokes("down enter");
         assert!(!cx.update(gpui_kit::component::WindowExt::has_active_dialog), "opening closes it");
-        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(first), "the thread picked is shown");
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(second), "the session on show stays");
+        let threads = workspace.read_with(cx, |w, _| w.state.project(&project_id).unwrap().threads.len());
+        assert_eq!(threads, 2, "no new thread");
 
         // Picking the project starts a new thread in it.
         cx.simulate_keystrokes("ctrl-space");
@@ -7077,10 +7155,10 @@ mod tests {
         cx.update(|window, cx| window.render_frame(cx));
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first));
 
-        // Open the switcher, move down past first project and its thread to the second project, press Enter.
+        // Open the switcher, move down past first project and its checkout to the second project, press Enter.
         cx.simulate_keystrokes("ctrl-space");
         cx.update(|window, cx| window.render_frame(cx));
-        // Entries: [project 0, thread 0, project 1]
+        // Entries: [project 0, checkout 0, project 1]
         cx.simulate_keystrokes("down down enter");
         cx.update(|window, cx| window.render_frame(cx));
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "switched to second project");
@@ -7099,13 +7177,15 @@ mod tests {
         cx.update(|window, cx| window.render_frame(cx));
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "ctrl-alt-n works after switching");
 
-        // Also test opening a specific thread in another project via Enter in the switcher.
+        // Also test opening another project's checkout via Enter in the switcher: it comes back
+        // to the session that project last showed.
         cx.simulate_keystrokes("ctrl-space");
         cx.update(|window, cx| window.render_frame(cx));
-        // Entries: [project 0, thread 0, project 1, thread 1]
+        // Entries: [project 0, checkout 0, project 1, checkout 1]
         cx.simulate_keystrokes("down down down enter");
         cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "switched to second project's thread");
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "switched to second project's checkout");
+        assert_eq!(workspace.read_with(cx, |w, _| w.active_thread().unwrap()), second_thread, "no new thread");
 
         cx.background_executor.advance_clock(std::time::Duration::from_millis(500));
         cx.run_until_parked();

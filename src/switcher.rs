@@ -1,56 +1,63 @@
-//! The switcher (Ctrl+Space by default): every project and thread in one filtered list.
-//! Picking a project opens a new thread's start screen in it; picking a thread opens it.
+//! The switcher (Ctrl+Space by default): every project and its checkouts (the main branch and
+//! linked worktrees), as the sidebar lists them, in one filtered list. Picking a project opens a
+//! new thread's start screen in it; picking a checkout opens it as its sidebar row does.
 //!
 //! The filter keeps the keyboard: Up/Down move through the list, Enter opens the row picked,
-//! Escape closes. A thread matches on its title or its project's name, so typing a project's
-//! name lists the project and its threads.
+//! Escape closes. A checkout matches on its branch, its folder or its project's name, so typing a
+//! project's name lists the project and its checkouts.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
-    ActiveTheme as _, WindowExt as _,
+    ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
     input::{Input, InputEvent, InputState, MoveDown, MoveUp},
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
-use crate::agent::AgentKind;
+use crate::changes::CheckoutStatus;
 use crate::workspace::Workspace;
 
 const ROW_HEIGHT: f32 = 34.;
 /// The list scrolls past this; only the rows in view are built.
 const MAX_LIST_HEIGHT: f32 = 420.;
-const MARK_SIZE: f32 = 14.;
 const AVATAR_SIZE: f32 = 18.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
     Project,
-    Thread,
+    Checkout,
 }
 
-/// One row: a project, or one of its threads.
+/// One row: a project, or one of its checkouts.
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub kind: EntryKind,
-    /// The project's id for a project, the thread's for a thread.
+    /// The project's id for a project, the checkout's folder for a checkout.
     pub id: String,
+    /// The project the group's header stands for.
     pub project_id: String,
+    /// The project's name, or the checkout's label as the sidebar shows it.
     pub title: String,
-    /// A project's folder.
+    /// The folder, shortened to `~`.
     pub detail: String,
     pub project_name: String,
-    pub updated_at: u64,
-    pub agent: AgentKind,
-    pub archived: bool,
+    /// A checkout's folder, opened when it's picked.
+    pub path: Option<PathBuf>,
+    pub icon: IconName,
+    pub status: CheckoutStatus,
+    /// The checkout on show.
+    pub current: bool,
 }
 
 impl Entry {
-    /// Whether every word of the (lower-case) query is in the row's title or its project's name.
+    /// Whether every word of the (lower-case) query is in the row's title, folder or project name.
     pub fn matches(&self, words: &[&str]) -> bool {
         let haystack = match self.kind {
             EntryKind::Project => self.title.to_lowercase(),
-            EntryKind::Thread => format!("{} {}", self.title, self.project_name).to_lowercase(),
+            EntryKind::Checkout => format!("{} {} {}", self.title, self.detail, self.project_name).to_lowercase(),
         };
         words.iter().all(|w| haystack.contains(w))
     }
@@ -67,7 +74,7 @@ pub struct SwitcherView {
 
 impl SwitcherView {
     pub fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a project or thread"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a project, branch or worktree"));
         let subscriptions =
             vec![cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
@@ -109,12 +116,12 @@ impl SwitcherView {
     }
 }
 
-/// Close the switcher and open the row: a project's start screen, or the thread.
+/// Close the switcher and open the row: a project's start screen, or the checkout.
 fn open(workspace: &WeakEntity<Workspace>, entry: &Entry, window: &mut Window, cx: &mut App) {
     window.close_dialog(cx);
-    let _ = workspace.update(cx, |w, cx| match entry.kind {
-        EntryKind::Project => w.new_thread(&entry.project_id, window, cx),
-        EntryKind::Thread => w.open_thread(&entry.id, window, cx),
+    let _ = workspace.update(cx, |w, cx| match (&entry.kind, &entry.path) {
+        (EntryKind::Checkout, Some(path)) => w.open_checkout(path, window, cx),
+        _ => w.new_thread(&entry.project_id, window, cx),
     });
 }
 
@@ -126,10 +133,9 @@ impl Render for SwitcherView {
         let theme = cx.theme();
         let (fg, muted, hover, picked) =
             (theme.foreground, theme.foreground.opacity(0.6), theme.accent.opacity(0.5), theme.accent);
-        let now = chrono::Local::now();
+        let (dirty, unpushed) = (theme.danger, theme.warning);
         let height = (entries.len() as f32 * ROW_HEIGHT).min(MAX_LIST_HEIGHT);
         let workspace = self.workspace.clone();
-        let current = workspace.upgrade().and_then(|w| w.read(cx).active_project_id());
 
         let list = {
             let entries = entries.clone();
@@ -139,8 +145,12 @@ impl Render for SwitcherView {
                     .map(|ix| {
                         let entry = &entries[ix];
                         let (workspace, clicked) = (workspace.clone(), entry.clone());
+                        let id = match entry.kind {
+                            EntryKind::Project => format!("switcher-{}", entry.id),
+                            EntryKind::Checkout => format!("switcher-checkout-{}", entry.id),
+                        };
                         let row = h_flex()
-                            .id(SharedString::from(format!("switcher-{}", entry.id)))
+                            .id(SharedString::from(id))
                             .test_support()
                             .w_full()
                             .h(px(ROW_HEIGHT))
@@ -163,50 +173,46 @@ impl Render for SwitcherView {
                                 .text_color(color)
                                 .child(text)
                         };
+                        let detail = |text: String| {
+                            div()
+                                .flex_none()
+                                .max_w(px(220.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(text)
+                        };
                         match entry.kind {
                             EntryKind::Project => {
                                 let avatar = ws.as_ref().and_then(|w| {
                                     let w = w.read(cx);
                                     w.project_by_id(&entry.project_id).map(|p| w.project_avatar(p, AVATAR_SIZE, cx))
                                 });
-                                let here = current.as_deref() == Some(entry.project_id.as_str());
                                 row.children(avatar)
                                     .child(title(entry.title.clone(), FontWeight::SEMIBOLD, fg))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .max_w(px(220.))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(if here {
-                                                format!("{} · current", entry.detail)
-                                            } else {
-                                                entry.detail.clone()
-                                            }),
-                                    )
+                                    .child(detail(entry.detail.clone()))
                                     .child(div().flex_none().text_xs().text_color(muted).child("New thread"))
                             }
-                            EntryKind::Thread => row
-                                .pl(px(8. + AVATAR_SIZE))
-                                .child(
-                                    img(crate::agent_icon::icon(entry.agent, fg))
-                                        .size(px(MARK_SIZE))
-                                        .flex_none()
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                                .child(title(
-                                    entry.title.clone(),
-                                    FontWeight::NORMAL,
-                                    if entry.archived { muted } else { fg },
-                                ))
-                                .child(div().flex_none().text_xs().text_color(muted).child(if entry.archived {
-                                    "Archived".to_string()
-                                } else {
-                                    crate::history::touched_label(entry.updated_at, &now)
-                                })),
+                            EntryKind::Checkout => {
+                                // Coloured as the sidebar colours it: red with edits, amber with
+                                // commits not pushed; the one on show is plain.
+                                let status = if entry.current { CheckoutStatus::Clean } else { entry.status };
+                                let icon = Icon::new(entry.icon).xsmall().map(|icon| match status {
+                                    CheckoutStatus::Clean => icon,
+                                    CheckoutStatus::Dirty => icon.text_color(dirty),
+                                    CheckoutStatus::Unpushed => icon.text_color(unpushed),
+                                });
+                                row.pl(px(8. + AVATAR_SIZE))
+                                    .child(icon)
+                                    .child(title(entry.title.clone(), FontWeight::NORMAL, fg))
+                                    .child(detail(if entry.current {
+                                        format!("{} · current", entry.detail)
+                                    } else {
+                                        entry.detail.clone()
+                                    }))
+                            }
                         }
                     })
                     .collect()
@@ -231,7 +237,7 @@ impl Render for SwitcherView {
             .map(|el| {
                 if entries.is_empty() {
                     el.child(
-                        div().py_4().text_sm().text_color(muted).text_center().child("No projects or threads match."),
+                        div().py_4().text_sm().text_color(muted).text_center().child("No projects or checkouts match."),
                     )
                 } else {
                     el.child(list)
@@ -250,27 +256,29 @@ impl Render for SwitcherView {
 mod tests {
     use super::{Entry, EntryKind};
 
-    fn entry(kind: EntryKind, title: &str, project: &str) -> Entry {
+    fn entry(kind: EntryKind, title: &str, detail: &str, project: &str) -> Entry {
         Entry {
             kind,
             id: title.into(),
             project_id: project.into(),
             title: title.into(),
-            detail: String::new(),
+            detail: detail.into(),
             project_name: project.into(),
-            updated_at: 0,
-            agent: Default::default(),
-            archived: false,
+            path: None,
+            icon: gpui_kit::assets::IconName::GitBranch,
+            status: crate::changes::CheckoutStatus::Clean,
+            current: false,
         }
     }
 
     #[test]
-    fn a_thread_matches_on_its_title_or_its_project() {
-        let thread = entry(EntryKind::Thread, "Fix the parser", "Vord");
-        assert!(thread.matches(&["parser"]));
-        assert!(thread.matches(&["vord", "fix"]), "words can come from both");
-        assert!(!thread.matches(&["rustle"]));
-        let project = entry(EntryKind::Project, "Vord", "Vord");
+    fn a_checkout_matches_on_its_branch_folder_or_project() {
+        let tree = entry(EntryKind::Checkout, "fix/parser · vord-parser", "~/src/vord-parser", "Vord");
+        assert!(tree.matches(&["parser"]));
+        assert!(tree.matches(&["vord", "fix"]), "words can come from both");
+        assert!(tree.matches(&["~/src"]), "the folder counts");
+        assert!(!tree.matches(&["rustle"]));
+        let project = entry(EntryKind::Project, "Vord", "~/src/vord", "Vord");
         assert!(project.matches(&["vo"]) && !project.matches(&["parser"]));
         assert!(project.matches(&[]), "no words: everything");
     }

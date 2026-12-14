@@ -87,7 +87,7 @@ pub static COMMANDS: &[Command] = &[
     command!("add_project", "Add project", Projects, WS, ["ctrl-shift-p"], workspace::AddProject),
     command!("new_thread", "New thread in this project", Projects, WS, ["ctrl-shift-o"], workspace::NewThread),
     command!("focus_agent", "Focus the agent's prompt box", Projects, WS, ["ctrl-shift-l"], workspace::FocusAgent),
-    command!("find", "Find a project or thread", Projects, WS, ["ctrl-space"], workspace::OpenSwitcher),
+    command!("find", "Find a project, branch or worktree", Projects, WS, ["ctrl-space"], workspace::OpenSwitcher),
     command!("open_github", "Open the project's GitHub tab", Projects, WS, ["ctrl-shift-g"], workspace::OpenGitHub),
     command!("project_commands", "Edit project commands", Projects, WS, ["ctrl-alt-u"], workspace::ProjectCommands),
     command!("run_project", "Run project", Projects, WS, ["ctrl-alt-r"], workspace::RunProject),
