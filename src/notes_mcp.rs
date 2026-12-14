@@ -119,8 +119,26 @@ fn tools() -> Value {
     json!([
         {
             "name": "overview_update",
-            "description": "Show the major step you are starting in this thread’s Now field.",
-            "inputSchema": {"type":"object", "properties":{"now":{"type":"string","minLength":1,"maxLength":160}}, "required":["now"]}
+            "description": "Update this thread's Overview panel: its title, goal, task list, what you are doing now and what comes next. Fields you leave out keep their value; tasks replaces the whole list; \"\" clears a field. Plain text only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "maxLength": 60, "description": "2 to 4 words naming the session's subject"},
+                    "goal": {"type": "string", "maxLength": 200, "description": "The outcome the user wants, not the current step. Keep it stable once known"},
+                    "tasks": {
+                        "type": "array",
+                        "description": "Concrete milestones toward the goal, each under 10 words: done ones oldest first (up to 4), then open ones in order with the current task first (up to 5). Distinguish implementing, verifying, PR opened and merged",
+                        "items": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}, "done": {"type": "boolean"}},
+                            "required": ["text", "done"]
+                        }
+                    },
+                    "now": {"type": "string", "maxLength": 160, "description": "What you are doing now, one short line. \"\" once you have finished"},
+                    "next": {"type": "string", "maxLength": 200, "description": "The next step, or the question the user must answer. \"\" if nothing is pending"}
+                },
+                "minProperties": 1
+            }
         },
         {
             "name": "notes_list",
@@ -259,11 +277,6 @@ fn kind(args: &Value) -> anyhow::Result<Option<Kind>> {
     }
 }
 
-pub fn milestone(args: &Value) -> Option<&str> {
-    let now = args.get("now")?.as_str()?.trim();
-    (!now.is_empty() && now.chars().count() <= 160 && !now.contains(['\n', '\r'])).then_some(now)
-}
-
 fn call(name: &str, args: &Value, cx: &Context) -> anyhow::Result<String> {
     let edit = |change: &mut dyn FnMut(&mut notes::Notebook) -> anyhow::Result<String>| {
         notes::update(&cx.file, &cx.project_name, &cx.project_dir, change)?
@@ -271,7 +284,7 @@ fn call(name: &str, args: &Value, cx: &Context) -> anyhow::Result<String> {
     match name {
         // The thread consumes the tool call directly from its agent event stream.
         "overview_update" => {
-            anyhow::ensure!(milestone(args).is_some(), "Give one short line of up to 160 characters");
+            crate::overview::patch(&Default::default(), args)?;
             Ok("Updated".into())
         }
         "notes_list" => {
@@ -586,11 +599,13 @@ mod tests {
     }
 
     #[test]
-    fn milestones_are_short_single_lines_and_leave_notes_untouched() {
-        let cx = context("milestone");
+    fn overview_updates_are_checked_and_leave_notes_untouched() {
+        let cx = context("overview");
         assert_eq!(call_tool(&cx, "overview_update", json!({"now":"Running tests"})), ("Updated".into(), false));
-        for now in ["  ", "one\ntwo", &"x".repeat(161)] {
-            assert!(call_tool(&cx, "overview_update", json!({"now":now})).1);
+        let full = json!({"title":"T","goal":"G","now":"","next":"","tasks":[{"text":"A","done":true}]});
+        assert_eq!(call_tool(&cx, "overview_update", full), ("Updated".into(), false));
+        for bad in [json!({}), json!({"now": 1}), json!({"tasks": [{"done": false}]})] {
+            assert!(call_tool(&cx, "overview_update", bad).1);
         }
         assert!(!cx.file.exists());
     }

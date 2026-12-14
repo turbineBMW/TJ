@@ -1,5 +1,7 @@
-//! The thread overview: Goal, Now, Next and a task list, kept by a cheap model that reads
-//! the newest part of the conversation after each turn. Ported from the pi session sidebar.
+//! The thread overview: Goal, Now, Next and a task list. The working agent keeps it with the
+//! `overview_update` tool as it starts, moves between and finishes tasks ([`patch`]); a cheap
+//! model fills in after a turn the agent didn't close that way ([`write`]). Ported from the pi
+//! session sidebar.
 
 use std::path::Path;
 
@@ -85,12 +87,55 @@ pub fn input(current: &Overview, delta: &str) -> String {
 
 /// Read the model's answer, applying the panel's limits.
 pub fn from_value(value: &Value) -> Option<Overview> {
-    let text = |key: &str| {
-        value.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(|s| clip(s, 200))
-    };
-    let tasks: Vec<Task> = value
-        .get("tasks")?
-        .as_array()?
+    let text = |key: &str| value.get(key).and_then(Value::as_str).and_then(field);
+    Some(Overview {
+        title: text("title"),
+        goal: text("goal"),
+        now: text("now"),
+        next: text("next"),
+        tasks: tasks(value.get("tasks")?.as_array()?),
+    })
+}
+
+/// Apply the working agent's `overview_update` call to `current`. Fields it leaves out keep
+/// their value; `tasks` replaces the whole list; an empty string clears a field.
+pub fn patch(current: &Overview, args: &Value) -> anyhow::Result<Overview> {
+    let args = args.as_object().ok_or_else(|| anyhow::anyhow!("Give the fields to change as an object"))?;
+    anyhow::ensure!(
+        FIELDS.iter().any(|key| args.contains_key(*key)),
+        "Give at least one of title, goal, tasks, now or next"
+    );
+    let mut next = current.clone();
+    for (key, slot) in
+        [("title", &mut next.title), ("goal", &mut next.goal), ("now", &mut next.now), ("next", &mut next.next)]
+    {
+        if let Some(value) = args.get(key) {
+            let value = value.as_str().ok_or_else(|| anyhow::anyhow!("{key} must be a string"))?;
+            *slot = field(value);
+        }
+    }
+    if let Some(list) = args.get("tasks") {
+        let list = list.as_array().ok_or_else(|| anyhow::anyhow!("tasks must be a list of {{text, done}}"))?;
+        anyhow::ensure!(
+            list.iter().all(|t| t.get("text").is_some_and(Value::is_string)),
+            "Each task needs a text and done"
+        );
+        next.tasks = tasks(list);
+    }
+    Ok(next)
+}
+
+const FIELDS: [&str; 5] = ["title", "goal", "tasks", "now", "next"];
+
+/// One line of plain text, or `None` for an empty one.
+fn field(text: &str) -> Option<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then(|| clip(&text, 200))
+}
+
+/// Keep the most recent done tasks and the first open ones, done first.
+fn tasks(list: &[Value]) -> Vec<Task> {
+    let tasks: Vec<Task> = list
         .iter()
         .filter_map(|t| {
             let text = t.get("text")?.as_str()?.trim();
@@ -103,13 +148,7 @@ pub fn from_value(value: &Value) -> Option<Overview> {
     let done: Vec<Task> = tasks.iter().filter(|t| t.done).cloned().collect();
     let open = tasks.iter().filter(|t| !t.done).take(MAX_OPEN_TASKS).cloned();
     let done = done[done.len().saturating_sub(MAX_DONE_TASKS)..].iter().cloned();
-    Some(Overview {
-        title: text("title"),
-        goal: text("goal"),
-        now: text("now"),
-        next: text("next"),
-        tasks: done.chain(open).collect(),
-    })
+    done.chain(open).collect()
 }
 
 /// Ask the helper model for the revised overview. Blocking.
@@ -127,7 +166,7 @@ fn clip(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Overview, Task, from_value, input};
+    use super::{Overview, Task, from_value, input, patch};
     use serde_json::json;
 
     #[test]
@@ -143,6 +182,35 @@ mod tests {
         assert_eq!(overview.now, None, "empty strings become None");
         assert_eq!(overview.next, None);
         assert_eq!(overview.done_count(), 4);
+    }
+
+    #[test]
+    fn agent_patches_change_only_the_fields_given() {
+        let current = Overview {
+            title: Some("Dark mode".into()),
+            goal: Some("Ship dark mode".into()),
+            now: Some("Editing settings".into()),
+            tasks: vec![Task { text: "Add toggle".into(), done: false }],
+            ..Default::default()
+        };
+        let moved = patch(
+            &current,
+            &json!({"now": "Running\n tests", "tasks": [
+                {"text": "Add toggle", "done": true}, {"text": "Run tests", "done": false}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(moved.goal, current.goal);
+        assert_eq!(moved.now.as_deref(), Some("Running tests"), "one line");
+        assert_eq!(moved.done_count(), 1);
+        let finished = patch(&moved, &json!({"now": "", "next": "Review the PR"})).unwrap();
+        assert_eq!(finished.now, None);
+        assert_eq!(finished.next.as_deref(), Some("Review the PR"));
+        assert_eq!(finished.tasks, moved.tasks);
+        for bad in [json!({}), json!({"now": 3}), json!({"tasks": "a"}), json!({"tasks": [{"done": true}]}), json!("x")]
+        {
+            assert!(patch(&current, &bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

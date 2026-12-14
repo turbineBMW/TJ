@@ -796,9 +796,12 @@ pub struct ThreadView {
     pub touched: HashSet<String>,
     /// Goal, Now, Next and tasks, kept by a cheap model.
     pub overview: Overview,
-    /// A short live update from the working agent, independent of the saved summary.
-    milestone: Option<String>,
-    milestone_calls: HashSet<String>,
+    /// The agent's `overview_update` calls, kept out of the transcript and the helper's input.
+    overview_calls: HashSet<String>,
+    /// The agent has written the overview since the latest request.
+    overview_by_agent: bool,
+    /// Counts overview changes, so a helper answer that the agent has since overtaken is dropped.
+    overview_version: u64,
     /// How much of `plain` the overview has read.
     overview_mark: usize,
     /// How much of `plain` the overview must cover to describe the latest request.
@@ -940,8 +943,9 @@ impl ThreadView {
             unsent_switch: None,
             touched: HashSet::new(),
             workspace: None,
-            milestone: None,
-            milestone_calls: HashSet::new(),
+            overview_calls: HashSet::new(),
+            overview_by_agent: false,
+            overview_version: 0,
             overview: Overview::default(),
             overview_mark: 0,
             latest_prompt_mark: 0,
@@ -2361,10 +2365,7 @@ impl ThreadView {
     }
 
     pub fn overview_now(&self) -> Option<&str> {
-        self.milestone
-            .as_deref()
-            .filter(|_| self.status == Status::Running)
-            .or_else(|| self.overview.now.as_deref().filter(|_| self.overview_is_live()))
+        self.overview.now.as_deref().filter(|_| self.overview_is_live())
     }
 
     /// Threads that run a real agent keep an overview (scripted ones don't).
@@ -2372,7 +2373,8 @@ impl ThreadView {
         matches!(self.backend, Some(Backend::Claude(_) | Backend::Acp(_)))
     }
 
-    /// Refresh on turn completion or manual request. At most one update runs at a time.
+    /// The helper's refresh, on a manual request or at the end of a turn the agent didn't close
+    /// with its own `overview_update`. At most one runs at a time.
     pub fn update_overview(&mut self, cx: &mut Context<Self>) {
         if self.replaying || !self.writes_overview() || self.plain.len() <= self.overview_mark {
             return;
@@ -2387,6 +2389,7 @@ impl ThreadView {
         let mark = self.plain.len();
         let delta = self.plain[self.overview_mark..].join("\n\n");
         let current = self.overview.clone();
+        let version = self.overview_version;
         self.overview_busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -2395,6 +2398,8 @@ impl ThreadView {
             let _ = this.update(cx, |t: &mut ThreadView, cx| {
                 t.overview_busy = false;
                 match result {
+                    // The agent's own update while the helper ran is newer.
+                    Ok(_) if t.overview_version != version => {}
                     Ok(overview) => t.apply_overview(overview, mark, cx),
                     // Not worth a notice: the next turn tries again with a larger delta.
                     Err(err) => eprintln!("tj: overview update failed: {err:#}"),
@@ -2415,6 +2420,7 @@ impl ThreadView {
         }
         self.overview = overview.clone();
         self.overview_mark = mark;
+        self.overview_version += 1;
         self.write(Record::Overview { overview, mark });
         cx.emit(ThreadChanged);
         cx.notify();
@@ -2429,7 +2435,7 @@ impl ThreadView {
             0 => format!("User: {text}"),
             n => format!("User: {text} [{n} image{}]", if n == 1 { "" } else { "s" }),
         });
-        self.milestone = None;
+        self.overview_by_agent = false;
         self.latest_prompt_mark = self.plain.len();
         self.plain_current = None;
         self.current_text = None;
@@ -2919,16 +2925,21 @@ impl ThreadView {
                     "overview_update" | "mcp__tj__overview_update" | "tj/overview_update" | "tj.overview_update"
                 ) || (input["server"] == "tj" && input["tool"] == "overview_update") =>
             {
-                self.milestone_calls.insert(id.clone());
+                self.overview_calls.insert(id.clone());
+                // Replay restores the overview from its saved record instead.
                 if !self.replaying
-                    && let Some(now) = crate::notes_mcp::milestone(input.get("arguments").unwrap_or(input))
+                    && let Ok(overview) = overview::patch(&self.overview, input.get("arguments").unwrap_or(input))
                 {
-                    self.milestone = Some(now.to_owned());
-                    cx.notify();
+                    self.overview_by_agent = true;
+                    // Text after the call starts a new line, past what the overview has read.
+                    self.plain_current = None;
+                    if overview != self.overview || self.overview_mark < self.latest_prompt_mark {
+                        self.apply_overview(overview, self.plain.len(), cx);
+                    }
                 }
                 return;
             }
-            AgentEvent::ToolFinished { id, .. } if self.milestone_calls.remove(id) => return,
+            AgentEvent::ToolFinished { id, .. } if self.overview_calls.remove(id) => return,
             _ => {}
         }
         if let AgentEvent::ToolFinished { images, .. } = &mut event {
@@ -3350,9 +3361,11 @@ impl ThreadView {
                 });
                 self.current_text = None;
                 self.status = Status::Idle;
-                self.milestone = None;
-                self.milestone_calls.clear();
-                self.update_overview(cx);
+                self.overview_calls.clear();
+                // An agent that closed the turn with its own update (now cleared) needs no helper.
+                if !(std::mem::take(&mut self.overview_by_agent) && self.overview.now.is_none()) {
+                    self.update_overview(cx);
+                }
                 // Spending limits only come from get_usage, so ask again after each turn.
                 if let (false, Some(agent)) = (self.replaying, &self.agent) {
                     let _ = agent.request_usage();
@@ -7663,10 +7676,47 @@ mod tests {
             assert_eq!(t.plain, delta);
             assert!(!t.overview_again, "elapsed time and live updates must not request an overview");
             t.update_overview(cx);
+            assert!(!t.overview_again, "nothing new since the agent's update");
+            t.plain.push("Claude: Found it.".into());
+            t.update_overview(cx);
             assert!(std::mem::take(&mut t.overview_again), "manual refresh");
             t.handle(turn_finished(None), cx);
-            assert!(t.milestone.is_none());
-            assert!(t.overview_again, "completion during a refresh queues a follow-up");
+            assert_eq!(t.overview_now(), None);
+            assert!(t.overview_again, "a turn the agent left open gets the helper");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn agent_keeps_the_overview_and_closes_the_turn_without_the_helper(cx: &mut TestAppContext) {
+        let (_, thread) = open(cx);
+        let call = |t: &mut ThreadView, id: &str, input: serde_json::Value, cx: &mut gpui_kit::Context<ThreadView>| {
+            let name = "mcp__tj__overview_update".to_string();
+            t.handle(AgentEvent::ToolStarted { id: id.into(), name, input }, cx);
+            let (output, is_error, images, took_ms) = ("Updated".into(), false, vec![], None);
+            t.handle(AgentEvent::ToolFinished { id: id.into(), output, is_error, images, took_ms }, cx);
+        };
+        thread.update(cx, |t, cx| {
+            t.backend = Some(Backend::Claude(Default::default()));
+            t.overview_busy = true;
+            t.push_prompt_row("Add dark mode", vec![], cx);
+            t.handle(AgentEvent::TurnStarted, cx);
+            let tasks = |done: bool| {
+                serde_json::json!([{"text":"Add toggle","done":done},{"text":"Run tests","done":false}])
+            };
+            call(t, "1", serde_json::json!({"title":"Dark mode","goal":"Ship dark mode","tasks":tasks(false),"now":"Adding the toggle"}), cx);
+            assert_eq!(t.title.as_deref(), Some("Dark mode"));
+            assert!(t.overview_is_live());
+            assert_eq!(t.overview.tasks.iter().position(|task| !task.done), Some(0));
+            call(t, "2", serde_json::json!({"tasks":tasks(true),"now":"Running tests"}), cx);
+            assert_eq!(t.overview.goal.as_deref(), Some("Ship dark mode"));
+            assert_eq!(t.overview.tasks.iter().position(|task| !task.done), Some(1), "the current task moved");
+            assert_eq!(t.overview_now(), Some("Running tests"));
+            call(t, "3", serde_json::json!({"now":"","next":"Review the PR"}), cx);
+            t.plain.push("Claude: Done.".into());
+            t.handle(turn_finished(None), cx);
+            assert!(!t.overview_again, "the agent closed the turn itself");
+            assert_eq!(t.overview.next.as_deref(), Some("Review the PR"));
+            assert!(t.plain.iter().all(|line| !line.contains("overview_update")));
         });
     }
 
