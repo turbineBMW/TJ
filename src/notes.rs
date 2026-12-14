@@ -26,10 +26,15 @@ fn tidy_url(url: &str) -> String {
 }
 
 /// What Claude is told about the notes in every session that has the notes tools.
-pub const INSTRUCTIONS: &str = "For multi-step work, call the tj MCP tool overview_update just before starting, \
-then only when moving to a major new phase (usually 1–3 updates total). Give now as a short, concrete \
-phrase describing the work you are starting. Skip simple replies and individual commands. TJ summarizes \
-automatically at turn end.
+pub const INSTRUCTIONS: &str = "TJ shows an Overview panel for each thread (title, goal, task list, now, next). \
+You keep it with the tj MCP tool overview_update, whenever a request takes more than a couple of tool calls:
+- Before you start: give the goal, the tasks you plan (the current one first among the open ones) and now. \
+Give a title too on your first call in a thread.
+- When you finish a task and move to the next: give the tasks with the finished one marked done, and now, \
+so the panel marks the current task.
+- Just before your final reply: give the tasks in their final state, now as \"\" and next as what is left \
+for the user (or \"\").
+Leave out fields that haven't changed. Skip it for simple replies; TJ fills in the overview itself then.
 
 TJ keeps a list of notes for this project (the `tj` MCP server's \
 notes_list, note_read, note_add, note_update and note_delete tools). The notes are how deferred work \
