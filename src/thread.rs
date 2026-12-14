@@ -2883,7 +2883,6 @@ impl ThreadView {
         self.agent.as_ref().is_some_and(|agent| agent.request_usage().is_ok())
     }
 
-    #[cfg(test)]
     pub fn has_agent(&self) -> bool {
         self.agent.is_some()
     }
@@ -2953,6 +2952,7 @@ impl ThreadView {
             }
             self.track_background(&event);
         }
+        let had_agent = self.has_agent();
         let status_before = self.status;
         let session_before = self.session_id.clone();
         // A finished tool may have changed files; the workspace refreshes the project's changes.
@@ -2961,7 +2961,11 @@ impl ThreadView {
         let described = matches!(event, AgentEvent::Title(_) | AgentEvent::Models(_));
         self.handle_event(event, cx);
         if !self.replaying
-            && (tool_finished || described || self.status != status_before || self.session_id != session_before)
+            && (tool_finished
+                || described
+                || self.has_agent() != had_agent
+                || self.status != status_before
+                || self.session_id != session_before)
         {
             cx.emit(ThreadChanged);
         }
