@@ -228,6 +228,7 @@ impl Default for Beat {
 pub enum Cadence {
     Blink,
     Seconds,
+    Sidebar,
 }
 
 /// Return the step index on the shared grid, even for a seconds-only label.
@@ -237,6 +238,7 @@ fn step(since: Duration, cadence: Cadence) -> (u64, Duration) {
     let interval = match cadence {
         Cadence::Blink => every,
         Cadence::Seconds => Duration::from_secs(1),
+        Cadence::Sidebar => Duration::from_secs(SIDEBAR_SECONDS),
     };
     let remainder = (since.as_nanos() % interval.as_nanos()) as u64;
     (n, interval - Duration::from_nanos(remainder))
@@ -276,7 +278,7 @@ fn tick(window: &mut Window, cx: &mut App, cadence: Cadence) -> u64 {
 
 /// Reduced motion keeps a fixed accent. The elapsed-time label can still update.
 pub fn phase(window: &mut Window, cx: &mut App, elapsed: bool) -> u64 {
-    if cx.reduce_motion() || std::env::var_os("TJ_STATIC_ACTIVITY").is_some() {
+    if static_activity(cx) {
         if elapsed {
             tick(window, cx, Cadence::Seconds);
         }
@@ -285,9 +287,20 @@ pub fn phase(window: &mut Window, cx: &mut App, elapsed: bool) -> u64 {
     tick(window, cx, Cadence::Blink)
 }
 
+fn static_activity(cx: &App) -> bool {
+    cx.reduce_motion() || std::env::var_os("TJ_STATIC_ACTIVITY").is_some()
+}
+
+const SIDEBAR_SECONDS: u64 = 2;
+
+/// A completed session only needs a redraw when its label changes.
+pub fn sidebar_phase(window: &mut Window, cx: &mut App) -> u64 {
+    if static_activity(cx) { 0 } else { tick(window, cx, Cadence::Sidebar) }
+}
+
 /// Hold each sidebar label for two seconds on the shared activity clock.
 pub fn show_checkout(step: u64) -> bool {
-    !(step / (2 * u64::from(STEPS_PER_SECOND))).is_multiple_of(2)
+    !(step / (SIDEBAR_SECONDS * u64::from(STEPS_PER_SECOND))).is_multiple_of(2)
 }
 
 pub fn color(step: u64, accent: Hsla, foreground: Hsla) -> Hsla {
@@ -386,6 +399,9 @@ mod tests {
     fn sidebar_labels_change_every_two_seconds() {
         for ms in [0, 500, 1000, 1500, 1999, 2000, 2500, 3000, 3500, 3999, 4000] {
             let (phase, _) = step(Duration::from_millis(ms), Cadence::Blink);
+            let (sidebar, wait) = step(Duration::from_millis(ms), Cadence::Sidebar);
+            assert_eq!(sidebar, phase);
+            assert_eq!(wait, Duration::from_millis(2000 - ms % 2000));
             assert_eq!(super::show_checkout(phase), (2000..4000).contains(&ms));
         }
     }

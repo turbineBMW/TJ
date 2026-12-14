@@ -1525,6 +1525,7 @@ impl Workspace {
         for id in processes_to_stop(idle) {
             if let Some(thread) = self.threads.get(&id) {
                 thread.update(cx, |t, _| t.stop_idle_process());
+                cx.notify();
             }
         }
     }
@@ -3201,6 +3202,39 @@ impl Workspace {
 
     // ---------- rendering ----------
 
+    fn provider_mark(id: String, agent: AgentKind, tint: Hsla, bright: bool) -> impl IntoElement + Styled {
+        div()
+            .id(SharedString::from(id))
+            .test_support()
+            .flex_none()
+            .size(px(MARK_SIZE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(agent.label()).build(window, cx))
+            .child(
+                img(crate::agent_icon::icon(agent, tint))
+                    .size(px(MARK_SIZE))
+                    .opacity(if bright { 1.0 } else { 0.52 })
+                    .flex_none()
+                    .object_fit(ObjectFit::Contain),
+            )
+    }
+
+    fn idle_provider(&self, project: &store::Project, cx: &App) -> Option<AgentKind> {
+        let shown = self.agents.get(&project.id).and_then(|slot| slot.read(cx).thread_id());
+        project
+            .threads
+            .iter()
+            .filter(|t| !t.archived && t.unseen.is_none())
+            .filter_map(|t| {
+                let thread = self.threads.get(&t.id)?.read(cx);
+                (thread.status == Status::Idle && thread.has_agent()).then_some((t, thread.agent_kind))
+            })
+            .max_by_key(|(t, _)| (shown == Some(t.id.as_str()), t.updated_at))
+            .map(|(_, agent)| agent)
+    }
+
     fn thread_row(
         &self,
         meta: &store::ThreadMeta,
@@ -3230,15 +3264,15 @@ impl Workspace {
         let dot = (status == Status::AwaitingApproval && unseen.is_none()).then_some(waiting);
         let tint = if meta.archived { muted } else { fg };
         let running = status == Status::Running;
-        let phase = if running { crate::working::phase(window, cx, false) } else { 0 };
-        let bright = phase.is_multiple_of(2);
+        let phase = if running {
+            crate::working::phase(window, cx, false)
+        } else if checkout.is_some() && unseen == Some(AttentionKind::Finished) {
+            crate::working::sidebar_phase(window, cx)
+        } else {
+            0
+        };
+        let bright = !running || phase.is_multiple_of(2);
         let tint = if running && bright { cx.theme().primary } else { tint };
-        let mark = img(crate::agent_icon::icon(meta.agent, tint))
-            .size(px(MARK_SIZE))
-            .opacity(if bright { 1.0 } else { 0.52 })
-            .flex_none()
-            .object_fit(ObjectFit::Contain)
-            .into_any_element();
         let selected = active.as_deref() == Some(meta.id.as_str());
         let editing = renaming
             .as_ref()
@@ -3342,19 +3376,8 @@ impl Workspace {
                 )
             })
             .child(
-                div()
-                    .id(SharedString::from(format!("thread-agent-{}", meta.id)))
-                    .flex_none()
-                    .size(px(MARK_SIZE))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(meta.archived, |el| el.opacity(0.6))
-                    .tooltip({
-                        let label = meta.agent.label();
-                        move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx)
-                    })
-                    .child(mark),
+                Self::provider_mark(format!("thread-agent-{}", meta.id), meta.agent, tint, bright)
+                    .when(meta.archived, |el| el.opacity(0.6)),
             )
             .context_menu(menu)
             .into_any_element()
@@ -3485,13 +3508,17 @@ impl Workspace {
                 if selected && let Some(p) = known {
                     project_id = p.id.clone();
                 }
-                // Keep the session click target and menu stable across both phases.
-                let combined = known.filter(|_| selected).and_then(|p| {
-                    let id = self.active.as_ref()?;
-                    if self.threads.get(id)?.read(cx).status == Status::Idle {
-                        return None;
-                    }
-                    p.threads.iter().find(|t| !t.archived && &t.id == id)
+                // Prefer the focused session, then a running session, then an unread completion.
+                let combined = known.and_then(|p| {
+                    let status = |t: &store::ThreadMeta| self.threads.get(&t.id).map(|v| v.read(cx).status);
+                    let mut sessions = p.threads.iter().filter(|t| !t.archived);
+                    sessions
+                        .clone()
+                        .find(|t| self.active.as_ref() == Some(&t.id) && status(t).is_some_and(|s| s != Status::Idle))
+                        .or_else(|| sessions.clone().find(|t| status(t) == Some(Status::Running)))
+                        .or_else(|| {
+                            sessions.find(|t| t.unseen.as_ref().is_some_and(|a| a.kind == AttentionKind::Finished))
+                        })
                 });
                 if let Some(t) = combined {
                     open.push(self.thread_row(t, Some((tree, &project.path)), hover_bg, window, cx));
@@ -3499,6 +3526,7 @@ impl Workspace {
                     let path = tree.path.clone();
                     let tip = display_path(&path, &self.home);
                     let (icon, label) = tree.sidebar_entry(&project.path);
+                    let provider = known.and_then(|p| self.idle_provider(p, cx));
                     let row = h_flex()
                         .id(SharedString::from(format!("checkout-{}", path.display())))
                         .test_support()
@@ -3517,6 +3545,14 @@ impl Workspace {
                             CheckoutStatus::Unpushed => icon.text_color(cx.theme().warning),
                         }))
                         .child(div().flex_1().min_w_0().truncate().child(label))
+                        .when_some(provider, |row, agent| {
+                            row.child(Self::provider_mark(
+                                format!("checkout-agent-{}", path.display()),
+                                agent,
+                                fg,
+                                true,
+                            ))
+                        })
                         .tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                         })
@@ -3528,7 +3564,7 @@ impl Workspace {
                 if let Some(p) = known {
                     for t in &p.threads {
                         if !t.archived
-                            && combined.is_none_or(|active| active.id != t.id)
+                            && combined.is_none_or(|session| session.id != t.id)
                             && (t.unseen.is_some()
                                 || self.threads.get(&t.id).is_some_and(|v| v.read(cx).status != Status::Idle)
                                 || matches!(&renaming, Some((RenameTarget::Thread(id), _)) if id == &t.id))
@@ -5933,11 +5969,44 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn checkout_shows_a_provider_only_while_an_idle_harness_is_live(cx: &mut TestAppContext) {
+        let (window, workspace, _, root) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        let check = |expected: bool, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find(SharedString::from(format!("checkout-{}", root.display()))).is_some());
+                let mark = SharedString::from(format!("checkout-agent-{}", root.display()));
+                assert_eq!(window.try_find(mark).is_some(), expected);
+            });
+        };
+        check(false, cx);
+        thread.update(cx, |t, cx| {
+            t.attach_scripted(crate::agent::ScriptedAgent::start(Vec::new()).0);
+            cx.emit(super::ThreadChanged);
+        });
+        check(true, cx);
+        let other = root.with_file_name("other-project");
+        std::fs::create_dir_all(&other).unwrap();
+        workspace.update_in(cx, |w, window, cx| w.add_project(&other, window, cx));
+        check(true, cx);
+        thread.update(cx, |t, cx| t.handle(super::AgentEvent::Exited { code: Some(0), stderr: String::new() }, cx));
+        check(false, cx);
+    }
+
+    #[gpui_kit::test]
     fn running_session_replaces_its_checkout_row_until_idle(cx: &mut TestAppContext) {
         let (window, workspace, _, root) = open_quiet(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         let (id, thread) = workspace.read_with(cx, |w, _| (w.active.clone().unwrap(), w.active_thread().unwrap()));
-        for running in [false, true, false] {
+        for (running, switch_project) in [(false, false), (true, false), (true, true), (false, false)] {
+            if switch_project {
+                let other = root.with_file_name("other-project");
+                std::fs::create_dir_all(&other).unwrap();
+                workspace.update_in(cx, |w, window, cx| w.add_project(&other, window, cx));
+                workspace.read_with(cx, |w, _| assert_ne!(w.active.as_ref(), Some(&id)));
+            }
             thread.update(cx, |t, cx| {
                 t.status = if running { super::Status::Running } else { super::Status::Idle };
                 cx.notify();
@@ -5950,6 +6019,34 @@ mod tests {
                 assert_eq!(window.try_find(SharedString::from(format!("thread-{id}"))).is_some(), running);
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn unread_completion_shares_checkout_until_opened(cx: &mut TestAppContext) {
+        let (window, workspace, _, root) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (first, view) = workspace.read_with(cx, |w, _| (w.active.clone().unwrap(), w.active_thread().unwrap()));
+        let other = root.with_file_name("other-project");
+        std::fs::create_dir_all(&other).unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.window_active = true;
+            w.add_project(&other, window, cx);
+        });
+        view.update(cx, |_, cx| {
+            cx.emit(crate::thread::ThreadNeedsYou { kind: super::AttentionKind::Finished, detail: "Done".into() })
+        });
+        let checkout = SharedString::from(format!("checkout-{}", root.display()));
+        let session = SharedString::from(format!("thread-{first}"));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(checkout.clone()).is_none());
+            window.click(session.clone(), cx);
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(checkout).is_some());
+            assert!(window.try_find(session).is_none());
+        });
     }
 
     #[gpui_kit::test]
