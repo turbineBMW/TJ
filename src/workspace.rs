@@ -95,8 +95,8 @@ gpui_kit::actions!(
         ToggleStatus,
         NextProject,
         PreviousProject,
-        NextThread,
-        PreviousThread,
+        NextCheckout,
+        PreviousCheckout,
         AddProject,
         NewThread,
         OpenSwitcher,
@@ -219,6 +219,8 @@ pub struct Workspace {
     /// Per project: its uncommitted changes, kept fresh.
     changes: HashMap<String, Entity<ProjectChanges>>,
     checkouts: HashMap<PathBuf, Vec<Checkout>>,
+    /// Most recently visited checkout last, independent of sidebar order and Git discovery.
+    visited_checkouts: Vec<PathBuf>,
     dirty_checking: bool,
     /// Each project's last check, which sets when its next one is due.
     dirty_checked: HashMap<String, DirtyChecked>,
@@ -354,6 +356,7 @@ impl Workspace {
             problem,
             changes: HashMap::new(),
             checkouts: HashMap::new(),
+            visited_checkouts: Vec::new(),
             dirty_checking: false,
             dirty_checked: HashMap::new(),
             dirty_nudged: HashSet::new(),
@@ -1019,8 +1022,7 @@ impl Workspace {
     pub(crate) fn open_thread(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.ensure_thread(thread_id, window, cx) else { return };
         let Some(project_id) = self.state.thread(thread_id).map(|(p, _)| p.id.clone()) else { return };
-        self.active = Some(thread_id.to_string());
-        self.state.selected_thread = self.active.clone();
+        self.select_thread(&project_id, thread_id);
         self.mark_seen(thread_id);
         let start = Some((thread_id.to_string(), view.clone()));
         if let Some(panes) = self.project_panes(&project_id, start, window, cx) {
@@ -1528,19 +1530,6 @@ impl Workspace {
     }
 
     // ---------- history ----------
-
-    /// A thread keyboard navigation keeps reachable beyond the five most recent: the open one, one being renamed,
-    /// one working or waiting for the user, and one not looked at since it asked something or
-    /// finished, so none of those is lost in the history.
-    fn pinned(&self, meta: &store::ThreadMeta, cx: &App) -> bool {
-        self.active.as_deref() == Some(meta.id.as_str())
-            || self
-                .renaming
-                .as_ref()
-                .is_some_and(|(target, _)| matches!(target, RenameTarget::Thread(id) if *id == meta.id))
-            || self.threads.get(&meta.id).is_some_and(|t| t.read(cx).status != Status::Idle)
-            || meta.unseen.is_some()
-    }
 
     /// The project's threads beyond the five recent sessions, last touched first. Only their saved
     /// details: a thread's conversation is read when it's opened.
@@ -2639,8 +2628,7 @@ impl Workspace {
             .and_then(|a| a.read(cx).thread_id().map(str::to_string))
             .filter(|id| self.state.thread(id).is_some());
         if let (Some(thread_id), Some(panes)) = (last_shown, self.panes.get(project_id).cloned()) {
-            self.active = Some(thread_id);
-            self.state.selected_thread = self.active.clone();
+            self.select_thread(project_id, &thread_id);
             self.save();
             panes.update(cx, |p, cx| p.focus_active(window, cx));
             // Coming back to it by keyboard is looking at it, as a click on its row is.
@@ -2655,47 +2643,62 @@ impl Workspace {
         }
     }
 
-    /// Show the next (`step` 1) or previous (-1) project in the sidebar's order, wrapping round.
+    fn select_thread(&mut self, project_id: &str, thread: &str) {
+        self.active = Some(thread.to_owned());
+        self.state.selected_thread = self.active.clone();
+        if let Some(project) = self.state.project(project_id)
+            && self.visited_checkouts.last() != Some(&project.path)
+        {
+            self.visited_checkouts.retain(|path| path != &project.path);
+            self.visited_checkouts.push(project.path.clone());
+        }
+    }
+
+    /// Move by sidebar header, returning to the checkout last used in that repository.
     fn step_project(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.state.projects.len() as isize;
-        if count == 0 {
+        let groups = self.sidebar_groups();
+        if groups.is_empty() {
             return;
         }
         let current = self
             .active_project()
-            .and_then(|p| self.state.projects.iter().position(|q| q.id == p.id))
-            .map(|ix| ix as isize);
-        let next = match current {
-            Some(ix) => (ix + step).rem_euclid(count),
-            None => 0,
-        };
-        let id = self.state.projects[next as usize].id.clone();
+            .and_then(|p| groups.iter().position(|(_, trees)| trees.iter().any(|tree| tree.path == p.path)));
+        let next = current.map_or(0, |i| (i as isize + step).rem_euclid(groups.len() as isize) as usize);
+        if current == Some(next) {
+            return;
+        }
+        let (header, trees) = &groups[next];
+        let id = self
+            .visited_checkouts
+            .iter()
+            .rev()
+            .filter(|path| trees.iter().any(|tree| tree.path == **path))
+            .find_map(|path| self.state.projects.iter().find(|p| p.path == *path))
+            .unwrap_or(header)
+            .id
+            .clone();
         self.open_project(&id, window, cx);
     }
 
-    /// Show the next (`step` 1) or previous (-1) thread in keyboard navigation for the active
-    /// project, wrapping round.
-    fn step_thread(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_checkout(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.state.projects.iter().find(|p| p.path == path).map(|p| p.id.clone()) {
+            self.open_project(&id, window, cx);
+        } else if path.is_dir() {
+            self.add_project(path, window, cx);
+        }
+    }
+
+    /// Follow checkout rows even when a running session temporarily occupies one.
+    fn step_checkout(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.active_project() else { return };
-        let (mut shown, older) = store::recent_threads(&project.threads, None);
-        shown.extend(older.into_iter().filter(|t| self.pinned(t, cx)));
-        let count = shown.len() as isize;
-        if count == 0 {
+        for (_, trees) in self.sidebar_groups() {
+            let Some(i) = trees.iter().position(|tree| tree.path == project.path) else { continue };
+            if trees.len() > 1 {
+                let next = (i as isize + step).rem_euclid(trees.len() as isize) as usize;
+                self.open_checkout(&trees[next].path, window, cx);
+            }
             return;
         }
-        let current = self.active.as_deref().and_then(|id| shown.iter().position(|t| t.id == id)).map(|ix| ix as isize);
-        let next = match current {
-            Some(ix) => (ix + step).rem_euclid(count),
-            None if step >= 0 => 0,
-            None => count - 1,
-        };
-        let id = shown[next as usize].id.clone();
-        if self.active.as_deref() == Some(id.as_str()) {
-            return;
-        }
-        let project_id = project.id.clone();
-        self.scroll_to_project(&project_id);
-        self.open_thread(&id, window, cx);
     }
 
     /// A new thread in the project on show: its start screen, with the prompt box focused.
@@ -3151,8 +3154,7 @@ impl Workspace {
                     this.save();
                 }
                 PaneEvent::ThreadFocused(thread) => {
-                    this.active = Some(thread.clone());
-                    this.state.selected_thread = this.active.clone();
+                    this.select_thread(&id, thread);
                     this.mark_shown_seen(cx);
                     this.sync_github_polling(cx);
                     this.save();
@@ -3519,12 +3521,7 @@ impl Workspace {
                             gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(id) = this.state.projects.iter().find(|p| p.path == path).map(|p| p.id.clone())
-                            {
-                                this.open_project(&id, window, cx);
-                            } else if path.is_dir() {
-                                this.add_project(&path, window, cx);
-                            }
+                            this.open_checkout(&path, window, cx);
                         }));
                     open.push(row.into_any_element());
                 }
@@ -4229,8 +4226,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleStatus, window, cx| this.toggle_status(window, cx)))
             .on_action(cx.listener(|this, _: &NextProject, window, cx| this.step_project(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousProject, window, cx| this.step_project(-1, window, cx)))
-            .on_action(cx.listener(|this, _: &NextThread, window, cx| this.step_thread(1, window, cx)))
-            .on_action(cx.listener(|this, _: &PreviousThread, window, cx| this.step_thread(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &NextCheckout, window, cx| this.step_checkout(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousCheckout, window, cx| this.step_checkout(-1, window, cx)))
             .on_action(cx.listener(|this, _: &AddProject, window, cx| this.add_project_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| this.new_thread_here(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| this.open_switcher(window, cx)))
@@ -6156,74 +6153,57 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn ctrl_alt_j_and_k_cycle_recent_threads_in_the_active_project(cx: &mut TestAppContext) {
-        let (window, workspace, _, _) = open_quiet(cx);
+    fn checkout_keys_follow_sidebar_rows_and_project_keys_skip_sibling_worktrees(cx: &mut TestAppContext) {
+        let (window, workspace, _, root) = open_quiet(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         let (first, second) = two_projects(&workspace, cx);
-        // Add a thread in the second project so we verify cycling never crosses projects.
-        workspace.update(cx, |w, _| {
-            w.state.new_thread(&second);
+        let original = workspace.update(cx, |w, _| {
+            w.state.new_thread(&first);
+            w.active.clone()
         });
-        // Add enough threads to push the oldest past RECENT_THREADS (5) into history, plus one archived.
-        let (shown_ids, archived_id, history_id, pinned_history_id) = workspace.update(cx, |w, _| {
-            let oldest = w.state.project(&first).unwrap().threads[0].id.clone();
-            let pinned_old = w.state.new_thread(&first).unwrap();
-            let archived = w.state.new_thread(&first).unwrap();
-            w.state.thread_mut(&archived).unwrap().archived = true;
-            for _ in 0..crate::store::RECENT_THREADS {
-                w.state.new_thread(&first);
-            }
-            // Mark the older thread unseen so keyboard navigation includes it after the first five.
-            w.state.thread_mut(&pinned_old).unwrap().unseen = Some(crate::attention::Attention {
-                kind: crate::attention::AttentionKind::Finished,
-                detail: String::new(),
-                at: 0,
-            });
-            let shown: Vec<String> = w
-                .state
-                .project(&first)
-                .unwrap()
-                .threads
-                .iter()
-                .filter(|t| !t.archived)
-                .take(crate::store::RECENT_THREADS)
-                .map(|t| t.id.clone())
-                .collect();
-            (shown, archived, oldest, pinned_old)
-        });
-        workspace.update_in(cx, |w, window, cx| w.open_thread(&shown_ids[0], window, cx));
         cx.update(|window, cx| window.render_frame(cx));
-
-        // Sidebar order: the 5 newest unarchived threads, then the pinned unseen thread.
-        let mut expected = shown_ids.clone();
-        expected.push(pinned_history_id.clone());
-        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(expected[0].clone()));
-
-        for id in &expected[1..] {
-            cx.simulate_keystrokes("ctrl-alt-j");
-            cx.update(|window, cx| window.render_frame(cx));
-            assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(id.clone()));
-            assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "stays in the same project");
-        }
-        // Opening the pinned unseen thread cleared its unseen mark; wrapping forward goes back to the top.
-        assert_eq!(
-            workspace.read_with(cx, |w, _| w.state.thread(&pinned_history_id).unwrap().1.unseen.clone()),
-            None,
-            "cycling onto a thread marks it seen"
-        );
         cx.simulate_keystrokes("ctrl-alt-j");
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(shown_ids[0].clone()));
-        assert_ne!(workspace.read_with(cx, |w, _| w.active.as_deref().map(str::to_string)), Some(archived_id));
-        assert_ne!(workspace.read_with(cx, |w, _| w.active.as_deref().map(str::to_string)), Some(history_id));
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), original);
 
-        // Now that the older thread is seen and no longer active, it's back in history, so K wraps to shown_ids[4].
-        cx.simulate_keystrokes("ctrl-alt-k");
+        let a = root.with_file_name("a");
+        let b = root.with_file_name("b");
+        for path in [&a, &b] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        workspace.update(cx, |w, _| {
+            // Keep the fixture stable when opening a previously unknown worktree.
+            w.dirty_checking = true;
+            let trees = [&root, &b, &a]
+                .into_iter()
+                .map(|path| super::Checkout {
+                    path: path.clone(),
+                    branch: Some("topic".into()),
+                    status: super::CheckoutStatus::Clean,
+                })
+                .collect();
+            w.checkouts.insert(root.clone(), trees);
+        });
+        for (key, expected) in [
+            ("ctrl-alt-j", &b),
+            ("ctrl-alt-j", &a),
+            ("ctrl-alt-j", &root),
+            ("ctrl-alt-l", &root),
+            ("ctrl-alt-k", &a),
+            ("ctrl-alt-k", &b),
+        ] {
+            cx.simulate_keystrokes(key);
+            cx.update(|window, cx| window.render_frame(cx));
+            workspace.read_with(cx, |w, _| assert_eq!(&w.active_project().unwrap().path, expected));
+        }
+        let linked = workspace.read_with(cx, |w, _| w.active.clone());
+        cx.simulate_keystrokes("ctrl-alt-n");
         cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(shown_ids[4].clone()));
-        cx.simulate_keystrokes("ctrl-alt-k");
+        assert_eq!(shown_project(&workspace, cx), Some(second));
+        cx.simulate_keystrokes("ctrl-alt-p");
         cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(shown_ids[3].clone()));
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), linked);
+        cx.simulate_keystrokes("ctrl-alt-k");
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), original);
     }
 
     #[gpui_kit::test]

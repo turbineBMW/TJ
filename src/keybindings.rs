@@ -67,14 +67,22 @@ const THREAD: &str = thread::CONTEXT;
 pub static COMMANDS: &[Command] = &[
     command!("next_project", "Next project", Projects, WS, ["ctrl-alt-n"], workspace::NextProject),
     command!("previous_project", "Previous project", Projects, WS, ["ctrl-alt-p"], workspace::PreviousProject),
-    command!("next_thread", "Next thread in this project", Projects, WS, ["ctrl-alt-j"], workspace::NextThread),
+    // Keep the original settings IDs so custom shortcuts carry over.
+    command!(
+        "next_thread",
+        "Next branch or worktree in this project",
+        Projects,
+        WS,
+        ["ctrl-alt-j"],
+        workspace::NextCheckout
+    ),
     command!(
         "previous_thread",
-        "Previous thread in this project",
+        "Previous branch or worktree in this project",
         Projects,
         WS,
         ["ctrl-alt-k"],
-        workspace::PreviousThread
+        workspace::PreviousCheckout
     ),
     command!("add_project", "Add project", Projects, WS, ["ctrl-shift-p"], workspace::AddProject),
     command!("new_thread", "New thread in this project", Projects, WS, ["ctrl-shift-o"], workspace::NewThread),
