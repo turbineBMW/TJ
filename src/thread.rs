@@ -245,6 +245,8 @@ pub enum ThreadAction {
     OpenAccounts,
     /// Open a terminal with this command on its command line, not run (a reply's code block).
     RunInTerminal(String),
+    /// Pick another of the project's sessions to show (`/resume`).
+    Resume,
 }
 
 impl EventEmitter<ThreadAction> for ThreadView {}
@@ -1482,6 +1484,15 @@ impl ThreadView {
             cx.notify();
             return;
         }
+        // TJ's own commands never reach the agent; anything quoted or attached stays for later.
+        if typed.eq_ignore_ascii_case("/resume") {
+            self.mention = None;
+            self.command_picker = None;
+            self.prompt.update(cx, |p, cx| p.set_value("", window, cx));
+            cx.emit(ThreadAction::Resume);
+            cx.notify();
+            return;
+        }
         let mut parts: Vec<String> = self.quotes.drain(..).map(|quote| quote.text).collect();
         parts.extend((!typed.is_empty()).then_some(typed));
         let text = parts.join("\n\n");
@@ -1730,6 +1741,16 @@ impl ThreadView {
         if self.session_commands.is_empty() { &self.menus.commands } else { &self.session_commands }
     }
 
+    /// The commands TJ runs itself, listed before the agent's and in place of any it has by the
+    /// same name.
+    fn local_commands() -> Vec<crate::agent::SlashCommand> {
+        vec![crate::agent::SlashCommand {
+            name: "resume".into(),
+            description: "Switch to another session in this project".into(),
+            argument_hint: String::new(),
+        }]
+    }
+
     /// Open, update or close the `/command` picker after the prompt text changed.
     fn update_command_picker(&mut self, cx: &mut Context<Self>) {
         let query = {
@@ -1743,7 +1764,15 @@ impl ThreadView {
             return;
         };
         // Typing re-ranks the list, so the highlight goes back to the best match.
-        let matches = crate::composer::rank_commands(self.commands(), &query, COMMANDS_SHOWN);
+        let mut commands = Self::local_commands();
+        let agent: Vec<_> = self
+            .commands()
+            .iter()
+            .filter(|c| !commands.iter().any(|l| l.name.eq_ignore_ascii_case(&c.name)))
+            .cloned()
+            .collect();
+        commands.extend(agent);
+        let matches = crate::composer::rank_commands(&commands, &query, COMMANDS_SHOWN);
         self.command_picker = Some(CommandPicker { matches, selected: 0, query });
         cx.notify();
     }
@@ -2265,7 +2294,7 @@ impl ThreadView {
         let theme = cx.theme();
         let (popover, border, muted, selected_bg) = (theme.popover, theme.border, theme.muted_foreground, theme.accent);
         let mono = theme.mono_font_family.clone();
-        let empty = match self.commands().is_empty() {
+        let empty = match self.commands().is_empty() && picker.matches.is_empty() {
             true => Some(format!(
                 "{} hasn't listed its commands yet. They show once it has started.",
                 self.agent_kind.label()
@@ -6713,6 +6742,31 @@ mod tests {
             calls(&thread, cx).contains(&ScriptedCall::Prompt("/context".into())),
             "sent as typed, for Claude to run"
         );
+    }
+
+    #[gpui_kit::test]
+    fn resume_is_tjs_own_command_and_never_reaches_the_agent(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        // Listed before the agent's, in place of any it has by the same name.
+        let mut agent = commands();
+        agent.push(crate::agent::SlashCommand {
+            name: "resume".into(),
+            description: "The agent's own".into(),
+            argument_hint: String::new(),
+        });
+        thread.update(cx, |t, _| t.menus.commands = agent);
+        type_into_prompt(&thread, "/re", cx);
+        let picked = thread.read_with(cx, |t, _| t.command_picker.as_ref().map(|p| p.matches.clone()));
+        let picked = picked.unwrap();
+        assert_eq!(picked.iter().filter(|c| c.name == "resume").count(), 1);
+        assert_ne!(picked[0].description, "The agent's own");
+
+        type_into_prompt(&thread, "sume", cx);
+        cx.simulate_keystrokes("enter");
+        assert!(!calls(&thread, cx).iter().any(|c| matches!(c, ScriptedCall::Prompt(_))), "not sent");
+        assert_eq!(prompt_text(&thread, cx), "");
+        assert!(thread.read_with(cx, |t, _| t.is_fresh()));
     }
 
     #[gpui_kit::test]

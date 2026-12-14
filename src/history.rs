@@ -1,6 +1,9 @@
 //! A project's history: the threads past the five on the start screen, last touched first, in a
 //! dialog with a filter. Only their saved titles and dates are held; a thread's conversation
 //! is read from disk when it's opened from here.
+//!
+//! `/resume` opens the same dialog over every session but the one it was typed in. Up and Down
+//! move through the list, Enter opens the row picked.
 
 use std::rc::Rc;
 
@@ -8,7 +11,7 @@ use chrono::{DateTime, Datelike as _, TimeZone};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, WindowExt as _,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, MoveDown, MoveUp},
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
@@ -23,7 +26,12 @@ const MARK_SIZE: f32 = 14.;
 pub struct HistoryView {
     workspace: WeakEntity<Workspace>,
     project_id: String,
+    /// Every session but the one shown (`/resume`), not just those past the start screen's.
+    all: bool,
     filter: Entity<InputState>,
+    /// The row picked, in the filtered list.
+    selected: usize,
+    scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -31,27 +39,38 @@ impl HistoryView {
     pub fn new(
         workspace: WeakEntity<Workspace>,
         project_id: String,
+        all: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by title"));
-        let mut subscriptions = vec![cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, window, cx| {
-            match event {
-                InputEvent::Change => cx.notify(),
-                // Enter opens the first match.
+        let mut subscriptions =
+            vec![cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.selected = 0;
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
                 InputEvent::PressEnter { .. } => {
-                    if let Some(first) = this.entries(cx).first() {
-                        open(&this.workspace, &first.id, window, cx);
+                    if let Some(picked) = this.entries(cx).get(this.selected) {
+                        open(&this.workspace, &picked.id, window, cx);
                     }
                 }
                 _ => {}
-            }
-        })];
+            })];
         // Keep up with the workspace: a thread renamed, archived or brought back to recent sessions.
         if let Some(workspace) = workspace.upgrade() {
             subscriptions.push(cx.observe(&workspace, |_, _, cx| cx.notify()));
         }
-        Self { workspace, project_id, filter, _subscriptions: subscriptions }
+        Self {
+            workspace,
+            project_id,
+            all,
+            filter,
+            selected: 0,
+            scroll: UniformListScrollHandle::new(),
+            _subscriptions: subscriptions,
+        }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -65,13 +84,23 @@ impl HistoryView {
         let words: Vec<&str> = query.split_whitespace().collect();
         workspace
             .read(cx)
-            .history(&self.project_id, cx)
+            .history(&self.project_id, self.all)
             .into_iter()
             .filter(|t| {
                 let title = t.title.as_deref().unwrap_or("New thread").to_lowercase();
                 words.iter().all(|w| title.contains(w))
             })
             .collect()
+    }
+
+    fn move_selection(&mut self, step: isize, cx: &mut Context<Self>) {
+        let count = self.entries(cx).len();
+        if count == 0 {
+            return;
+        }
+        self.selected = (self.selected as isize + step).rem_euclid(count as isize) as usize;
+        self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        cx.notify();
     }
 }
 
@@ -84,8 +113,11 @@ fn open(workspace: &WeakEntity<Workspace>, thread_id: &str, window: &mut Window,
 impl Render for HistoryView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entries = Rc::new(self.entries(cx));
+        self.selected = self.selected.min(entries.len().saturating_sub(1));
+        let selected = self.selected;
         let theme = cx.theme();
-        let (fg, muted, hover) = (theme.foreground, theme.muted_foreground, theme.accent);
+        let (fg, muted, hover, picked) =
+            (theme.foreground, theme.muted_foreground, theme.accent.opacity(0.5), theme.accent);
         let now = chrono::Local::now();
         let height = (entries.len() as f32 * ROW_HEIGHT).min(MAX_LIST_HEIGHT);
         let workspace = self.workspace.clone();
@@ -105,6 +137,7 @@ impl Render for HistoryView {
                             .gap_2()
                             .rounded_md()
                             .cursor_pointer()
+                            .when(ix == selected, |el| el.bg(picked))
                             .hover(|el| el.bg(hover))
                             .on_click(move |_, window, cx| open(&workspace, &id, window, cx))
                             .child(
@@ -134,16 +167,37 @@ impl Render for HistoryView {
                     })
                     .collect()
             })
+            .track_scroll(&self.scroll)
             .h(px(height))
         };
+        let empty = if self.all && self.filter.read(cx).value().trim().is_empty() {
+            "No other sessions in this project."
+        } else {
+            "No threads match."
+        };
 
-        v_flex().gap_3().child(Input::new(&self.filter).small().cleanable(true)).map(|el| {
-            if entries.is_empty() {
-                el.child(div().py_4().text_sm().text_color(muted).text_center().child("No threads match."))
-            } else {
-                el.child(list)
-            }
-        })
+        v_flex()
+            .gap_3()
+            // The filter keeps the keyboard; Up and Down move through the list instead of its text.
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                this.move_selection(-1, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                this.move_selection(1, cx);
+                cx.stop_propagation();
+            }))
+            .child(Input::new(&self.filter).small().cleanable(true))
+            .map(|el| {
+                if entries.is_empty() {
+                    el.child(div().py_4().text_sm().text_color(muted).text_center().child(empty))
+                } else {
+                    el.child(list)
+                }
+            })
+            .when(self.all, |el| {
+                el.child(div().text_xs().text_color(muted).child("↑↓ move · Enter opens · Esc closes"))
+            })
     }
 }
 
