@@ -108,6 +108,18 @@ impl Usage {
         cx.set_global(Usage { saved, file: Some(file), refreshing: HashSet::new() });
     }
 
+    /// A prior launcher may have saved another account's limits under this id.
+    pub fn discard_mismatched_plan(cx: &mut App, account: &str, plan: &str) {
+        if Self::get(cx, account)
+            .and_then(|u| u.plan.as_deref())
+            .is_some_and(|cached| !cached.eq_ignore_ascii_case(plan))
+        {
+            let usage = cx.default_global::<Usage>();
+            usage.saved.accounts.remove(account);
+            usage.save();
+        }
+    }
+
     pub fn get<'a>(cx: &'a App, account: &str) -> Option<&'a AccountUsage> {
         cx.try_global::<Usage>()?.saved.accounts.get(account)
     }
@@ -330,6 +342,19 @@ mod tests {
 
         usage.replace(Vec::new());
         assert!(usage.windows.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn wrong_plan_is_discarded_only_for_the_affected_account(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            for id in ["personal", "work"] {
+                Usage::update(cx, id, |u| u.plan = Some("enterprise".into()));
+            }
+            Usage::discard_mismatched_plan(cx, "personal", "max");
+            Usage::discard_mismatched_plan(cx, "work", "enterprise");
+            assert!(Usage::get(cx, "personal").is_none());
+            assert!(Usage::get(cx, "work").is_some());
+        });
     }
 
     #[test]

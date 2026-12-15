@@ -158,7 +158,10 @@ pub struct ClaudeSession {
 impl ClaudeSession {
     /// Start `claude` and return the session plus the channel its events arrive on.
     pub fn spawn(options: &SessionOptions) -> anyhow::Result<(Self, smol::channel::Receiver<AgentEvent>)> {
-        let binary = options.binary.clone().unwrap_or_else(|| "claude".into());
+        let binary = match &options.binary {
+            Some(path) => path.clone(),
+            None => claude_binary()?,
+        };
         let mut command = Command::new(&binary);
         command
             .args(options.args())
@@ -399,6 +402,44 @@ fn parse_usage_response(response: &Value) -> anyhow::Result<UsageSnapshot> {
     })
 }
 
+/// Omarchy's mise launcher runs `mise x claude` in the checkout. A parent
+/// mise.toml can then replace even an explicit CLAUDE_CONFIG_DIR. Resolve
+/// the installed CLI outside the checkout and keep the real session cwd.
+pub(crate) fn claude_binary() -> anyhow::Result<PathBuf> {
+    let home = crate::store::home_dir();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if !uses_mise_launcher(std::env::split_paths(&path)) {
+        return Ok("claude".into());
+    }
+    let output = Command::new("mise")
+        .args(["which", "claude"])
+        .current_dir(home)
+        .output()
+        .context("could not resolve the installed Claude CLI with mise")?;
+    let binary = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
+    anyhow::ensure!(
+        output.status.success() && binary.is_absolute() && binary.is_file(),
+        "Could not locate Claude with mise. Refusing to let project settings select the Claude account."
+    );
+    Ok(binary)
+}
+
+fn uses_mise_launcher(paths: impl Iterator<Item = PathBuf>) -> bool {
+    let Some(dir) =
+        paths.filter(|dir| !dir.ends_with("omarchy/agent-accounts/bin")).find(|dir| dir.join("claude").is_file())
+    else {
+        return false;
+    };
+    if dir.ends_with("mise/shims") {
+        return true;
+    }
+    let mut buf = [0; 1024];
+    let Ok(mut file) = std::fs::File::open(dir.join("claude")) else { return false };
+    let Ok(len) = file.read(&mut buf) else { return false };
+    let script = String::from_utf8_lossy(&buf[..len]);
+    script.starts_with("#!") && script.contains("mise x ") && script.contains("claude")
+}
+
 /// Pin the current physical login directory, including an implicit ~/.claude.
 fn apply_config_dir(command: &mut Command, config_dir: Option<&Path>) -> Option<PathBuf> {
     let dir = crate::accounts::claude_home(config_dir, &crate::store::home_dir());
@@ -452,7 +493,7 @@ fn probe(binary: &Path, config: Option<&Path>, cwd: &Path, usage: bool) -> anyho
 }
 
 fn probe_once(binary: &Path, config: Option<&Path>, cwd: &Path, usage: bool) -> anyhow::Result<Value> {
-    let mut command = Command::new(binary);
+    let mut command = Command::new(if binary == Path::new("claude") { claude_binary()? } else { binary.to_owned() });
     command
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
         .args(["--settings", r#"{"disableAllHooks":true}"#])
@@ -1116,7 +1157,7 @@ pub fn oneshot(
 ) -> anyhow::Result<Value> {
     let lock = background_lock(config_dir);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut command = Command::new("claude");
+    let mut command = Command::new(claude_binary()?);
     command
         .args(["-p", "--model", model, "--output-format", "json", "--tools", "", "--no-session-persistence"])
         .args(["--strict-mcp-config", "--system-prompt", system_prompt])
@@ -1615,6 +1656,20 @@ echo done >> calls
         let home = apply_config_dir(&mut cmd, None);
         assert!(cmd.get_envs().any(|(k, v)| k == "OMARCHY_AGENT_CLAUDE_HOME"
             && v == Some(home.as_deref().unwrap_or(Path::new("")).as_os_str())));
+    }
+
+    #[test]
+    fn detect_mise_launchers_behind_omarchy_but_respect_custom_clis() {
+        let temp = tempfile::tempdir().unwrap();
+        let dispatcher = temp.path().join("omarchy/agent-accounts/bin");
+        std::fs::create_dir_all(&dispatcher).unwrap();
+        std::fs::write(dispatcher.join("claude"), "#!/bin/bash\nexec omarchy-agent-account-exec claude").unwrap();
+        let paths = [dispatcher, temp.path().to_owned()];
+        let cli = temp.path().join("claude");
+        std::fs::write(&cli, "#!/bin/bash\nexec mise x \"claude\" -- \"claude\"").unwrap();
+        assert!(uses_mise_launcher(paths.iter().cloned()));
+        std::fs::write(&cli, "#!/bin/bash\nexec /usr/bin/claude").unwrap();
+        assert!(!uses_mise_launcher(paths.into_iter()));
     }
 
     #[test]
