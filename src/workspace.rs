@@ -330,6 +330,11 @@ impl Workspace {
         }
         // The last usage and context windows heard, so the status column has numbers at once.
         crate::usage::Usage::load(cx, paths.usage_file());
+        for account in &accounts.accounts {
+            if let Some(plan) = account.expected.as_ref().and_then(|id| id.plan.as_deref()) {
+                crate::usage::Usage::discard_mismatched_plan(cx, &account.id, plan);
+            }
+        }
 
         let notes = cx.new(|cx| NotesStore::new(&paths.data_dir, cx));
         // The sidebar's note counts follow the files.
@@ -2137,10 +2142,12 @@ impl Workspace {
             Some(dir) => format!("CLAUDE_CONFIG_DIR={}", shell_quote(&dir.display().to_string())),
             None => "env -u CLAUDE_CONFIG_DIR OMARCHY_AGENT_CLAUDE_HOME=".to_string(),
         };
+        let binary = crate::agent::claude::claude_binary().map_err(|err| err.to_string())?;
+        let binary = shell_quote(&binary.to_string_lossy());
         let command = if logout_first {
-            format!("{prefix} claude auth logout; {prefix} claude auth login")
+            format!("{prefix} {binary} auth logout; {prefix} {binary} auth login")
         } else {
-            format!("{prefix} claude auth login")
+            format!("{prefix} {binary} auth login")
         };
         self.send_terminal_command(&command, window, cx)
     }
@@ -3288,7 +3295,7 @@ impl Workspace {
         let running = status == Status::Running;
         let phase = if running {
             crate::working::phase(window, cx, false)
-        } else if checkout.is_some() && unseen == Some(AttentionKind::Finished) {
+        } else if checkout.is_some() && unseen.is_some() {
             crate::working::sidebar_phase(window, cx)
         } else {
             0
@@ -3307,8 +3314,10 @@ impl Workspace {
             let tip = format!("{branch} · {title}\n{}", display_path(&tree.path, &self.home));
             (icon, branch, tip)
         });
+        let alert = unseen.map(|kind| kind.title(meta.agent.label()));
         let text = match &entry {
             Some((_, branch, _)) if crate::working::show_checkout(phase) => branch.as_str(),
+            Some(_) => alert.as_deref().unwrap_or(title),
             _ => title,
         };
         let label = div()
@@ -3531,17 +3540,20 @@ impl Workspace {
                 if selected && let Some(p) = known {
                     project_id = p.id.clone();
                 }
-                // Prefer the focused session, then a running session, then an unread completion.
+                // Give unseen requests the branch row, even if another session is running.
                 let combined = known.and_then(|p| {
                     let status = |t: &store::ThreadMeta| self.threads.get(&t.id).map(|v| v.read(cx).status);
                     let mut sessions = p.threads.iter().filter(|t| !t.archived);
                     sessions
                         .clone()
-                        .find(|t| self.active.as_ref() == Some(&t.id) && status(t).is_some_and(|s| s != Status::Idle))
-                        .or_else(|| sessions.clone().find(|t| status(t) == Some(Status::Running)))
+                        .find(|t| t.unseen.as_ref().is_some_and(|a| a.kind.is_waiting()))
+                        .or_else(|| sessions.clone().find(|t| t.unseen.is_some()))
                         .or_else(|| {
-                            sessions.find(|t| t.unseen.as_ref().is_some_and(|a| a.kind == AttentionKind::Finished))
+                            sessions.clone().find(|t| {
+                                self.active.as_ref() == Some(&t.id) && status(t).is_some_and(|s| s != Status::Idle)
+                            })
                         })
+                        .or_else(|| sessions.find(|t| status(t) == Some(Status::Running)))
                 });
                 if let Some(t) = combined {
                     open.push(self.thread_row(t, Some((tree, &project.path)), hover_bg, window, cx));
@@ -3588,9 +3600,10 @@ impl Workspace {
                     for t in &p.threads {
                         if !t.archived
                             && combined.is_none_or(|session| session.id != t.id)
-                            && (t.unseen.is_some()
-                                || self.threads.get(&t.id).is_some_and(|v| v.read(cx).status != Status::Idle)
-                                || matches!(&renaming, Some((RenameTarget::Thread(id), _)) if id == &t.id))
+                            // Additional alerts take the branch row as earlier ones are seen.
+                            && (matches!(&renaming, Some((RenameTarget::Thread(id), _)) if id == &t.id)
+                                || (t.unseen.is_none()
+                                    && self.threads.get(&t.id).is_some_and(|v| v.read(cx).status != Status::Idle)))
                         {
                             open.push(self.thread_row(t, None, hover_bg, window, cx));
                         }
@@ -6079,7 +6092,41 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_question_and_completion_on_one_branch_share_one_row(cx: &mut TestAppContext) {
+        let (window, workspace, _, root) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (_, first, second) = two_threads(&workspace, cx);
+        let other = root.with_file_name("other-project");
+        std::fs::create_dir_all(&other).unwrap();
+        workspace.update_in(cx, |w, window, cx| {
+            w.add_project(&other, window, cx);
+            for (id, kind) in [(&first, super::AttentionKind::Question), (&second, super::AttentionKind::Finished)] {
+                w.needs_you(id, &crate::thread::ThreadNeedsYou { kind, detail: String::new() }, cx);
+            }
+            w.window_active = true;
+        });
+        let question = SharedString::from(format!("thread-{first}"));
+        let completion = SharedString::from(format!("thread-{second}"));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.within("sidebar").try_find(completion.clone()).is_none());
+            window.within("sidebar").click(question, cx);
+            window.render_frame(cx);
+            assert!(window.within("sidebar").try_find(completion).is_some());
+        });
+    }
+
+    #[gpui_kit::test]
     fn unread_completion_shares_checkout_until_opened(cx: &mut TestAppContext) {
+        check_unseen_checkout(cx, super::AttentionKind::Finished);
+    }
+
+    #[gpui_kit::test]
+    fn unread_question_shares_checkout_until_opened(cx: &mut TestAppContext) {
+        check_unseen_checkout(cx, super::AttentionKind::Question);
+    }
+
+    fn check_unseen_checkout(cx: &mut TestAppContext, kind: super::AttentionKind) {
         let (window, workspace, _, root) = open_quiet(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         let (first, view) = workspace.read_with(cx, |w, _| (w.active.clone().unwrap(), w.active_thread().unwrap()));
@@ -6089,9 +6136,7 @@ mod tests {
             w.window_active = true;
             w.add_project(&other, window, cx);
         });
-        view.update(cx, |_, cx| {
-            cx.emit(crate::thread::ThreadNeedsYou { kind: super::AttentionKind::Finished, detail: "Done".into() })
-        });
+        view.update(cx, |_, cx| cx.emit(crate::thread::ThreadNeedsYou { kind, detail: "Alert".into() }));
         let checkout = SharedString::from(format!("checkout-{}", root.display()));
         let session = SharedString::from(format!("thread-{first}"));
         cx.update(|window, cx| {

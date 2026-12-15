@@ -26,6 +26,17 @@ pub enum AttentionKind {
 }
 
 impl AttentionKind {
+    pub fn title(self, agent: &str) -> String {
+        match self {
+            AttentionKind::Question => format!("{agent} has a question"),
+            AttentionKind::Approval => format!("{agent} needs your approval"),
+            AttentionKind::Plan => format!("{agent} has a plan ready"),
+            AttentionKind::Input => format!("{agent} needs your input"),
+            AttentionKind::Finished => format!("{agent} finished"),
+            AttentionKind::Stopped => format!("{agent} stopped"),
+        }
+    }
+
     /// Whether the agent is waiting on the user's answer (a question mark in the sidebar),
     /// rather than done (a check mark) or stopped (a warning).
     pub fn is_waiting(self) -> bool {
@@ -90,14 +101,7 @@ pub fn notification(
     thread: &str,
     attention: &Attention,
 ) -> SystemNotification {
-    let title = match attention.kind {
-        AttentionKind::Question => format!("{agent} has a question"),
-        AttentionKind::Approval => format!("{agent} needs your approval"),
-        AttentionKind::Plan => format!("{agent} has a plan ready"),
-        AttentionKind::Input => format!("{agent} needs your input"),
-        AttentionKind::Finished => format!("{agent} finished"),
-        AttentionKind::Stopped => format!("{agent} stopped"),
-    };
+    let title = attention.kind.title(agent);
     let mut body = format!("{project} · {thread}");
     if !attention.detail.is_empty() {
         body.push('\n');
