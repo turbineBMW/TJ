@@ -1179,6 +1179,66 @@ pub fn oneshot(
     parse_oneshot(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// A plain-text answer for `input`, streamed: each piece of text goes to `on` as it's written.
+/// The login's background lock is held only until the first reply arrives (any token refresh
+/// happens before then), so several answers on one account stream at once. Blocking.
+pub fn stream_text(
+    cwd: &std::path::Path,
+    config_dir: Option<&std::path::Path>,
+    model: &str,
+    system_prompt: &str,
+    input: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    on: &mut dyn FnMut(crate::helper::Progress),
+) -> anyhow::Result<String> {
+    use crate::helper::Progress;
+    let lock = background_lock(config_dir);
+    let mut guard = Some(lock.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut command = Command::new(claude_binary()?);
+    command
+        .args(["-p", "--model", model, "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
+        .args(["--tools", "", "--no-session-persistence", "--strict-mcp-config"])
+        .args(["--settings", r#"{"disableAllHooks":true}"#, "--system-prompt", system_prompt])
+        .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+        .current_dir(cwd);
+    apply_config_dir(&mut command, config_dir);
+    let mut result = None;
+    let mut thinking = false;
+    let (status, errors) = crate::helper::stream_lines(&mut command, input.as_bytes(), cancel, &mut |line| {
+        let Ok(value) = serde_json::from_str::<Value>(line) else { return };
+        match value["type"].as_str() {
+            Some("stream_event") => {
+                guard = None;
+                let delta = &value["event"]["delta"];
+                match delta["type"].as_str() {
+                    Some("text_delta") => on(Progress::Text(delta["text"].as_str().unwrap_or_default().into())),
+                    Some("thinking_delta") if !thinking => {
+                        thinking = true;
+                        on(Progress::Status("Thinking".into()));
+                    }
+                    _ => {}
+                }
+            }
+            Some("result") => {
+                guard = None;
+                result = Some(value);
+            }
+            _ => {}
+        }
+    })?;
+    drop(guard);
+    let Some(result) = result else {
+        let why = errors.lines().rfind(|l| !l.trim().is_empty()).map_or_else(|| status.to_string(), str::to_owned);
+        anyhow::bail!("claude failed: {why}");
+    };
+    let text = result["result"].as_str().unwrap_or_default().trim();
+    if result["is_error"].as_bool() == Some(true) {
+        anyhow::bail!("{}", if text.is_empty() { "the call failed" } else { text });
+    }
+    anyhow::ensure!(!text.is_empty(), "Claude returned no answer");
+    Ok(text.to_owned())
+}
+
 /// The structured answer in `claude -p --output-format json` output.
 pub fn parse_oneshot(output: &str) -> anyhow::Result<Value> {
     let value: Value = serde_json::from_str(output.trim()).context("claude's output was not JSON")?;

@@ -151,6 +151,26 @@ Test hooks:
 - `~/.local/share/tj/state.json`: projects, threads, defaults, and what was open.
 - `~/.local/share/tj/threads/<id>.jsonl`: each thread's transcript.
 
+## Council plans and reviews
+
+Enter `/council-plan` in the composer and describe what to build. For a second opinion on local changes, use `/council-review` with an optional focus. You can put the request after the command or type it in the dialog. Type `@` in either place to add project files.
+
+Click models on the grid (one row per Claude account, then Codex and Antigravity) and click **Run council**. TJ remembers each command's last selection on this machine. Claude models use the named Claude account. Codex and Gemini use the current Codex and Antigravity CLI sign-ins. Each member gets a separate request and uses that account's quota.
+
+- Plans use the request, a project file list capped at about 24 KB, and the `@` files (up to 64 KiB each, 256 KiB in all). Members have no thread history or other file contents.
+- Reviews use one snapshot from the local Changes view, covering staged and unstaged changes against HEAD plus up to 200 non-ignored untracked files of at most 512 KiB each, and any `@` files. Check for sensitive content before running.
+
+Each member gets a tab that shows a spinner while it works, a check when its answer is ready and a cross if it failed. Claude streams its answer as it writes; Codex and Antigravity show what they're doing, then the answer. **Retry** asks a failed member again, and **Stop all** stops the ones still working.
+
+Every ready answer is included; untick **Include this plan** on the ones you don't want. **Continue** asks what the builder should do:
+
+- **Compare, ask, then build** (plans) sums up where the plans agree and differ, asks about each open choice with its recommendation, and implements once you answer. **Verify, then ask** (reviews) recommends which findings to fix and waits.
+- **Build now** or **Verify and fix** goes straight to the work.
+
+Pick this thread or any model for a new thread, then **Send**.
+
+Closing the dialog leaves requests running. Enter the same command without arguments in the same thread to reopen results until you send them or quit TJ. **Edit request** stops the calls and discards the results.
+
 ## Antigravity
 
 When Google's Antigravity CLI (`agy`) is on `PATH` when TJ starts, a thread can run it instead of Claude. Pick **Antigravity** in the agent menu under the prompt box (the one that shows `Claude · <account>`) before the thread's first message. The same menu has **Use Antigravity for new threads in <project>**. A thread keeps the agent it started with.

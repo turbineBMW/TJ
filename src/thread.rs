@@ -228,6 +228,7 @@ impl EventEmitter<ThreadOpenedPrs> for ThreadView {}
 /// Something the composer's menus ask the workspace to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ThreadAction {
+    Council(crate::council::Kind, String),
     SwitchAccount(String),
     /// Run the thread with another agent (only before its first message).
     SwitchAgent(AgentKind),
@@ -1479,6 +1480,14 @@ impl ThreadView {
         if typed.is_empty() && self.attachments.is_empty() && self.quotes.is_empty() {
             return;
         }
+        if let Some((kind, prompt)) = crate::council::parse(&typed) {
+            self.mention = None;
+            self.command_picker = None;
+            self.prompt.update(cx, |p, cx| p.set_value("", window, cx));
+            cx.emit(ThreadAction::Council(kind, prompt.to_owned()));
+            cx.notify();
+            return;
+        }
         if let Some(reason) = self.live_block_reason(cx) {
             // On a fresh thread, keep `is_fresh()` true (the composer card already displays the
             // blocked banner) so the user can still switch this thread to another AI tool.
@@ -1748,11 +1757,15 @@ impl ThreadView {
     /// The commands TJ runs itself, listed before the agent's and in place of any it has by the
     /// same name.
     fn local_commands() -> Vec<crate::agent::SlashCommand> {
-        vec![crate::agent::SlashCommand {
-            name: "resume".into(),
-            description: "Switch to another session in this project".into(),
-            argument_hint: String::new(),
-        }]
+        vec![
+            crate::council::Kind::Plan.command(),
+            crate::council::Kind::Review.command(),
+            crate::agent::SlashCommand {
+                name: "resume".into(),
+                description: "Switch to another session in this project".into(),
+                argument_hint: String::new(),
+            },
+        ]
     }
 
     /// Open, update or close the `/command` picker after the prompt text changed.
@@ -6742,7 +6755,10 @@ mod tests {
         let names = thread.read_with(cx, |t, _| {
             t.command_picker.as_ref().map(|p| p.matches.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
         });
-        assert_eq!(names, Some(vec!["compact".to_string(), "context".to_string()]));
+        assert_eq!(
+            names,
+            Some(vec!["compact".to_string(), "context".to_string(), "council-plan".into(), "council-review".into()])
+        );
 
         cx.simulate_keystrokes("down enter");
         assert_eq!(prompt_text(&thread, cx), "/context ");

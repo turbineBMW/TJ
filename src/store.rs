@@ -545,6 +545,8 @@ pub struct State {
     /// (Antigravity), so a new thread's model menu has them before its first message.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub agent_models: HashMap<AgentKind, Vec<crate::agent::ModelChoice>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub councils: BTreeMap<String, Vec<crate::helper::Choice>>,
     /// Shell commands are local to this machine, never imported from synced project files.
     #[serde(skip)]
     pub commands: BTreeMap<String, crate::delivery::Commands>,
@@ -603,6 +605,8 @@ struct LocalFile {
     reminders: Vec<Reminder>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     agent_models: HashMap<AgentKind, Vec<crate::agent::ModelChoice>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    councils: BTreeMap<String, Vec<crate::helper::Choice>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     commands: BTreeMap<String, crate::delivery::Commands>,
     /// Each project's tabs, by project id.
@@ -905,6 +909,7 @@ impl State {
                 status_choice: legacy.status_choice,
                 reminders: legacy.reminders,
                 agent_models: legacy.agent_models,
+                councils: legacy.councils,
                 commands: BTreeMap::new(),
                 areas: BTreeMap::new(),
             };
@@ -935,6 +940,7 @@ impl State {
         self.status_choice = local.status_choice;
         self.reminders = local.reminders;
         self.agent_models = local.agent_models;
+        self.councils = local.councils;
         self.commands = local.commands;
     }
 
@@ -1137,6 +1143,7 @@ impl State {
             status_choice: self.status_choice,
             reminders: self.reminders.clone(),
             agent_models: self.agent_models.clone(),
+            councils: self.councils.clone(),
             commands: self.commands.clone(),
             areas: all().filter_map(|p| Some((p.id.clone(), p.area_layout()?))).collect(),
         }

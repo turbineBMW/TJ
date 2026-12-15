@@ -37,6 +37,7 @@ use crate::thread::{
 };
 use gpui_kit::assets::IconName;
 
+mod council_view;
 mod publish;
 use publish::Page as ProjectPage;
 
@@ -229,6 +230,7 @@ pub struct Workspace {
     dirty_nudged: HashSet<String>,
     /// Per account: the models `claude` offers it (loaded once, in the background).
     models: HashMap<String, Vec<crate::agent::ModelChoice>>,
+    councils: HashMap<(String, crate::council::Kind), Entity<council_view::Council>>,
     /// The models `agy models` lists, for the Models tab (empty without `agy`).
     agy_models: Option<Vec<crate::agent::ModelChoice>>,
     agy_models_loading: bool,
@@ -366,6 +368,7 @@ impl Workspace {
             dirty_checked: HashMap::new(),
             dirty_nudged: HashSet::new(),
             models: HashMap::new(),
+            councils: HashMap::new(),
             agy_models: None,
             agy_models_loading: false,
             codex_models_requested: false,
@@ -795,6 +798,7 @@ impl Workspace {
                             this.open_settings_tab(crate::settings_view::SettingsTab::Accounts, window, cx)
                         }
                         ThreadAction::RunInTerminal(command) => this.run_in_terminal(command, window, cx),
+                        ThreadAction::Council(kind, prompt) => this.open_council(&id, *kind, prompt, window, cx),
                         ThreadAction::Resume => this.open_resume(&id, window, cx),
                     }
                 },
@@ -4445,7 +4449,7 @@ mod tests {
     /// Terminals that print nothing (`sleep`), for tests that open one and let the scheduler
     /// run: a shell's prompt would wake the view from the PTY's thread, which the test
     /// scheduler rejects.
-    fn open_quiet(cx: &mut TestAppContext) -> Opened {
+    pub(super) fn open_quiet(cx: &mut TestAppContext) -> Opened {
         open_with_shell(cx, alacritty_terminal::tty::Shell::new("sleep".into(), vec!["60".into()]))
     }
 
