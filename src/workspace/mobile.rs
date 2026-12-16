@@ -1,0 +1,146 @@
+use super::*;
+use anyhow::{Context as _, Result, ensure};
+use serde_json::{Value, json};
+
+impl Workspace {
+    pub(crate) fn reattach(&mut self, window: &mut Window, visible: bool, cx: &mut Context<Self>) {
+        self.window_active = visible && window.is_window_active();
+        self.watch_attention(window, cx);
+        self.watch_projects(window, cx);
+        let workspace = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = workspace.update(cx, |w, cx| w.save_layouts(cx));
+            true
+        });
+        cx.notify();
+    }
+    pub(crate) fn mobile_project(&self, b: &Value) -> Result<store::Project> {
+        self.state.project(b["project"].as_str().unwrap_or_default()).cloned().context("Unknown project")
+    }
+
+    pub(crate) fn mobile(&mut self, b: &Value, window: &mut Window, cx: &mut Context<Self>) -> Result<Value> {
+        let op = b["op"].as_str().context("Missing operation")?;
+        let id = b["thread"].as_str().unwrap_or_default();
+        let text = b["text"].as_str().unwrap_or_default().trim();
+        let project = b["project"].as_str().unwrap_or_default();
+        match op {
+            "snapshot" => {
+                let detail = if id.is_empty() || self.state.thread(id).is_none() {
+                    Value::Null
+                } else {
+                    self.ensure_thread(id, window, cx).context("Cannot open thread")?.read(cx).mobile_rows()
+                };
+                let projects=self.state.projects.iter().map(|p|{
+                    let threads=p.threads.iter().map(|t|{
+                        let live=self.threads.get(&t.id).map(|a|a.read(cx));
+                        let pending=live.and_then(|a|a.mobile_pending());
+                        let event=self.mobile_events.get(&t.id).filter(|(k,_)|!k.is_waiting());
+                        json!({"id":t.id,"title":t.title.as_deref().unwrap_or("New thread"),"agent":t.agent.label(),"archived":t.archived,
+                            "busy":live.is_some_and(|a|a.status!=crate::thread::Status::Idle),
+                            "event":pending.or_else(||event.map(|(kind,key)|json!({"kind":kind,"key":key})))})
+                    }).collect::<Vec<_>>();
+                    json!({"id":p.id,"name":p.name,"threads":threads})
+                }).collect::<Vec<_>>();
+                return Ok(
+                    json!({"projects":projects,"detail":detail,"windowed":cx.graphical_environment().is_some()}),
+                );
+            }
+            "terminal" | "type" | "spawn" => {
+                let panes = self.project_panes(project, None, window, cx).context("Unknown project")?;
+                let terminal = if op == "spawn" {
+                    panes.update(cx, |p, cx| p.new_project_terminal(window, cx))
+                } else {
+                    panes.read(cx).any_terminal()
+                };
+                let Some(terminal) = terminal else {
+                    ensure!(op == "terminal", "Terminal unavailable");
+                    return Ok(json!({"items":[]}));
+                };
+                let target = terminal.entity_id().to_string();
+                let term = terminal.read(cx);
+                if op == "type" {
+                    ensure!(b["target"] == target && !term.job_finished(), "Terminal changed or exited");
+                    term.type_text(b["text"].as_str().context("Missing input")?);
+                }
+                return Ok(
+                    json!({"target":target,"items":[{"title":term.title().unwrap_or("Shell"),"body":term.job_output()}]}),
+                );
+            }
+            "notes" | "note" => {
+                let p = self.state.project(project).context("Unknown project")?;
+                if op == "note" {
+                    ensure!(!text.is_empty(), "Missing note");
+                    let (title, body) = text.split_once('\n').unwrap_or((text, ""));
+                    self.notes
+                        .update(cx, |notes, cx| {
+                            notes.edit(
+                                project,
+                                &p.name,
+                                &p.path,
+                                |book| {
+                                    book.add(crate::notes::NewNote {
+                                        title: title.into(),
+                                        body: body.into(),
+                                        author: Default::default(),
+                                        kind: Default::default(),
+                                        source: None,
+                                    })
+                                },
+                                cx,
+                            )
+                        })
+                        .context("Cannot save note")?;
+                }
+                let items = self
+                    .notes
+                    .read(cx)
+                    .book(project)
+                    .into_iter()
+                    .flat_map(|book| book.notes.iter().rev())
+                    .map(|n| json!({"title":format!("#{} {} · {}",n.number,n.title,n.status.name()),"body":n.body}))
+                    .collect::<Vec<_>>();
+                return Ok(json!({"items":items}));
+            }
+            "archive" => {
+                ensure!(self.state.thread(id).is_some(), "Unknown thread");
+                self.set_archived(id, b["archived"].as_bool().context("Missing archive state")?, window, cx);
+            }
+            "add" => {
+                let path = store::expand_tilde(text, &self.home);
+                ensure!(path.is_absolute() && path.is_dir(), "Enter an existing absolute directory on this host");
+                let project = self.add_project_with_defaults(&path.canonicalize()?, cx);
+                self.bring_back_notes(&project, cx);
+                self.find_icons(cx);
+                self.check_dirty(cx);
+                self.save();
+                cx.notify();
+            }
+            "new" => {
+                let agent = match b["agent"].as_str() {
+                    Some("Claude") => Some(AgentKind::Claude),
+                    Some("Codex") => Some(AgentKind::Codex),
+                    Some("Antigravity") => Some(AgentKind::Antigravity),
+                    None | Some("Default") => None,
+                    _ => anyhow::bail!("Unknown agent"),
+                };
+                let thread = self.state.new_thread(project).context("Unknown project")?;
+                if let Some(agent) = agent {
+                    self.state.thread_mut(&thread).context("Missing new thread")?.agent = agent;
+                }
+                self.save();
+                cx.notify();
+                return Ok(json!({"thread":thread}));
+            }
+            "rename" => {
+                ensure!(self.state.thread(id).is_some() && !text.is_empty(), "Missing thread or title");
+                self.rename_thread(id, text, cx)
+            }
+            "model" | "effort" | "send" | "stop" | "answer" => {
+                let view = self.ensure_thread(id, window, cx).context("Unknown thread")?;
+                view.update(cx, |v, cx| v.mobile_action(op, text, b, cx))?;
+            }
+            _ => anyhow::bail!("Unsupported operation"),
+        }
+        Ok(json!({}))
+    }
+}

@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Exercise a real host using temporary TJ data and no external agents."""
+import http.client, json, os, subprocess, tempfile, time, uuid
+from pathlib import Path
+
+binary = Path(os.environ.get("TJ_TEST_BINARY","target/debug/tj")).resolve()
+with tempfile.TemporaryDirectory() as root:
+    env = dict(os.environ, TJ_HOME=root, TJ_PORT="48739", HOME=root)
+    env["SHELL"]="/bin/sh"
+    # Only the recorded CLI may receive a prompt, regardless of the user's PATH.
+    env["PATH"]=root+":/usr/bin"
+    env["TJ_FIXTURE"]=str(Path("tests/fixtures/claude/2.1.331-question.jsonl").resolve())
+    fake=Path(root,"claude")
+    fake.write_text("""#!/usr/bin/python3
+import json, os, sys
+for row in map(json.loads,open(os.environ["TJ_FIXTURE"])):
+    msg=row["msg"]
+    if row["dir"]=="out":
+        print(json.dumps(msg),flush=True)
+    elif msg["type"] in ["user","control_response"]:
+        for line in sys.stdin:
+            if json.loads(line)["type"]==msg["type"]:
+                break
+        else:
+            sys.exit(0)
+for line in sys.stdin:
+    pass
+""")
+    fake.chmod(0o700)
+    repo = str(Path(root,"project"))
+    subprocess.run(["git","init","--quiet",repo],check=True)
+    Path(repo,"sample.txt").write_text("test change")
+    def cli(*args):
+        return subprocess.check_output([binary, *args], env=env, text=True)
+    key = ""
+    host = subprocess.Popen([binary, "host"], cwd=root, env=env)
+    try:
+        def call(op="snapshot", status=200, **fields):
+            c = http.client.HTTPConnection("127.0.0.1", 48739, timeout=8)
+            c.request("POST", "/v1", json.dumps(dict(op=op, **fields)),
+                      {"Content-Type":"application/json", "Authorization":"Bearer "+key})
+            r = c.getresponse()
+            data = r.read()
+            assert r.status == status, (r.status,data)
+            return json.loads(data) if status==200 else None
+        def exchange(code,expected):
+            c=http.client.HTTPConnection("127.0.0.1",48739,timeout=8)
+            c.request("POST","/v1/pair",json.dumps({"code":code}),{"Content-Type":"application/json"})
+            response=c.getresponse()
+            assert response.status==expected,response.status
+            if expected==200:
+                return json.loads(response.read())["key"]
+        for _ in range(100):
+            assert host.poll() is None
+            try:
+                call(status=401)
+                exchange("000000",403)
+                code=cli("pair").splitlines()[-1].split()[2]
+                assert len(code)==6 and code.isdigit()
+                key=exchange(code,200)
+                exchange(code,403)
+                epoch = call()["epoch"]
+                break
+            except ConnectionRefusedError:
+                time.sleep(.1)
+        command = dict(epoch=epoch,id=str(uuid.uuid4()),text=repo)
+        assert "data" in call("add",**command)
+        assert "error" in call("add",**command)
+        project = call()["data"]["projects"][-1]["id"]
+        thread = call("new",epoch=epoch,id=str(uuid.uuid4()),project=project)["data"]["thread"]
+        assert call(thread=thread)["data"]["detail"]["rows"] == []
+        def action(op,**fields):
+            result=call(op,epoch=epoch,id=str(uuid.uuid4()),project=project,**fields)
+            assert "data" in result, result
+            return result["data"]
+        action("rename",thread=thread,text="Mobile")
+        assert any(t["title"]=="Mobile" for t in call()["data"]["projects"][-1]["threads"])
+        assert any("sample.txt" in f["title"] for f in action("diff")["items"])
+        assert action("note",text="Test note")["items"]
+        shell=action("spawn")
+        action("type",target=shell["target"],text="echo 123$((2+2))\r")
+        for _ in range(30):
+            if "1234" in action("terminal")["items"][0]["body"]:
+                break
+            time.sleep(.1)
+        else:
+            raise AssertionError("No terminal output")
+        action("send",thread=thread,text="Fixture question")
+        for _ in range(60):
+            detail=call(thread=thread)["data"]["detail"]
+            if detail["request"]:
+                break
+            time.sleep(.1)
+        else:
+            raise AssertionError(detail["rows"][-2:])
+        if os.environ.get("TJ_TEST_WINDOW"):
+            subprocess.run(["omarchy","agent","computer","launch","env","TJ_HOME="+root,str(binary)],check=True)
+            assert call()["data"]["windowed"]
+            cli("detach")
+            for _ in range(50):
+                time.sleep(.1)
+                if not call()["data"]["windowed"]:
+                    break
+            else:
+                raise AssertionError("The service did not return to headless mode")
+            print("Desktop attached and detached")
+            assert call(thread=thread)["data"]["detail"]["pending"]==detail["pending"]
+        answers={q["question"]:"Other" for q in detail["request"]["input"]["questions"]}
+        action("answer",thread=thread,key=detail["pending"]["key"],choice="answer",answers=answers)
+        assert not call(thread=thread)["data"]["detail"]["request"]
+        cli("revoke",key.split(".")[0])
+        call(status=401)
+        print("Headless question and answer, diff, note, PTY, duplicate command and revocation checks passed")
+    finally:
+        host.terminate()
+        host.wait()

@@ -38,6 +38,7 @@ mod panes;
 mod power_profile;
 mod project_image;
 mod prs_view;
+mod remote;
 mod sample;
 mod settings;
 mod settings_view;
@@ -115,6 +116,7 @@ impl Args {
             .map(|_| store::Paths::in_dir(&std::env::temp_dir().join(format!("tj-demo-{}", std::process::id()))));
         let prompt = self.prompt.or_else(|| scripted.as_ref().map(|_| sample::USER_PROMPT.to_string()));
         Launch {
+            host: false,
             project: self.project,
             prompt,
             model: self.model,
@@ -142,22 +144,55 @@ fn main() {
         }
         return;
     }
+    let host = match raw.first().map(String::as_str) {
+        Some("pair") => {
+            if let Some(address) = remote::serve_address() {
+                println!("Host {address}")
+            }
+            if let Err(e) = remote::pair_cli() {
+                eprintln!("TJ host unavailable. Start tj-host.service first. {e}");
+                std::process::exit(1)
+            }
+            return;
+        }
+        Some("revoke") => {
+            return remote::revoke(raw.get(1).expect("tj revoke DEVICE_ID")).expect("revoke phone key");
+        }
+        Some("host") => Some(remote::Host::bind().expect("start TJ host")),
+        Some("detach") => {
+            if !remote::desktop(true) {
+                eprintln!("No running TJ host")
+            }
+            return;
+        }
+        None if remote::desktop(false) => return,
+        _ => None,
+    };
     let args = Args::parse();
     // The icon SVGs (the full Lucide set) must be registered, or icons render blank.
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+    let app = gpui_kit::application();
+    let app = if host.is_some() {
+        app.with_quit_mode(QuitMode::Explicit).with_windowing(WindowingRequest::Headless)
+    } else {
+        app
+    };
+    app.with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         // Notifications go out as TJ, which also finds TJ's launcher entry and its icon.
         cx.set_app_identity("dev.turbinebmw.TJ", "TJ");
         caret::init(cx);
         // gpui keeps running after its last window closes; TJ has only one, so quit with it.
         // Dropping the workspace also stops its claude processes.
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        let launch = args.launch();
+        if host.is_none() {
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        }
+        let mut launch = args.launch();
+        launch.host = host.is_some();
         let paths = launch.paths.clone().unwrap_or_else(store::Paths::from_env);
         let settings = settings::Settings::load(&paths);
         let follow = settings.follow_omarchy_theme;
@@ -171,34 +206,42 @@ fn main() {
         // After the settings: the app shortcuts take their keys from them.
         keymap::init(cx);
 
-        // GNOME-style: no title bar; the sidebar and content headers move the window.
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1500.), px(940.)), cx))),
-            // Matches the installed .desktop file, so the launcher and the window list show
-            // TJ's icon for the running window.
-            app_id: Some("dev.turbinebmw.TJ".into()),
-            titlebar: None,
-            window_decorations: Some(WindowDecorations::Client),
-            // Stay opaque unless sidebar transparency is on, so the compositor can skip alpha
-            // blending and blur behind the window.
-            window_background: if transparent {
-                WindowBackgroundAppearance::Transparent
-            } else {
-                WindowBackgroundAppearance::Opaque
-            },
-            ..Default::default()
-        };
-        let (window, _) =
-            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(launch, window, cx)))
-                .expect("failed to open window");
-        // gpui-kit's root paints the theme background over the whole window. The root's own
-        // style is applied after that, so clear it there: TJ's content area paints its own
-        // background, and the sidebar can then be see-through.
-        if let Some(root) = window.downcast::<gpui_kit::base::Root>() {
-            let _ = root.update(cx, |root, _, _| {
-                root.style().background = Some(gpui_kit::transparent_black().into());
-            });
-        }
-        cx.activate(true);
+        let (window, workspace) =
+            open_workspace(transparent, cx, |window, cx| cx.new(|cx| Workspace::new(launch, window, cx)));
+        if let Some(host) = host { host.start(window, workspace, transparent, cx) } else { cx.activate(true) }
     });
+}
+
+fn open_workspace(
+    transparent: bool,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<Workspace>,
+) -> (AnyWindowHandle, Entity<Workspace>) {
+    // GNOME-style: no title bar; the sidebar and content headers move the window.
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1500.), px(940.)), cx))),
+        // Matches the installed .desktop file, so the launcher and the window list show
+        // TJ's icon for the running window.
+        app_id: Some("dev.turbinebmw.TJ".into()),
+        titlebar: None,
+        window_decorations: Some(WindowDecorations::Client),
+        // Stay opaque unless sidebar transparency is on, so the compositor can skip alpha
+        // blending and blur behind the window.
+        window_background: if transparent {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
+        ..Default::default()
+    };
+    let (window, workspace) = gpui_kit::open_window(options, cx, build).expect("failed to open window");
+    // gpui-kit's root paints the theme background over the whole window. The root's own
+    // style is applied after that, so clear it there: TJ's content area paints its own
+    // background, and the sidebar can then be see-through.
+    if let Some(root) = window.downcast::<gpui_kit::base::Root>() {
+        let _ = root.update(cx, |root, _, _| {
+            root.style().background = Some(gpui_kit::transparent_black().into());
+        });
+    }
+    (window, workspace)
 }

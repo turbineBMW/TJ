@@ -5387,6 +5387,31 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn mobile_decisions_are_bound_to_the_live_request(cx: &mut TestAppContext) {
+        for fixture_name in ["2.1.331-approve.jsonl", "2.1.331-question.jsonl", "2.1.331-plan.jsonl"] {
+            let (window, thread) = open(cx);
+            let cx = &mut VisualTestContext::from_window(window, cx);
+            let ix = until_approval(&thread, fixture(fixture_name), cx);
+            thread.update(cx, |t, cx| {
+                let data = t.mobile_rows();
+                let mut body = serde_json::json!({"choice":"approve","key":"wrong"});
+                assert!(t.mobile_action("answer", "", &body, cx).is_err());
+                body["key"] = data["pending"]["key"].clone();
+                if let Some(qs) = data["request"]["input"]["questions"].as_array() {
+                    body["choice"] = "answer".into();
+                    for q in qs {
+                        body["answers"][q["question"].as_str().unwrap()] = "Other".into();
+                    }
+                }
+                t.mobile_action("answer", "", &body, cx).unwrap();
+                assert!(t.mobile_action("answer", "", &body, cx).is_err());
+                t.decide(ix, Decision::Approve, cx);
+            });
+            assert_eq!(responses(&thread, cx).len(), 1);
+        }
+    }
+
+    #[gpui_kit::test]
     fn approve_button_answers_the_request(cx: &mut TestAppContext) {
         let (window, thread) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
@@ -8007,3 +8032,5 @@ mod tests {
         cx.update(|window, cx| window.render_frame(cx));
     }
 }
+
+mod mobile;

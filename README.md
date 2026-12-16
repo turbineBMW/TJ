@@ -4,6 +4,8 @@ A native GUI for coding agents, built in Rust on [gpui](https://github.com/zed-i
 
 Named after Tony Jay, who voiced Judge Claude Frollo.
 
+For the experimental Android companion, see [setup, pairing and the API](ANDROID.md).
+
 ## Status
 
 - **Projects and threads.** The sidebar lists each project with its checked-out branch and linked Git worktrees. Select a checkout to open it with its own sessions, panes and terminals. Selecting an existing worktree leaves your Git branches unchanged. Add a project with **+** at the top. Use the project's **+** to start a thread in the selected checkout. Below the new prompt, **Recent sessions** shows the five most recently touched threads, with **View more** for searchable older history. Type **/resume** in any thread to pick another of the project's sessions without starting a new one. Sending a message moves its thread to the top of its project, and the project to the top of the sidebar. Each thread keeps its agent's session running in the background, and the sidebar keeps working and waiting threads visible. A thread that asked something, finished or stopped while you weren't looking is tinted, with its title in bold and a **?**, a **✓** or a **!**, until you open it (see "Notifications"). At the end of each thread's row is the mark of the agent running it, taken from T3 Code (Claude, Codex, OpenCode, Cursor, Grok, Pi, Kiro, Muse, fx and Antigravity; hover it for the name). Claude, Codex and Antigravity have backends (see "Antigravity"). Black-and-white marks are drawn in the theme's text colour; coloured ones keep their colours.
