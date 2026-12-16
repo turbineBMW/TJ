@@ -38,7 +38,7 @@ impl Kind {
     pub fn command(self) -> SlashCommand {
         let (description, argument_hint) = match self {
             Self::Plan => ("Compare independent implementation plans", "[request, @files]"),
-            Self::Review => ("Compare independent reviews of local changes", "[focus, @files]"),
+            Self::Review => ("Compare independent reviews of Git changes", "[focus, @files]"),
         };
         SlashCommand { name: self.name().into(), description: description.into(), argument_hint: argument_hint.into() }
     }
@@ -59,7 +59,13 @@ impl Kind {
         skill.split_once("\n---\n").unwrap().1.trim()
     }
 
-    pub fn snapshot(self, root: &Path, prompt: &str) -> anyhow::Result<String> {
+    pub fn snapshot(
+        self,
+        root: &Path,
+        prompt: &str,
+        review: Option<(&crate::changes::Review, u64)>,
+    ) -> anyhow::Result<(String, String)> {
+        let mut scope = String::new();
         let context = match self {
             Self::Plan => {
                 ensure!(!prompt.trim().is_empty(), "Describe what you want to build.");
@@ -74,13 +80,21 @@ impl Kind {
                 list
             }
             Self::Review => {
-                let changes = crate::changes::collect(root)?;
-                ensure!(changes.is_repo, "Review needs a Git working tree.");
-                ensure!(!changes.files.is_empty(), "No local changes to review.");
+                let (review, preview) = review.ok_or_else(|| anyhow::anyhow!("Choose a review scope."))?;
+                let (label, changes) = review.collect(root)?;
+                ensure!(
+                    changes.review_id(&label) == preview,
+                    "Changes since preview. Nothing was sent. Check the updated preview before submitting again."
+                );
+                scope = format!("Review scope: {label}\n");
+                ensure!(!changes.files.is_empty(), "No changes in this scope.");
                 changes.files.into_iter().map(|f| f.patch).collect()
             }
         };
-        Ok(format!("User request or focus:\n{prompt}\n\nProject data:\n{context}{}", attached(root, prompt)))
+        Ok((
+            format!("{scope}User request or focus:\n{prompt}\n\nProject data:\n{context}{}", attached(root, prompt)),
+            scope,
+        ))
     }
 
     /// One member's answer, as Markdown, with its text and activity sent to `on` as they come.
@@ -112,8 +126,8 @@ impl Kind {
                 },
             ),
             (Self::Plan, Handoff::Proceed) => "Synthesize the selected plans into one implementation plan for my request. Verify it against the project and settle conflicts with your best judgment. State the plan and the choices you made in a few lines, then implement it.".into(),
-            (Self::Review, Handoff::AskFirst) => "Check the selected reviews against the current changes. Summarize where they agree and differ, then list the findings that hold up (and the ones that don't, with why), each with your recommendation. Ask me which to fix and wait for my answer before editing.".into(),
-            (Self::Review, Handoff::Proceed) => "Check the selected reviews against the current changes. Fix the findings that hold up, and say which ones you dropped and why.".into(),
+            (Self::Review, Handoff::AskFirst) => "Check the selected reviews against the reviewed scope and current code. Summarize where they agree and differ, then list the findings that hold up (and the ones that don't, with why), each with your recommendation. Ask me which to fix and wait for my answer before editing.".into(),
+            (Self::Review, Handoff::Proceed) => "Check the selected reviews against the reviewed scope and current code. Fix the findings that hold up, and say which ones you dropped and why.".into(),
         };
         let data =
             selected.iter().map(|(label, answer)| format!("## {label}\n\n{answer}")).collect::<Vec<_>>().join("\n\n");
@@ -218,13 +232,16 @@ mod tests {
             assert!(std::process::Command::new("git").current_dir(root).args(args).status().unwrap().success())
         };
         git(&["init", "-q"]);
-        assert!(Kind::Review.snapshot(root, "").is_err());
+        let local =
+            crate::changes::Review { scope: crate::changes::ReviewScope::Local, local: true, base: String::new() };
+        assert!(Kind::Review.snapshot(root, "", Some((&local, 0))).is_err());
         std::fs::write(root.join("one"), "staged data\n").unwrap();
         git(&["add", "one"]);
         std::fs::write(root.join("two"), "new data\n").unwrap();
-        let plan = Kind::Plan.snapshot(root, "add a test").unwrap();
+        let plan = Kind::Plan.snapshot(root, "add a test", None).unwrap().0;
         assert!(plan.contains("one") && plan.contains("two") && !plan.contains("staged data"));
-        let review = Kind::Review.snapshot(root, "check tests").unwrap();
+        let (label, changes) = local.collect(root).unwrap();
+        let review = Kind::Review.snapshot(root, "check tests", Some((&local, changes.review_id(&label)))).unwrap().0;
         assert!(review.contains("check tests") && review.contains("+staged data") && review.contains("+new data"));
     }
 
@@ -235,7 +252,7 @@ mod tests {
         std::fs::write(dir.path().join("one"), "first file\n").unwrap();
         std::fs::write(outside.path().join("secret"), "keep out\n").unwrap();
         let escape = format!("@{}", outside.path().join("secret").display());
-        let plan = Kind::Plan.snapshot(dir.path(), &format!("change @one and {escape} and @missing")).unwrap();
+        let plan = Kind::Plan.snapshot(dir.path(), &format!("change @one and {escape} and @missing"), None).unwrap().0;
         assert!(plan.contains("### one") && plan.contains("first file"));
         assert!(!plan.contains("keep out") && !plan.contains("### missing"));
     }

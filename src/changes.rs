@@ -120,6 +120,125 @@ pub fn checkout_status(root: &Path) -> CheckoutStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewScope {
+    Local,
+    Latest,
+    Branch,
+}
+
+impl ReviewScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Uncommitted",
+            Self::Latest => "Latest commit",
+            Self::Branch => "Entire branch",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Review {
+    pub scope: ReviewScope,
+    pub local: bool,
+    pub base: String,
+}
+
+fn git_text(root: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = git(root, args)?;
+    if !out.status.success() {
+        let command = args.iter().find(|arg| !arg.starts_with('-')).unwrap_or(&"command");
+        bail!("Git {} failed: {}", command, String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+fn require_worktree(root: &Path) -> anyhow::Result<()> {
+    let inside = git(root, &["rev-parse", "--is-inside-work-tree"])?;
+    anyhow::ensure!(inside.status.success() && inside.stdout == b"true\n", "Review needs a Git working tree.");
+    Ok(())
+}
+
+pub fn review_defaults(root: &Path) -> anyhow::Result<(ReviewScope, String)> {
+    require_worktree(root)?;
+    let status = git_text(root, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"])?;
+    let scope = if status.is_empty() && git(root, &["rev-parse", "--verify", "HEAD"])?.status.success() {
+        ReviewScope::Latest
+    } else {
+        ReviewScope::Local
+    };
+    // Use the cached remote HEAD, so opening a review never needs a network request.
+    let refs = git_text(root, &["for-each-ref", "--format=%(symref)", "refs/remotes/*/HEAD"])?;
+    let defaults: Vec<_> = refs.lines().filter(|r| r.starts_with("refs/remotes/")).collect();
+    let base = match defaults.as_slice() {
+        [only] => *only,
+        _ => defaults.into_iter().find(|r| r.starts_with("refs/remotes/origin/")).unwrap_or_default(),
+    }
+    .to_owned();
+    Ok((scope, base))
+}
+
+impl Changes {
+    pub fn review_id(&self, label: &str) -> u64 {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        label.hash(&mut hash);
+        for file in &self.files {
+            file.patch.hash(&mut hash);
+        }
+        hash.finish()
+    }
+}
+
+impl Review {
+    pub fn collect(&self, root: &Path) -> anyhow::Result<(String, Changes)> {
+        require_worktree(root)?;
+        if self.scope == ReviewScope::Local {
+            let head = git_text(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
+            let label = head.as_deref().map_or("empty tree", |sha| &sha[..10]);
+            let changes = comparison(root, head.as_deref().unwrap_or(EMPTY_TREE), None)?;
+            return Ok((format!("Uncommitted changes against {label}"), changes));
+        }
+        let head = git_text(root, &["rev-parse", "--verify", "HEAD^{commit}"]).context("Review needs a Git commit.")?;
+        let (base, label) = if self.scope == ReviewScope::Latest {
+            // Use the first parent for merges. A shallow boundary isn't a root commit.
+            let raw = git(root, &["cat-file", "-p", &head])?;
+            anyhow::ensure!(raw.status.success(), "Could not read the latest commit.");
+            let parent = raw
+                .stdout
+                .split(|b| *b == b'\n')
+                .take_while(|line| !line.is_empty())
+                .find_map(|line| line.strip_prefix(b"parent "))
+                .map(std::str::from_utf8)
+                .transpose()?;
+            if let Some(parent) = parent {
+                anyhow::ensure!(
+                    git(root, &["cat-file", "-e", &format!("{parent}^{{commit}}")])?.status.success(),
+                    "Parent commit unavailable. Fetch more history for a shallow checkout or choose another scope."
+                );
+            }
+            (parent.unwrap_or(EMPTY_TREE).to_owned(), "Latest commit".to_owned())
+        } else {
+            let name = self.base.trim();
+            anyhow::ensure!(!name.is_empty(), "Enter a base branch to compare against.");
+            let branches = git_text(root, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"])?;
+            let local = format!("refs/heads/{name}");
+            let remote = format!("refs/remotes/{name}");
+            let qualified = name.starts_with("refs/heads/") || name.starts_with("refs/remotes/");
+            let mut matches =
+                branches.lines().filter(|r| if qualified { *r == name } else { *r == local || *r == remote });
+            let reference = matches.next().context("Choose an existing local or remote-tracking branch.")?;
+            anyhow::ensure!(matches.next().is_none(), "Ambiguous branch. Enter {local} or {remote}.");
+            let base =
+                git_text(root, &["merge-base", reference, &head]).context("No common ancestor with this branch.")?;
+            let count = git_text(root, &["rev-list", "--count", &format!("{base}..{head}")])?;
+            (base, format!("Entire branch vs {name} · {count} commits"))
+        };
+        let edits = if self.local { " + uncommitted" } else { "" };
+        let summary = format!("{label} · {}..{}{edits}", &base[..10], &head[..10]);
+        Ok((summary, comparison(root, &base, (!self.local).then_some(&head))?))
+    }
+}
+
 /// Read the project's changes. Blocking: run it off the UI thread.
 pub fn collect(root: &Path) -> anyhow::Result<Changes> {
     let inside = git(root, &["rev-parse", "--is-inside-work-tree"])?;
@@ -129,12 +248,23 @@ pub fn collect(root: &Path) -> anyhow::Result<Changes> {
     let has_head = git(root, &["rev-parse", "--verify", "--quiet", "HEAD"])?.status.success();
     let base = if has_head { "HEAD" } else { EMPTY_TREE };
 
-    let tracked = git(root, &["diff", "--no-color", "--no-ext-diff", "-M", base, "--"])?;
+    comparison(root, base, None)
+}
+
+/// An explicit end commit excludes all working tree and index changes.
+fn comparison(root: &Path, base: &str, end: Option<&str>) -> anyhow::Result<Changes> {
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-M", base];
+    args.extend(end);
+    args.push("--");
+    let tracked = git(root, &args)?;
     if !tracked.status.success() {
         bail!("git diff failed: {}", String::from_utf8_lossy(&tracked.stderr).trim());
     }
     let mut patch = String::from_utf8_lossy(&tracked.stdout).to_string();
 
+    if end.is_some() {
+        return from_patch(&patch);
+    }
     let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     for path in
         String::from_utf8_lossy(&untracked.stdout).split('\0').filter(|p| !p.is_empty()).take(MAX_UNTRACKED_FILES)
@@ -1170,6 +1300,92 @@ mod tests {
     fn commit_all(dir: &Path) {
         assert!(git(dir, &["add", "-A"]).unwrap().status.success());
         assert!(git(dir, &["commit", "-q", "-m", "base"]).unwrap().status.success());
+    }
+
+    #[test]
+    fn council_review_handles_non_utf8_messages_and_missing_parents() {
+        let dir = repo();
+        let review = super::Review { scope: super::ReviewScope::Latest, local: false, base: String::new() };
+        fs::write(dir.join("first"), "base").unwrap();
+        commit_all(&dir);
+        fs::write(dir.join("second"), "next").unwrap();
+        fs::write(dir.join("message"), b"caf\xe9").unwrap();
+        assert!(git(&dir, &["add", "second"]).unwrap().status.success());
+        assert!(
+            git(&dir, &["-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "-F", "message"])
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(review.collect(&dir).unwrap().1.files[0].path, "second");
+        let target = tempfile::tempdir().unwrap();
+        assert!(
+            git(&dir, &["clone", "--depth=1", "--no-local", ".", target.path().to_str().unwrap()])
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(review.collect(target.path()).err().unwrap().to_string().contains("Fetch more history"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn council_review_scopes_isolate_commits_and_use_the_merge_base() {
+        use super::{Review, ReviewScope::*, review_defaults};
+        let dir = repo();
+        let run = |args: &[&str]| assert!(git(&dir, args).unwrap().status.success(), "{args:?}");
+        let add = |name: &str| {
+            fs::write(dir.join(name), format!("{name}\n")).unwrap();
+            commit_all(&dir);
+        };
+        let mut review = Review { scope: Latest, local: false, base: String::new() };
+        let paths = |r: &Review| {
+            let mut paths: Vec<_> = r.collect(&dir).unwrap().1.files.into_iter().map(|f| f.path).collect();
+            paths.sort();
+            paths
+        };
+        assert_eq!(review_defaults(&dir).unwrap().0, Local);
+        add("root");
+        assert_eq!(paths(&review), ["root"]);
+        let (label, changes) = review.collect(&dir).unwrap();
+        let preview = changes.review_id(&label);
+        run(&["branch", "topic"]);
+        add("upstream");
+        let stale = crate::council::Kind::Review.snapshot(&dir, "", Some((&review, preview))).unwrap_err();
+        assert!(stale.to_string().contains("Changes since preview"));
+        run(&["checkout", "-q", "topic"]);
+        add("first");
+        add("second");
+        assert_eq!(review_defaults(&dir).unwrap(), (Latest, String::new()));
+        run(&["update-ref", "refs/remotes/origin/main", "main"]);
+        run(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        let detected = review_defaults(&dir).unwrap().1;
+        assert_eq!(detected, "refs/remotes/origin/main");
+        run(&["config", "status.showUntrackedFiles", "no"]);
+        fs::write(dir.join("new"), "c\n").unwrap();
+        assert_eq!(review_defaults(&dir).unwrap().0, Local);
+        fs::write(dir.join("staged"), "a\n").unwrap();
+        run(&["add", "staged"]);
+        fs::write(dir.join("root"), "b\n").unwrap();
+        fs::write(dir.join("new"), "c\n").unwrap();
+        assert_eq!(review_defaults(&dir).unwrap().0, Local);
+        assert_eq!(paths(&review), ["second"]);
+        review.local = true;
+        assert_eq!(paths(&review), ["new", "root", "second", "staged"]);
+        review.scope = Branch;
+        assert!(review.collect(&dir).is_err());
+        review.base = "origin/main".into();
+        assert_eq!(paths(&review), ["first", "new", "root", "second", "staged"]);
+        review.local = false;
+        run(&["branch", "origin/main", "HEAD"]);
+        assert!(review.collect(&dir).err().unwrap().to_string().contains("Ambiguous"));
+        review.base = detected;
+        assert_eq!(paths(&review), ["first", "second"]);
+        review.base = "main".into();
+        assert_eq!(paths(&review), ["first", "second"]);
+        run(&["checkout", "-q", "--detach"]);
+        assert_eq!(paths(&review), ["first", "second"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
