@@ -6,6 +6,9 @@ edition = "2024"
 [dependencies]
 alacritty_terminal = "0.26"
 anyhow = "1.0.105"
+axum = "0.8.9"
+tokio = { version = "1", features = ["rt","net","sync","time"] }
+sha2 = "0.10"
 base64 = "0.22"
 # Already built for gpui (same features); TJ uses it for local dates in the thread history.
 chrono = "0.4"

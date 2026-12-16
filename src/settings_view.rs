@@ -105,6 +105,7 @@ enum RowKind {
     NewProjectDefault,
     EightyTwenty,
     UsageRefresh,
+    PairPhone,
     /// A configured Claude account on the Accounts tab, by index in `Accounts::accounts`.
     ClaudeAccount(usize),
     /// The "Add Claude account" action row on the Accounts tab.
@@ -219,6 +220,7 @@ pub struct SettingsView {
     note: Option<SharedString>,
     fonts: Option<FontPicker>,
     account_editor: Option<AccountEditor>,
+    pairing_host: Option<String>,
     opacity_slider: Entity<SliderState>,
     glide_slider: Entity<SliderState>,
     scroll: ScrollHandle,
@@ -317,6 +319,7 @@ impl SettingsView {
             opacity_slider,
             glide_slider,
             scroll: ScrollHandle::new(),
+            pairing_host: None,
             _subscriptions: vec![opacity_events, glide_events, guard_observer, recorder],
         }
     }
@@ -369,7 +372,9 @@ impl SettingsView {
     /// The active tab's keyboard-selectable rows, top to bottom.
     fn rows(&self, cx: &App) -> Vec<RowKind> {
         match self.tab {
-            SettingsTab::General => vec![RowKind::NewProjectDefault, RowKind::EightyTwenty, RowKind::UsageRefresh],
+            SettingsTab::General => {
+                vec![RowKind::NewProjectDefault, RowKind::EightyTwenty, RowKind::UsageRefresh, RowKind::PairPhone]
+            }
             SettingsTab::Accounts => {
                 let Some(workspace) = self.workspace.upgrade() else { return Vec::new() };
                 let w = workspace.read(cx);
@@ -424,6 +429,7 @@ impl SettingsView {
             }
             // A line about the jobs comes first.
             SettingsTab::Models => row + 1,
+            SettingsTab::General if row > 0 => row + 1,
             // Optional conflict banner + CLAUDE header + description come first,
             // and OTHER AI TOOLS has its own heading before tool rows.
             SettingsTab::Accounts => {
@@ -459,6 +465,7 @@ impl SettingsView {
             Some(RowKind::NewProjectDefault) => self.step_project_default(1, cx),
             Some(RowKind::EightyTwenty) => self.change(cx, |s| s.eighty_twenty = !s.eighty_twenty),
             Some(RowKind::UsageRefresh) => self.step_usage_refresh(1, true, cx),
+            Some(RowKind::PairPhone) => self.pair_phone(cx),
             Some(RowKind::ClaudeAccount(ix)) => {
                 if let Some(id) = self.claude_account_id(ix, cx) {
                     self.open_account_editor(Some(id), window, cx);
@@ -481,6 +488,7 @@ impl SettingsView {
     fn horizontal(&mut self, step: f32, window: &mut Window, cx: &mut Context<Self>) {
         let on = step > 0.;
         match self.current(cx) {
+            Some(RowKind::PairPhone) => {}
             Some(RowKind::NewProjectDefault) => self.step_project_default(step as isize, cx),
             Some(RowKind::EightyTwenty) => self.change(cx, |s| s.eighty_twenty = on),
             Some(RowKind::UsageRefresh) => self.step_usage_refresh(step as isize, false, cx),
@@ -1001,6 +1009,31 @@ impl SettingsView {
 
     // ---------- tabs ----------
 
+    fn pair_phone(&mut self, cx: &mut Context<Self>) {
+        self.pick(RowKind::PairPhone, cx);
+        self.pairing_host = Some("Checking Tailscale…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let address = cx.background_executor().spawn(async { crate::remote::serve_address() }).await;
+            let started = this.update(cx, |v, cx| {
+                v.pairing_host = Some(address.unwrap_or_else(|| "Check Tailscale Serve for this computer.".into()));
+                let started = crate::remote::start_pairing().is_ok();
+                cx.notify();
+                started
+            });
+            if !matches!(started, Ok(true)) {
+                return;
+            }
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() || !crate::remote::pairing_status().1 {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn general(&self, picked: Option<RowKind>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(workspace) = self.workspace.upgrade() else { return Vec::new() };
         let (options, current_default) = {
@@ -1068,6 +1101,11 @@ impl SettingsView {
                         this.change(cx, |s| s.usage_refresh_minutes = minutes);
                     }))
             }));
+        let (status, active) = crate::remote::pairing_status();
+        let hint = match &self.pairing_host {
+            Some(host) => format!("{host}\n{status}"),
+            None => status,
+        };
         vec![
             self.row(
                 RowKind::NewProjectDefault,
@@ -1100,6 +1138,9 @@ impl SettingsView {
                 usage_refresh.into_any_element(),
                 cx,
             ),
+            self.row(RowKind::PairPhone,picked,"Pair Android phone",Some(hint),
+                Button::new("pair-phone").small().primary().label(if active{"New code"}else{"Start pairing"})
+                    .on_click(cx.listener(|this,_,_,cx|this.pair_phone(cx))).into_any_element(),cx),
         ]
     }
 

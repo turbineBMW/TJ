@@ -161,6 +161,8 @@ pub(crate) struct ProjectDefaultOption {
 /// How the workspace starts.
 #[derive(Default)]
 pub struct Launch {
+    /// A service must not add its working directory (usually home) as a project.
+    pub host: bool,
     /// Open (adding if needed) this project folder.
     pub project: Option<PathBuf>,
     /// Send this prompt in a new thread.
@@ -265,6 +267,7 @@ pub struct Workspace {
     sidebar_scroll: ScrollHandle,
     /// The window has the keyboard, so a thread on screen is being looked at.
     window_active: bool,
+    mobile_events: HashMap<String, (AttentionKind, String)>,
     /// Whether the platform window is currently set to transparent (tracks `Settings::draws_transparent`, so power-saver turns it opaque).
     window_transparent: bool,
     _subscriptions: Vec<Subscription>,
@@ -387,6 +390,7 @@ impl Workspace {
             hover_close_task: None,
             sidebar_menu: None,
             sidebar_scroll: ScrollHandle::new(),
+            mobile_events: HashMap::new(),
             window_active: window.is_window_active(),
             window_transparent: cx
                 .try_global::<Settings>()
@@ -422,7 +426,8 @@ impl Workspace {
         }));
 
         // Open the requested folder, or the current one when there are no projects yet.
-        let folder = launch.project.or_else(|| this.state.projects.is_empty().then(thread::default_cwd));
+        let folder =
+            launch.project.or_else(|| (!launch.host && this.state.projects.is_empty()).then(thread::default_cwd));
         let opened_project = folder.map(|folder| this.add_project_with_defaults(&folder, cx));
         if let Some(id) = &opened_project {
             this.bring_back_notes(id, cx);
@@ -787,6 +792,7 @@ impl Workspace {
             );
             let id = thread_id.to_string();
             self._subscriptions.push(cx.subscribe(&thread, move |this, _, _: &ThreadSent, cx| {
+                this.mobile_events.remove(&id);
                 this.state.touch_thread(&id);
                 this.save();
                 cx.notify();
@@ -1130,6 +1136,7 @@ impl Workspace {
     /// A thread asked something or finished. Unless the user is looking at it, mark it in the
     /// sidebar and say so in a notification.
     fn needs_you(&mut self, thread_id: &str, event: &ThreadNeedsYou, cx: &mut Context<Self>) {
+        self.mobile_events.insert(thread_id.to_owned(), (event.kind, store::new_id()));
         if self.on_screen(thread_id, cx) {
             return;
         }
@@ -7505,3 +7512,5 @@ mod tests {
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "ctrl-alt-n works after click-switching");
     }
 }
+
+mod mobile;
