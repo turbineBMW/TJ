@@ -171,9 +171,17 @@ Pick this thread or any model for a new thread, then **Send**.
 
 Closing the dialog leaves requests running. Enter the same command without arguments in the same thread to reopen results until you send them or quit TJ. **Edit request** stops the calls and discards the results.
 
+## Continue with another agent
+
+If an agent runs out of usage, open the agent menu under the prompt and choose a different installed agent under **Send context and continue with**. Each destination shows its permission mode. Selecting it immediately sends a continuation request to that provider. Finish or stop active work first. TJ keeps the thread, checkout, permission mode and unsent draft. The project default stays the same.
+
+TJ builds the handoff locally without asking the previous agent or a summary model. It includes the overview, touched paths, conversation text and tool summaries. For long threads TJ includes excerpts from the first and latest requests and the newest 30 KB of conversation. The new agent also gets local paths to the full TJ transcript and saved images, which it can read if its permissions allow. Drafts and pending attachments stay in the composer.
+
+If the continuation fails or you stop it, your next message carries the handoff again. TJ remembers a pending transfer across restarts and waits for your next message before retrying. Check for partial work before repeating an action.
+
 ## Antigravity
 
-When Google's Antigravity CLI (`agy`) is on `PATH` when TJ starts, a thread can run it instead of Claude. Pick **Antigravity** in the agent menu under the prompt box (the one that shows `Claude · <account>`) before the thread's first message. The same menu has **Use Antigravity for new threads in <project>**. A thread keeps the agent it started with.
+When Google's Antigravity CLI (`agy`) is on `PATH` when TJ starts, a thread can run it instead of Claude. Pick **Antigravity** in the agent menu under the prompt box (the one that shows `Claude · <account>`) before the thread's first message. The same menu has **Use Antigravity for new threads in <project>**.
 
 - **Sign in** once with **Sign in to Antigravity…** in that menu. It opens `agy` in a terminal, which offers Antigravity's sign-in methods. TJ uses whatever `agy` is signed in with; it has no Antigravity accounts of its own.
 - **Models and thinking level** come from Antigravity (Gemini, and Claude or GPT where your plan has them) and fill the model menu once a session has started. TJ remembers the list for the next thread.

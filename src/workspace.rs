@@ -670,6 +670,84 @@ impl Workspace {
 
     // ---------- threads ----------
 
+    fn thread_config(&mut self, thread_id: &str, cx: &mut Context<Self>) -> Option<(ThreadSetup, Backend)> {
+        let (project, meta) = self.state.thread(thread_id)?;
+        let account = self.accounts.resolve(meta.account.as_deref(), project.account.as_deref()).clone();
+        let project_path = project.path.clone();
+        let agent = meta.agent;
+        let claude = agent == AgentKind::Claude;
+        // A Claude session lives in its account's config directory; resume it only there.
+        let session_id =
+            meta.session_id.clone().filter(|_| !claude || meta.session_account.as_deref() == Some(&account.id));
+        let mode = meta.mode.or(project.mode).unwrap_or_default();
+        // The thread's own model and effort, else the project's, else `--model` / defaults.
+        // The project's and `--model` name Claude models, so other agents only have their own.
+        let (model_choice, effort) = if claude {
+            (
+                meta.model.clone().or(project.model.clone()).or(self.model.clone()),
+                meta.effort.clone().or(project.effort.clone()),
+            )
+        } else {
+            (meta.model.clone(), meta.effort.clone())
+        };
+        let setup = ThreadSetup {
+            handoff_from: meta.handoff_from,
+            model_choice: model_choice.clone(),
+            effort: effort.clone(),
+            title: meta.title.clone(),
+            named: meta.named,
+            session_id,
+            account_id: account.id.clone(),
+            account_name: account.name.clone(),
+            transcript: self.scripted.is_none().then(|| self.paths.transcript(&meta.id)),
+        };
+        let eighty_twenty = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.eighty_twenty);
+        let notes = std::env::current_exe().ok().map(|binary| {
+            Box::new(crate::agent::claude::NotesServer {
+                binary,
+                context: crate::notes_mcp::Context {
+                    file: crate::notes::notes_file(&self.paths.data_dir, &project.id),
+                    project_dir: project.path.clone(),
+                    project_name: project.name.clone(),
+                    thread: Some(meta.id.clone()),
+                    transcript: Some(self.paths.transcript(&meta.id)),
+                },
+            })
+        });
+        let backend = match self.scripted.take() {
+            Some(events) => Backend::Scripted(events),
+            None if matches!(agent, AgentKind::Codex | AgentKind::Antigravity) => Backend::Acp(AcpOptions {
+                model: model_choice,
+                effort,
+                permission_mode: mode,
+                eighty_twenty,
+                notes,
+                ..if agent == AgentKind::Codex {
+                    AcpOptions::codex(project.path.clone())
+                } else {
+                    AcpOptions::antigravity(project.path.clone())
+                }
+            }),
+            None => Backend::Claude(SessionOptions {
+                cwd: project.path.clone(),
+                config_dir: account.config_path(&self.home),
+                model: model_choice,
+                effort,
+                permission_mode: mode,
+                eighty_twenty,
+                notes,
+                ..Default::default()
+            }),
+        };
+        if agent == AgentKind::Codex {
+            self.load_codex_models(&project_path, cx);
+        } else if claude {
+            self.load_models(&account.id, cx);
+            self.load_commands(&account.id, &project_path, cx);
+        }
+        Some((setup, backend))
+    }
+
     /// The thread's view, created (and its transcript replayed) on first use.
     fn ensure_thread(
         &mut self,
@@ -677,74 +755,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ThreadView>> {
-        let (project, meta) = self.state.thread(thread_id)?;
         if !self.threads.contains_key(thread_id) {
-            let account = self.accounts.resolve(meta.account.as_deref(), project.account.as_deref()).clone();
-            let project_path = project.path.clone();
-            let agent = meta.agent;
-            let claude = agent == AgentKind::Claude;
-            // A Claude session lives in its account's config directory; resume it only there.
-            let session_id =
-                meta.session_id.clone().filter(|_| !claude || meta.session_account.as_deref() == Some(&account.id));
-            let mode = meta.mode.or(project.mode).unwrap_or_default();
-            // The thread's own model and effort, else the project's, else `--model` / defaults.
-            // The project's and `--model` name Claude models, so other agents only have their own.
-            let (model_choice, effort) = if claude {
-                (
-                    meta.model.clone().or(project.model.clone()).or(self.model.clone()),
-                    meta.effort.clone().or(project.effort.clone()),
-                )
-            } else {
-                (meta.model.clone(), meta.effort.clone())
-            };
-            let setup = ThreadSetup {
-                model_choice: model_choice.clone(),
-                effort: effort.clone(),
-                title: meta.title.clone(),
-                named: meta.named,
-                session_id,
-                account_id: account.id.clone(),
-                account_name: account.name.clone(),
-                transcript: self.scripted.is_none().then(|| self.paths.transcript(&meta.id)),
-            };
-            let eighty_twenty = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.eighty_twenty);
-            let notes = std::env::current_exe().ok().map(|binary| {
-                Box::new(crate::agent::claude::NotesServer {
-                    binary,
-                    context: crate::notes_mcp::Context {
-                        file: crate::notes::notes_file(&self.paths.data_dir, &project.id),
-                        project_dir: project.path.clone(),
-                        project_name: project.name.clone(),
-                        thread: Some(meta.id.clone()),
-                        transcript: Some(self.paths.transcript(&meta.id)),
-                    },
-                })
-            });
-            let backend = match self.scripted.take() {
-                Some(events) => Backend::Scripted(events),
-                None if matches!(agent, AgentKind::Codex | AgentKind::Antigravity) => Backend::Acp(AcpOptions {
-                    model: model_choice,
-                    effort,
-                    permission_mode: mode,
-                    eighty_twenty,
-                    notes,
-                    ..if agent == AgentKind::Codex {
-                        AcpOptions::codex(project.path.clone())
-                    } else {
-                        AcpOptions::antigravity(project.path.clone())
-                    }
-                }),
-                None => Backend::Claude(SessionOptions {
-                    cwd: project.path.clone(),
-                    config_dir: account.config_path(&self.home),
-                    model: model_choice,
-                    effort,
-                    permission_mode: mode,
-                    eighty_twenty,
-                    notes,
-                    ..Default::default()
-                }),
-            };
+            let (setup, backend) = self.thread_config(thread_id, cx)?;
             let owner = cx.entity().downgrade();
             let thread = cx.new(|cx| {
                 let mut thread = ThreadView::open(setup, backend, window, cx);
@@ -788,6 +800,7 @@ impl Workspace {
                     this.active = Some(id.clone());
                     match action {
                         ThreadAction::SwitchAccount(account) => this.switch_account(account, cx),
+                        ThreadAction::ContinueWith(agent) => this.continue_with(&id, *agent, cx),
                         ThreadAction::SwitchAgent(agent) => this.switch_agent(&id, *agent, window, cx),
                         ThreadAction::MakeAgentDefault => this.make_project_default_agent(cx),
                         ThreadAction::MakeAccountDefault => this.make_project_default_account(cx),
@@ -803,12 +816,6 @@ impl Workspace {
                     }
                 },
             ));
-            if agent == AgentKind::Codex {
-                self.load_codex_models(&project_path, cx);
-            } else if claude {
-                self.load_models(&account.id, cx);
-                self.load_commands(&account.id, &project_path, cx);
-            }
             self.threads.insert(thread_id.to_string(), thread);
             self.refresh_menus(cx);
         }
@@ -1062,6 +1069,7 @@ impl Workspace {
         let Some(meta) = self.state.thread_mut(thread_id) else { return };
         meta.named = named;
         meta.agent = agent;
+        meta.handoff_from = t.handoff_from;
         let changed = meta.title != title || meta.session_id != session_id;
         meta.title = title;
         meta.session_account = session_id.as_ref().map(|_| account_id.clone());
@@ -2033,6 +2041,38 @@ impl Workspace {
             }
         }
         crate::usage::Usage::finish_refresh(cx, usage_key);
+    }
+
+    fn continue_with(&mut self, id: &str, agent: AgentKind, cx: &mut Context<Self>) {
+        let Some(thread) = self.threads.get(id).cloned() else { return };
+        if !thread.update(cx, |t, cx| t.check_transfer(agent, cx)) {
+            return;
+        }
+        let Some(meta) = self.state.thread_mut(id) else { return };
+        let previous = meta.clone();
+        meta.handoff_from = Some(thread.read(cx).agent_kind);
+        meta.agent = agent;
+        meta.model = None;
+        meta.effort = None;
+        meta.session_id = None;
+        meta.session_account = None;
+        // Commit the destination and retry intent together before the transcript
+        // marker or any provider call. A restart can reconstruct a missing marker.
+        if let Err(err) = self.state.save(&self.paths) {
+            if let Some(meta) = self.state.thread_mut(id) {
+                *meta = previous;
+            }
+            self.save();
+            self.problem = Some(format!("Could not save handoff: {err:#}").into());
+            cx.notify();
+            return;
+        }
+        let Some((mut setup, backend)) = self.thread_config(id, cx) else { return };
+        setup.transcript = Some(self.paths.transcript(id));
+        thread.update(cx, |t, cx| t.continue_with(agent, setup, backend, cx));
+        self.sync_thread(id, cx);
+        self.refresh_menus(cx);
+        cx.notify();
     }
 
     /// Run a thread that hasn't started with another agent. Its view is made again for the
@@ -4531,6 +4571,156 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn agent_handoff_after_quota_failure_keeps_the_thread(cx: &mut TestAppContext) {
+        use crate::agent::{AgentEvent, AgentKind, ScriptedAgent, ScriptedCall};
+        let (window, workspace, paths, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let id = workspace.read_with(cx, |w, _| w.active.clone().unwrap());
+        workspace.update_in(cx, |w, win, cx| w.switch_agent(&id, AgentKind::Codex, win, cx));
+        let view = workspace.read_with(cx, |w, _| w.threads[&id].clone());
+        let (agent, _rx) = ScriptedAgent::start(vec![]);
+        let old_calls = agent.log.clone();
+        view.update_in(cx, |t, win, cx| {
+            t.attach_scripted(agent);
+            t.send("Repair the parser", cx);
+            t.handle(AgentEvent::SessionInfo { session_id: "old".into(), model: Some("old-model".into()) }, cx);
+            t.handle(AgentEvent::TextStarted, cx);
+            t.handle(AgentEvent::TextDelta("Found a missing case".into()), cx);
+            t.set_prompt("Unsent draft", win, cx);
+        });
+        workspace.update(cx, |w, cx| {
+            w.scripted = Some(vec![]);
+            w.continue_with(&id, AgentKind::Claude, cx);
+            assert!(w.scripted.is_some(), "running turn cannot be transferred");
+        });
+        view.update(cx, |t, cx| {
+            t.handle(
+                AgentEvent::TurnFinished {
+                    cost_usd: None,
+                    process_total_usd: None,
+                    duration_ms: None,
+                    is_error: true,
+                    error: Some("Quota exceeded".into()),
+                },
+                cx,
+            );
+            t.overview.goal = Some("Handle empty files".into());
+            t.touched.insert("parser.rs".into());
+        });
+        let before = old_calls.lock().unwrap().len();
+        workspace.update(cx, |w, cx| w.continue_with(&id, AgentKind::Claude, cx));
+        assert_eq!(old_calls.lock().unwrap().len(), before);
+        view.read_with(cx, |t, cx| {
+            assert_eq!(t.agent_kind, AgentKind::Claude);
+            assert_eq!(t.prompt_text(cx), "Unsent draft");
+            assert!(t.session_id.is_none() && t.model.is_none());
+            let calls = t.scripted_log.as_ref().unwrap().lock().unwrap();
+            let [ScriptedCall::Prompt(prompt)] = calls.as_slice() else { panic!("{calls:?}") };
+            assert!(prompt.contains(&paths.transcript(&id).display().to_string()));
+            assert!(prompt.contains(&crate::composer::files_dir(&paths.transcript(&id)).display().to_string()));
+            for part in ["Repair the parser", "Found a missing case", "Handle empty files", "parser.rs"] {
+                assert!(prompt.contains(part), "{prompt}");
+            }
+            assert!(!prompt.contains("Unsent draft"));
+        });
+        let saved = State::load(&paths).unwrap();
+        let meta = saved.thread(&id).unwrap().1;
+        assert_eq!(meta.agent, AgentKind::Claude);
+        assert!(meta.session_id.is_none());
+        assert_eq!(meta.handoff_from, Some(AgentKind::Codex));
+        workspace.update_in(cx, |w, win, cx| {
+            w.threads.remove(&id);
+            w.open_thread(&id, win, cx);
+            let t = w.threads[&id].read(cx);
+            assert!(t.has_pending_handoff(), "no target session was saved yet");
+            assert!(t.model.is_none());
+        });
+        // A session ID can arrive before the adapter delivers the queued prompt.
+        workspace.update_in(cx, |w, win, cx| {
+            w.threads.remove(&id);
+            let meta = w.state.thread_mut(&id).unwrap();
+            meta.session_id = Some("early".into());
+            meta.session_account = Some(view.read(cx).account_id.clone());
+            w.open_thread(&id, win, cx);
+            let t = w.threads[&id].read(cx);
+            assert_eq!(t.session_id.as_deref(), Some("early"));
+            assert!(t.has_pending_handoff());
+        });
+        workspace.update_in(cx, |w, win, cx| {
+            w.threads.remove(&id);
+            let meta = w.state.thread_mut(&id).unwrap();
+            meta.handoff_from = None;
+            meta.session_account = Some("different-account".into());
+            w.open_thread(&id, win, cx);
+            let t = w.threads[&id].read(cx);
+            assert!(t.session_id.is_none() && t.has_pending_handoff());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn agent_handoff_recovers_before_marker_and_chains_acp_targets(cx: &mut TestAppContext) {
+        use crate::agent::{AgentEvent, AgentKind, PermissionMode, ScriptedAgent, ScriptedCall};
+        let (window, workspace, paths, project) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let id = workspace.read_with(cx, |w, _| w.active.clone().unwrap());
+        let first = workspace.read_with(cx, |w, _| w.threads[&id].clone());
+        let finish = || AgentEvent::TurnFinished {
+            cost_usd: None,
+            process_total_usd: None,
+            duration_ms: None,
+            is_error: false,
+            error: None,
+        };
+        first.update(cx, |t, cx| {
+            t.attach_scripted(ScriptedAgent::start(vec![]).0);
+            t.send("Keep the parser compatible", cx);
+            t.handle(finish(), cx);
+            t.set_mode(PermissionMode::AcceptEdits, cx);
+        });
+        // Simulate a crash between the project save and the transcript append.
+        workspace.update_in(cx, |w, win, cx| {
+            let meta = w.state.thread_mut(&id).unwrap();
+            meta.agent = AgentKind::Codex;
+            meta.handoff_from = Some(AgentKind::Claude);
+            w.save();
+            w.threads.remove(&id);
+            w.state = State::load(&paths).unwrap();
+            w.open_thread(&id, win, cx);
+            let t = w.threads[&id].read(cx);
+            assert!(t.has_pending_handoff());
+            assert_eq!(t.agent_kind, AgentKind::Codex);
+        });
+        let view = workspace.read_with(cx, |w, _| w.threads[&id].clone());
+        for to in [AgentKind::Antigravity, AgentKind::Codex] {
+            workspace.update(cx, |w, cx| {
+                w.scripted = Some(vec![]);
+                w.continue_with(&id, to, cx);
+                let (_, super::Backend::Acp(options)) = w.thread_config(&id, cx).unwrap() else { panic!() };
+                assert_eq!(options.agent, to);
+                assert_eq!(options.cwd, project);
+                assert_eq!(options.permission_mode, PermissionMode::AcceptEdits);
+                assert!(options.resume.is_none());
+            });
+            view.update(cx, |t, cx| {
+                assert_eq!(t.agent_kind, to);
+                assert!(matches!(t.scripted_log.as_ref().unwrap().lock().unwrap().as_slice(),
+                    [ScriptedCall::Prompt(p)] if p.contains("Keep the parser compatible")));
+                t.handle(AgentEvent::SessionInfo { session_id: to.label().into(), model: None }, cx);
+                t.handle(finish(), cx);
+                assert!(!t.has_pending_handoff());
+            });
+        }
+        workspace.update_in(cx, |w, win, cx| {
+            w.threads.remove(&id);
+            w.state = State::load(&paths).unwrap();
+            w.open_thread(&id, win, cx);
+            let t = w.threads[&id].read(cx);
+            assert_eq!(t.session_id.as_deref(), Some(AgentKind::Codex.label()));
+            assert!(!t.has_pending_handoff());
+        });
+    }
+
+    #[gpui_kit::test]
     fn codex_session_model_effort_and_mode_survive_reopening(cx: &mut TestAppContext) {
         use crate::agent::{AgentKind, PermissionMode};
         let (window, workspace, paths, _) = open(cx);
@@ -4586,7 +4776,7 @@ mod tests {
         assert_eq!(menus.models, crate::agent::ModelChoice::unlisted(AgentKind::Antigravity));
         assert!(menus.commands.is_empty());
 
-        // Once the conversation has begun, the thread keeps its agent.
+        // The fresh-thread switch cannot bypass the explicit handoff.
         switched.update(cx, |t, cx| {
             t.handle(AgentEvent::TextStarted, cx);
             t.handle(AgentEvent::TextDelta("Hello".into()), cx);
