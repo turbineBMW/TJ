@@ -2,13 +2,14 @@
 //! answers stream in side by side as tabs, then hand the chosen ones to a builder.
 use super::*;
 use crate::{
+    changes::{Review, ReviewScope},
     council::{Handoff, Kind},
     helper::{self, Choice, MenuOption, Progress},
 };
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Selectable as _;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Enter, Escape, IndentInline, InlineToken, MoveDown, MoveUp, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter, IndentInline, InlineToken, MoveDown, MoveUp, Textarea, TextareaState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::{TextView, TextViewState};
@@ -49,18 +50,49 @@ enum Stage {
     Handoff,
 }
 
+/// Sidebar priority when both kinds are open on one thread.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CouncilStatus {
+    Attention,
+    Running,
+    Ready,
+    Draft,
+}
+
+impl CouncilStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Attention => "needs attention",
+            Self::Running => "running",
+            Self::Ready => "ready",
+            Self::Draft => "draft",
+        }
+    }
+}
+
 /// The `@file` picker under the request box.
 struct Mention {
     matches: Vec<String>,
     selected: usize,
 }
 
-pub(super) struct Council {
+pub(crate) struct Council {
+    focus: FocusHandle,
     workspace: WeakEntity<Workspace>,
     origin: String,
     root: PathBuf,
     kind: Kind,
     input: Entity<TextareaState>,
+    scope: Option<ReviewScope>,
+    latest_local: bool,
+    branch_local: bool,
+    base: Entity<InputState>,
+    detected: String,
+    summary: String,
+    preview_id: Option<u64>,
+    defaults_task: Option<Task<()>>,
+    preview_task: Option<Task<()>>,
+    reviewed: String,
     members: Vec<Choice>,
     replies: Vec<Reply>,
     tab: usize,
@@ -121,7 +153,26 @@ impl Workspace {
                     }
                 })
                 .detach();
+                let base = cx.new(|cx| InputState::new(window, cx).placeholder("Enter a local or remote branch"));
+                cx.subscribe(&base, |this: &mut Council, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.error = None;
+                        this.preview(true, cx);
+                    }
+                })
+                .detach();
                 Council {
+                    scope: None,
+                    latest_local: false,
+                    branch_local: true,
+                    base,
+                    detected: String::new(),
+                    summary: String::new(),
+                    preview_id: None,
+                    defaults_task: None,
+                    preview_task: None,
+                    reviewed: String::new(),
+                    focus: cx.focus_handle(),
                     workspace: workspace.downgrade(),
                     origin: id.to_owned(),
                     root,
@@ -146,20 +197,63 @@ impl Workspace {
             if let Some(old) = self.councils.insert(key, view.clone()) {
                 old.update(cx, |old, _| old.cancel.store(true, Ordering::Relaxed));
             }
+            // Refresh the sidebar and resume buttons on transitions, not every streamed token.
+            let mut last = view.read(cx).status();
+            cx.observe(&view, move |w, view, cx| {
+                let council = view.read(cx);
+                let status = council.status();
+                if status != last {
+                    last = status;
+                    if let Some(thread) = w.threads.get(&council.origin) {
+                        thread.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.notify();
+                }
+            })
+            .detach();
             view
         };
-        let shown = view.clone();
-        let title = match kind {
-            Kind::Plan => "Council plan",
-            Kind::Review => "Council review",
-        };
-        window.open_dialog(cx, move |dialog, window, _| {
-            let width = (window.viewport_size().width * 0.92).min(px(1080.));
-            dialog.w(width).title(title).on_ok(|_, _, _| false).child(shown.clone())
-        });
-        if view.read(cx).stage == Stage::Setup {
-            view.read(cx).input.clone().update(cx, |i, cx| i.focus(window, cx));
+        view.update(cx, |v, cx| v.refresh_review(cx));
+        if let Some(thread) = self.threads.get(id) {
+            window.focus(&view.read(cx).preferred_focus(cx), cx);
+            thread.update(cx, |t, cx| {
+                t.council = Some(view);
+                cx.notify();
+            });
+            cx.notify();
         }
+    }
+
+    pub(super) fn forget_councils(&mut self, id: &str, cx: &App) {
+        for kind in [Kind::Plan, Kind::Review] {
+            if let Some(view) = self.councils.remove(&(id.to_owned(), kind)) {
+                view.read(cx).cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn councils_for<'a>(&'a self, id: &'a str) -> impl Iterator<Item = (Kind, &'a Entity<Council>)> + 'a {
+        [Kind::Plan, Kind::Review]
+            .into_iter()
+            .filter_map(move |kind| self.councils.get(&(id.to_owned(), kind)).map(|view| (kind, view)))
+    }
+
+    pub(super) fn council_status(&self, id: &str, cx: &App) -> Option<String> {
+        let status = self.councils_for(id).map(|(_, v)| v.read(cx).status()).min()?;
+        Some(format!("Council · {}", status.label()))
+    }
+
+    pub(crate) fn council_buttons(&self, id: &str, cx: &Context<ThreadView>) -> Vec<Button> {
+        self.councils_for(id)
+            .map(|(kind, view)| {
+                let v = view.read(cx);
+                Button::new(kind.name())
+                    .small()
+                    .outline()
+                    .label(format!("Resume {} · {}", v.title(), v.status().label()))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(ThreadAction::Council(kind, String::new()))))
+            })
+            .collect()
     }
 
     fn council_options(&self) -> Vec<MenuOption> {
@@ -201,7 +295,185 @@ fn seconds(d: Duration) -> String {
 }
 
 impl Council {
+    fn title(&self) -> &'static str {
+        match self.kind {
+            Kind::Plan => "Council plan",
+            Kind::Review => "Council review",
+        }
+    }
+
+    fn status(&self) -> CouncilStatus {
+        if self.replies.iter().any(|r| matches!(r.answer, Answer::Working)) {
+            CouncilStatus::Running
+        } else if self.error.is_some() || self.replies.iter().any(|r| matches!(r.answer, Answer::Failed(_))) {
+            CouncilStatus::Attention
+        } else if self.stage == Stage::Setup {
+            CouncilStatus::Draft
+        } else {
+            CouncilStatus::Ready
+        }
+    }
+
+    pub(crate) fn preferred_focus(&self, cx: &App) -> FocusHandle {
+        if self.stage == Stage::Setup { self.input.focus_handle(cx) } else { self.focus.clone() }
+    }
+
+    pub(crate) fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mention = None;
+        if let Some(workspace) = self.workspace.upgrade()
+            && let Some(thread) = workspace.read(cx).threads.get(&self.origin).cloned()
+        {
+            thread.update(cx, |t, cx| {
+                t.council = None;
+                window.focus(&t.prompt_focus(cx), cx);
+                cx.notify();
+            });
+            workspace.update(cx, |w, cx| w.mark_shown_seen(cx));
+        }
+    }
+
+    fn review(&self, cx: &App) -> Option<Review> {
+        let scope = self.scope?;
+        let base = self.base.read(cx).value().trim().to_owned();
+        Some(Review {
+            scope,
+            local: match scope {
+                ReviewScope::Local => true,
+                ReviewScope::Latest => self.latest_local,
+                ReviewScope::Branch => self.branch_local,
+            },
+            base: if base.is_empty() { self.detected.clone() } else { base },
+        })
+    }
+
+    // A scope click during detection must survive without cancelling base discovery.
+    fn refresh_review(&mut self, cx: &mut Context<Self>) {
+        if self.kind != Kind::Review || self.stage != Stage::Setup {
+            return;
+        }
+        self.preview_task = None;
+        self.preview_id = None;
+        self.summary = "Checking changes…".into();
+        let root = self.root.clone();
+        self.defaults_task = Some(cx.spawn(async move |this, cx| {
+            let defaults = cx.background_executor().spawn(async move { crate::changes::review_defaults(&root) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.defaults_task = None;
+                match defaults {
+                    Ok((scope, base)) => {
+                        this.scope.get_or_insert(scope);
+                        this.detected = base;
+                        this.preview(false, cx);
+                    }
+                    Err(e) => this.summary = e.to_string(),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn preview(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        if self.stage != Stage::Setup || self.defaults_task.is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(review) = self.review(cx) else { return };
+        self.preview_id = None;
+        self.summary = "Checking changes…".into();
+        let root = self.root.clone();
+        self.preview_task = Some(cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    review.collect(&root).map(|(label, changes)| {
+                        let count = changes.files.len();
+                        (
+                            (count > 0).then(|| changes.review_id(&label)),
+                            format!("{label} · {count} files · +{} −{}", changes.additions(), changes.deletions()),
+                        )
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                (this.preview_id, this.summary) = result.unwrap_or_else(|e| (None, e.to_string()));
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn render_scope(&self, cx: &mut Context<Self>) -> Div {
+        use ReviewScope::*;
+        let mut row = h_flex().gap_2().flex_wrap().child("Review scope");
+        for scope in [Local, Latest, Branch] {
+            let selected = self.scope == Some(scope);
+            row = row.child(
+                Button::new(scope.label())
+                    .small()
+                    .label(scope.label())
+                    .selected(selected)
+                    .map(|b| if selected { b.primary() } else { b.outline() })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.error = None;
+                        this.scope = Some(scope);
+                        this.preview(false, cx);
+                        window.focus(&this.input.focus_handle(cx), cx);
+                    })),
+            );
+        }
+        if let Some(review) = self.review(cx)
+            && review.scope != Local
+        {
+            row = row.child(
+                Checkbox::new("local-edits").label("Include uncommitted changes").checked(review.local).on_click(
+                    cx.listener(|this, on: &bool, _, cx| {
+                        this.error = None;
+                        if this.scope == Some(Branch) {
+                            this.branch_local = *on;
+                        } else {
+                            this.latest_local = *on;
+                        }
+                        this.preview(false, cx);
+                    }),
+                ),
+            );
+        }
+        v_flex()
+            .gap_1()
+            .child(row)
+            .when(self.scope == Some(Branch), |el| {
+                let label = if self.detected.is_empty() {
+                    "Base branch".to_string()
+                } else {
+                    format!("Base branch (default {})", self.detected.trim_start_matches("refs/remotes/"))
+                };
+                el.child(h_flex().gap_2().child(label).child(div().flex_1().child(Input::new(&self.base).xsmall())))
+            })
+            .child(h_flex().gap_2().child(div().text_xs().child(self.summary.clone())).child(
+                Button::new("refresh-review").small().ghost().label("Refresh").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.error = None;
+                        this.refresh_review(cx);
+                    },
+                )),
+            ))
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(cx);
+        window.focus(&self.preferred_focus(cx), cx);
+    }
+
     fn run(&mut self, cx: &mut Context<Self>) {
+        if self.stage != Stage::Setup || (self.kind == Kind::Review && self.preview_id.is_none()) {
+            return;
+        }
+        let review = self.review(cx);
+        let preview = self.preview_id;
         let Some(workspace) = self.workspace.upgrade() else { return };
         let options = workspace.read(cx).council_options();
         let selected: Vec<_> = options.iter().filter(|o| self.members.contains(&o.choice)).collect();
@@ -245,7 +517,10 @@ impl Council {
             .collect();
         let (root, kind, generation) = (self.root.clone(), self.kind, self.generation);
         cx.spawn(async move |this, cx| {
-            let snapshot = cx.background_executor().spawn(async move { kind.snapshot(&root, &prompt) }).await;
+            let snapshot = cx
+                .background_executor()
+                .spawn(async move { kind.snapshot(&root, &prompt, review.as_ref().zip(preview)) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -255,8 +530,10 @@ impl Council {
                         this.error = Some(e.to_string());
                         this.replies.clear();
                         this.stage = Stage::Setup;
+                        this.refresh_review(cx);
                     }
-                    Ok(data) => {
+                    Ok((data, scope)) => {
+                        this.reviewed = scope;
                         this.snapshot = Some(Arc::new(data));
                         // Stop all while the data was collected: nothing starts (Retry still can).
                         let stopped = this.cancel.load(Ordering::Relaxed);
@@ -395,6 +672,7 @@ impl Council {
         self.replies.clear();
         self.builder = None;
         self.stage = Stage::Setup;
+        self.refresh_review(cx);
         self.error = None;
         cx.notify();
     }
@@ -409,7 +687,8 @@ impl Council {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else { return };
-        let Some(message) = self.kind.handoff(self.input.read(cx).value().trim(), &self.selected(), self.how) else {
+        let focus = format!("{}{}", self.reviewed, self.input.read(cx).value().trim());
+        let Some(message) = self.kind.handoff(&focus, &self.selected(), self.how) else {
             return;
         };
         let result = workspace.update(cx, |w, cx| -> anyhow::Result<()> {
@@ -431,18 +710,21 @@ impl Council {
             } else {
                 self.origin.clone()
             };
+            let origin = origin.clone();
+            let thread =
+                w.ensure_thread(&id, window, cx).ok_or_else(|| anyhow::anyhow!("Could not open the builder"))?;
+            origin.update(cx, |t, cx| {
+                t.council = None;
+                cx.notify();
+            });
             w.open_thread(&id, window, cx);
-            let thread = w.threads.get(&id).ok_or_else(|| anyhow::anyhow!("Could not open the builder"))?;
             thread.update(cx, |t, cx| t.send(&message, cx));
             w.councils.remove(&(self.origin.clone(), self.kind));
             Ok(())
         });
-        match result {
-            Ok(()) => window.close_dialog(cx),
-            Err(e) => {
-                self.error = Some(e.to_string());
-                cx.notify();
-            }
+        if let Err(e) = result {
+            self.error = Some(e.to_string());
+            cx.notify();
         }
     }
 
@@ -570,7 +852,7 @@ impl Council {
     // ---------- rendering ----------
 
     /// The request box, with `@file` chips and the picker.
-    fn render_input(&self, cx: &mut Context<Self>) -> Div {
+    fn render_input(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let (chip, chip_fg) = (cx.theme().primary.opacity(0.16), cx.theme().foreground);
         v_flex()
             .relative()
@@ -594,13 +876,16 @@ impl Council {
                     cx.stop_propagation();
                 }
             }))
-            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                if this.mention.take().is_some() {
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-            }))
-            .child(Textarea::new(&self.input).token(move |token, _, _| {
+            .rounded_md()
+            .border_1()
+            .border_color(if self.input.focus_handle(cx).is_focused(window) {
+                cx.theme().primary
+            } else {
+                cx.theme().border
+            })
+            .bg(cx.theme().secondary)
+            .p_2()
+            .child(Textarea::new(&self.input).appearance(false).token(move |token, _, _| {
                 h_flex()
                     .gap_1()
                     .px_1()
@@ -610,6 +895,7 @@ impl Council {
                     .child(gpui_kit::component::Icon::new(IconName::File).xsmall())
                     .child(token.token().label().clone())
             }))
+            .child(crate::caret::overlay_growing(&self.input, cx.theme().secondary))
             .children(self.render_mention(cx))
     }
 
@@ -659,14 +945,14 @@ impl Council {
         rows
     }
 
-    fn render_setup(&self, height: Pixels, cx: &mut Context<Self>) -> (Div, Div) {
+    fn render_setup(&self, height: Pixels, window: &Window, cx: &mut Context<Self>) -> (Div, Div) {
         let muted = cx.theme().muted_foreground;
         let Some(workspace) = self.workspace.upgrade() else { return (v_flex(), h_flex()) };
         let options = workspace.read(cx).council_options();
         let hint = match self.kind {
             Kind::Plan => "Each model gets your request, the project's file list and any @files. Nothing else.",
             Kind::Review => {
-                "Each model gets your focus, the local Git diff (including eligible untracked files) and any @files."
+                "Each model gets your focus, the selected diff (local edits include up to 200 untracked files ≤512 KiB each) and any @files."
             }
         };
         let files = crate::council::mentions(&self.input.read(cx).value());
@@ -688,7 +974,8 @@ impl Council {
         );
         let body = v_flex()
             .gap_2()
-            .child(self.render_input(cx))
+            .when(self.kind == Kind::Review, |el| el.child(self.render_scope(cx)))
+            .child(self.render_input(window, cx))
             .child(div().text_xs().text_color(muted).child(hint))
             .when(!files.is_empty(), |el| {
                 el.child(div().text_xs().text_color(muted).child(format!("Files sent along: {}", files.join(", "))))
@@ -722,9 +1009,12 @@ impl Council {
         let footer = h_flex().gap_2().justify_end().child(
             Button::new("run-council")
                 .primary()
-                .disabled(count == 0)
+                .disabled(count == 0 || (self.kind == Kind::Review && self.preview_id.is_none()))
+                .tooltip("Ctrl+Enter")
                 .label(if count == 0 { "Run council".to_string() } else { format!("Run council ({count})") })
-                .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.submit(window, cx);
+                })),
         );
         (body, footer)
     }
@@ -828,11 +1118,10 @@ impl Council {
                 format!("{count} of {} selected", self.replies.len())
             }))
             .child(div().flex_1())
-            .child(
-                Button::new("reset")
-                    .label("Edit request")
-                    .on_click(cx.listener(|this, _, _, cx| this.edit_request(cx))),
-            )
+            .child(Button::new("reset").label("Edit request").on_click(cx.listener(|this, _, window, cx| {
+                this.edit_request(cx);
+                window.focus(&this.preferred_focus(cx), cx);
+            })))
             .when(working > 0, |el| {
                 el.child(Button::new("stop").label("Stop all").on_click(cx.listener(|this, _, _, cx| this.stop(cx))))
             })
@@ -967,16 +1256,56 @@ impl Render for Council {
         let danger = cx.theme().danger;
         let height = (window.viewport_size().height * 0.55).clamp(px(220.), px(640.));
         let (body, footer) = match self.stage {
-            Stage::Setup => self.render_setup(height, cx),
+            Stage::Setup => self.render_setup(height, window, cx),
             Stage::Results => self.render_results(height, cx),
             Stage::Handoff => self.render_handoff(height, cx),
         };
         v_flex()
+            .id("session-council")
+            .debug_selector(|| "session-council".into())
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let k = &event.keystroke;
+                if k.key == "enter"
+                    && k.modifiers.control
+                    && !k.modifiers.shift
+                    && !k.modifiers.alt
+                    && !k.modifiers.platform
+                    && this.stage == Stage::Setup
+                    && this.input.focus_handle(cx).is_focused(window)
+                {
+                    cx.stop_propagation();
+                    if !event.is_held {
+                        this.submit(window, cx);
+                    }
+                    return;
+                }
+                if event.keystroke.key == "escape" {
+                    if !event.is_held && this.mention.take().is_none() {
+                        this.hide(window, cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .size_full()
+            .overflow_y_scroll()
+            .bg(cx.theme().background)
+            .p_3()
             .gap_3()
             .text_sm()
-            .child(body)
+            .child(
+                h_flex().justify_between().child(div().font_weight(FontWeight::SEMIBOLD).child(self.title())).child(
+                    Button::new("hide-council")
+                        .small()
+                        .ghost()
+                        .label("Hide")
+                        .on_click(cx.listener(|this, _, window, cx| this.hide(window, cx))),
+                ),
+            )
+            .child(body.flex_none())
             .when_some(self.error.clone(), |s, e| s.child(div().text_color(danger).child(e)))
-            .child(footer)
+            .child(footer.flex_wrap().flex_none())
     }
 }
 
@@ -984,6 +1313,136 @@ impl Render for Council {
 mod tests {
     use super::{Answer, Handoff, Stage, State, helper};
     use gpui_kit::{TestAppContext, VisualTestContext, test::TestWindowExt as _};
+
+    #[gpui_kit::test]
+    fn council_shows_pending_question_and_preserves_draft(cx: &mut TestAppContext) {
+        use crate::council::Kind;
+        let (window, workspace, _, _) = super::super::tests::open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (thread, id) = workspace.update_in(cx, |w, window, cx| {
+            w.window_active = true;
+            let id = w.active.clone().unwrap();
+            w.open_council(&id, Kind::Plan, "draft", window, cx);
+            (w.threads[&id].clone(), id)
+        });
+        thread.update(cx, |t, cx| t.handle(crate::agent::AgentEvent::PermissionRequested(crate::agent::PermissionRequest {
+            id: "q1".into(), tool_name: "AskUserQuestion".into(), tool_use_id: None, description: None,
+            input: serde_json::json!({"questions":[{"question":"Which?", "header":"Choose", "multiSelect":false, "options":[{"label":"Yes","description":""}]}]}),
+            suggestions: vec![], reason: None, no_standing_grant: false,
+        }), cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        workspace.read_with(cx, |w, _| assert!(w.state.thread(&id).unwrap().1.unseen.is_some()));
+        cx.update(|window, cx| window.click(gpui_kit::SharedString::from("show-pending-thread"), cx));
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.debug_bounds("question-panel").is_some());
+        workspace.read_with(cx, |w, cx| {
+            assert!(w.state.thread(&id).unwrap().1.unseen.is_none());
+            assert_eq!(w.councils[&(id, Kind::Plan)].read(cx).input.read(cx).value().as_ref(), "draft");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn both_council_prompts_animate_typed_letters(cx: &mut TestAppContext) {
+        use crate::council::Kind;
+        let (window, workspace, _, _root) = super::super::tests::open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|_, cx| crate::caret::init(cx));
+        for kind in [Kind::Plan, Kind::Review] {
+            workspace.update_in(cx, |w, window, cx| {
+                let id = w.active.clone().unwrap();
+                w.open_council(&id, kind, "hell", window, cx);
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            cx.simulate_keystrokes("end");
+            cx.update(|window, cx| window.render_frame(cx));
+            cx.simulate_keystrokes("o");
+            cx.update(|window, cx| window.render_frame(cx));
+            assert_eq!(cx.update(|_, cx| crate::caret::growing_letters(cx)), 1);
+            cx.simulate_keystrokes("backspace");
+            cx.update(|window, cx| window.render_frame(cx));
+            assert_eq!(cx.update(|_, cx| crate::caret::growing_letters(cx)), 0);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn councils_follow_their_threads_and_escape_preserves_the_draft(cx: &mut TestAppContext) {
+        use crate::council::Kind;
+        let (window, workspace, _, _root) = super::super::tests::open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (first, plan) = workspace.update_in(cx, |w, window, cx| {
+            let id = w.active.clone().unwrap();
+            w.open_council(&id, Kind::Plan, "draft one", window, cx);
+            (id.clone(), w.councils[&(id, Kind::Plan)].clone())
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.debug_bounds("session-council").is_some());
+        let second = workspace.update_in(cx, |w, window, cx| {
+            let project = w.active_project().unwrap().id.clone();
+            w.new_thread(&project, window, cx);
+            w.active.clone().unwrap()
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.debug_bounds("session-council").is_none());
+        workspace.update_in(cx, |w, window, cx| {
+            w.open_council(&second, Kind::Review, "draft two", window, cx);
+            w.open_thread(&first, window, cx);
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.update(|window, cx| plan.read(cx).preferred_focus(cx).is_focused(window)));
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.debug_bounds("session-council").is_none());
+        cx.update(|window, cx| window.click(gpui_kit::SharedString::from("council-plan"), cx));
+        cx.run_until_parked();
+        workspace.update_in(cx, |w, window, cx| {
+            assert_eq!(w.councils.len(), 2);
+            assert_eq!(w.active_thread().unwrap().read(cx).council.as_ref(), Some(&plan));
+            assert_eq!(plan.read(cx).input.read(cx).value().as_ref(), "draft one");
+            w.delete_thread(&first, window, cx);
+            assert!(plan.read(cx).cancel.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(w.councils.len(), 1);
+            assert_eq!(w.councils[&(second, Kind::Review)].read(cx).input.read(cx).value().as_ref(), "draft two");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn background_councils_finish_in_their_own_sessions(cx: &mut TestAppContext) {
+        use crate::council::Kind;
+        let (window, workspace, _, _root) = super::super::tests::open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let ids = workspace.update_in(cx, |w, window, cx| {
+            let first = w.active.clone().unwrap();
+            let project = w.active_project().unwrap().id.clone();
+            w.open_council(&first, Kind::Plan, "first request", window, cx);
+            w.new_thread(&project, window, cx);
+            let second = w.active.clone().unwrap();
+            w.open_council(&second, Kind::Plan, "second request", window, cx);
+            [first, second]
+        });
+        let member = workspace.read_with(cx, |w, _| w.council_options()[0].choice.clone());
+        cx.update(|_, cx| {
+            for id in &ids {
+                let view = workspace.read(cx).councils[&(id.clone(), Kind::Plan)].clone();
+                view.update(cx, |v, cx| {
+                    v.members = vec![member.clone()];
+                    v.ask = |_, _, data, _, _| Ok(data.to_owned());
+                    v.run(cx);
+                });
+            }
+            for id in &ids {
+                assert_eq!(workspace.read(cx).council_status(id, cx).as_deref(), Some("Council · running"));
+            }
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, cx| {
+            assert_eq!(w.active.as_ref(), Some(&ids[1]));
+            for (id, request) in ids.iter().zip(["first request", "second request"]) {
+                assert_eq!(w.council_status(id, cx).as_deref(), Some("Council · ready"));
+                let view = w.councils[&(id.clone(), Kind::Plan)].read(cx);
+                assert!(view.selected()[0].1.contains(request));
+            }
+        });
+    }
 
     #[gpui_kit::test]
     fn council_streams_answers_and_sends_selected_ones_to_new_thread(cx: &mut TestAppContext) {
@@ -1012,8 +1471,9 @@ mod tests {
                 on(helper::Progress::Text("draft ".into()));
                 Ok(format!("proposal-for-{model}!"))
             };
-            v.run(cx);
         });
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("ctrl-enter");
         cx.run_until_parked();
         assert_eq!(State::load(&paths).unwrap().councils["council-plan"], choices);
         cx.update(|window, cx| window.render_frame(cx));
@@ -1045,6 +1505,104 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn review_refresh_keeps_scope_and_recovers_from_a_hidden_stale_preview(cx: &mut TestAppContext) {
+        use crate::{changes::ReviewScope, council::Kind};
+        let (window, workspace, _, root) = super::super::tests::open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git").current_dir(&root).args(args).status().unwrap().success())
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ]);
+        for name in ["refs/remotes/origin/main", "refs/remotes/origin/dev"] {
+            git(&["update-ref", name, "HEAD"]);
+        }
+        git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        std::fs::write(root.join("new.rs"), "draft").unwrap();
+        let (view, id) = workspace.update_in(cx, |w, window, cx| {
+            let id = w.active.clone().unwrap();
+            w.open_council(&id, Kind::Review, "", window, cx);
+            let view = w.councils[&(id.clone(), Kind::Review)].clone();
+            let member = w.council_options()[0].choice.clone();
+            view.update(cx, |v, cx| {
+                v.members = vec![member];
+                v.ask = |_, _, _, _, _| panic!("stale preview sent");
+                v.scope = Some(ReviewScope::Branch);
+                v.preview(false, cx);
+            });
+            (view, id)
+        });
+        cx.run_until_parked();
+        git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev"]);
+        view.update(cx, |v, cx| {
+            assert_eq!(v.detected, "refs/remotes/origin/main");
+            assert_eq!(v.scope, Some(ReviewScope::Branch));
+            assert!(v.preview_id.is_some());
+            v.refresh_review(cx);
+        });
+        cx.run_until_parked();
+        std::fs::write(root.join("new.rs"), "changed").unwrap();
+        view.update_in(cx, |v, window, cx| {
+            assert_eq!(v.detected, "refs/remotes/origin/dev");
+            v.run(cx);
+            v.hide(window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |w, window, cx| w.open_council(&id, Kind::Review, "", window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert!(v.error.as_deref().unwrap().contains("Changes since preview"));
+            assert!(v.preview_id.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clean_council_review_submits_latest_commit(cx: &mut TestAppContext) {
+        use crate::{changes::ReviewScope, council::Kind};
+        let (window, workspace, _, root) = super::super::tests::open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        std::fs::write(root.join("new.rs"), "committed change\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-qm", "initial"],
+        ] {
+            assert!(std::process::Command::new("git").current_dir(&root).args(args).status().unwrap().success());
+        }
+        let view = workspace.update_in(cx, |w, window, cx| {
+            let id = w.active.clone().unwrap();
+            w.open_council(&id, Kind::Review, "", window, cx);
+            let view = w.councils[&(id, Kind::Review)].clone();
+            let member = w.council_options()[0].choice.clone();
+            view.update(cx, |v, _| {
+                v.members = vec![member];
+                v.ask = |_, _, data, _, _| Ok(data.to_owned());
+            });
+            view
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.scope, Some(ReviewScope::Latest));
+            assert!(!v.latest_local && v.branch_local);
+            assert!(v.replies[0].text.contains("Review scope: Latest commit"));
+            assert!(v.replies[0].text.contains("+committed change"));
+        });
+    }
+
+    #[gpui_kit::test]
     fn council_review_keeps_successes_retries_failures_and_sends_to_current_thread(cx: &mut TestAppContext) {
         let (window, workspace, _, root) = super::super::tests::open_quiet(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
@@ -1066,7 +1624,7 @@ mod tests {
             let choices = w.council_options().into_iter().map(|o| o.choice).collect::<Vec<_>>();
             (view, choices)
         });
-        view.update(cx, |v, cx| {
+        view.update(cx, |v, _| {
             v.members = choices;
             v.ask = |kind, target, data, _, _| {
                 assert_eq!(kind, crate::council::Kind::Review);
@@ -1075,8 +1633,9 @@ mod tests {
                 anyhow::ensure!(model != "haiku", "provider failed");
                 Ok(format!("finding-{model}"))
             };
-            v.run(cx);
         });
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("ctrl-enter");
         cx.run_until_parked();
         cx.update(|window, cx| window.render_frame(cx));
         let failed = view.update(cx, |v, cx| {
@@ -1103,6 +1662,7 @@ mod tests {
                 sent.contains("finding-opus") && sent.contains("finding-sonnet") && sent.contains("finding-retried")
             );
             assert!(sent.contains("wait for my answer before editing"));
+            assert!(sent.contains("Review scope: Uncommitted"));
             assert!(!sent.contains("provider failed"));
         });
     }

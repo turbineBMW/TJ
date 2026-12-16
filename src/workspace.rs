@@ -37,7 +37,7 @@ use crate::thread::{
 };
 use gpui_kit::assets::IconName;
 
-mod council_view;
+pub(crate) mod council_view;
 mod publish;
 use publish::Page as ProjectPage;
 
@@ -1046,7 +1046,9 @@ impl Workspace {
         let Some(view) = self.ensure_thread(thread_id, window, cx) else { return };
         let Some(project_id) = self.state.thread(thread_id).map(|(p, _)| p.id.clone()) else { return };
         self.select_thread(&project_id, thread_id);
-        self.mark_seen(thread_id);
+        if view.read(cx).council.is_none() {
+            self.mark_seen(thread_id);
+        }
         let start = Some((thread_id.to_string(), view.clone()));
         if let Some(panes) = self.project_panes(&project_id, start, window, cx) {
             let id = thread_id.to_string();
@@ -1130,6 +1132,7 @@ impl Workspace {
     fn on_screen(&self, thread_id: &str, cx: &App) -> bool {
         self.window_active
             && self.active.as_deref() == Some(thread_id)
+            && self.threads.get(thread_id).is_none_or(|t| t.read(cx).council.is_none())
             && self.active_project().and_then(|p| self.panes.get(&p.id)).is_some_and(|p| p.read(cx).agent_on_show())
     }
 
@@ -1183,6 +1186,12 @@ impl Workspace {
         }
         match response.action_id {
             None => {
+                if let Some(thread) = self.threads.get(&thread_id) {
+                    thread.update(cx, |t, cx| {
+                        t.council = None;
+                        cx.notify();
+                    });
+                }
                 self.open_thread(&thread_id, window, cx);
                 window.activate_window();
                 attention::focus_on_hyprland();
@@ -1371,6 +1380,7 @@ impl Workspace {
         }
         self.renaming.take_if(|(target, _)| matches!(target, RenameTarget::Thread(id) if id == thread_id));
         // Dropping the view ends its Claude process.
+        self.forget_councils(thread_id, cx);
         self.threads.remove(thread_id);
         self.state.remove_thread(thread_id);
         self.paths.delete_thread_files(thread_id);
@@ -1422,6 +1432,7 @@ impl Workspace {
         let project_id = project.id.as_str();
         self.found_icons.remove(project_id);
         for meta in &project.threads {
+            self.forget_councils(&meta.id, cx);
             self.threads.remove(&meta.id);
         }
         // Its panes go too: their terminals' shells end with them.
@@ -1493,6 +1504,7 @@ impl Workspace {
         // Threads deleted on another machine.
         let gone: Vec<String> = self.threads.keys().filter(|id| self.state.thread(id).is_none()).cloned().collect();
         for id in gone {
+            self.forget_councils(&id, cx);
             self.threads.remove(&id);
             if self.active.as_deref() == Some(id.as_str()) {
                 self.active = None;
@@ -3443,6 +3455,9 @@ impl Workspace {
                         .child(crate::caret::overlay(&input)),
                 ),
                 None => el.child(label),
+            })
+            .when_some(self.council_status(&meta.id, cx), |el, status| {
+                el.child(div().flex_none().text_xs().text_color(waiting).child(status))
             })
             .when_some(dot, |el, color| el.child(div().size_2().rounded_full().bg(color)))
             .when_some(unseen_mark, |el, (icon, color, tip)| {

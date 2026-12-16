@@ -1,6 +1,6 @@
-//! Claude's questions (AskUserQuestion), answered in a modal over the conversation.
+//! Claude's questions (AskUserQuestion), answered in a panel below the conversation.
 //!
-//! The modal lists every question. The open one shows its options and an "Other" field; the
+//! The panel lists every question. The open one shows its options and an "Other" field; the
 //! others fold to one line, with the answer once there is one. Answering a question folds it
 //! and opens the next unanswered one. With several questions, a last review step sends them
 //! all; a single question is sent as soon as it's answered.
@@ -8,7 +8,7 @@
 //! Everything works from the keyboard (ROADMAP.md, "Keyboard rules"): Up/Down move, 1-9 pick,
 //! Space ticks a multi-select option, Enter chooses (or finishes a multi-select), Left/Right
 //! go to the previous or next question, and Escape leaves the "Other" field or closes the
-//! modal. Closing leaves the question waiting; its card in the conversation opens it again.
+//! panel. Closing leaves the question waiting; its card in the conversation opens it again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,11 +28,10 @@ use crate::agent::Decision;
 /// Key context of the open question's option list. The "Other" field sits outside it, so
 /// typing there (Space, arrows) never reaches these bindings.
 const LIST_CONTEXT: &str = "QuestionList";
-/// Key context of the whole modal, the "Other" field included.
-const MODAL_CONTEXT: &str = "QuestionModal";
-const MODAL_WIDTH: f32 = 640.;
+/// Key context of the whole panel, the "Other" field included.
+const PANEL_CONTEXT: &str = "QuestionPanel";
 
-/// The icon on question cards and the question modal.
+/// The icon on question cards and the question panel.
 pub(super) const ICON: IconName = IconName::CircleQuestionMark;
 
 /// The question card's colour: ANSI purple from the theme's terminal palette, matching Notes'
@@ -53,8 +52,8 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("left", Previous, list),
         KeyBinding::new("right", Next, list),
         // The "Other" field lets Escape through, so this leaves the field there, and closes
-        // the modal from the list.
-        KeyBinding::new("escape", Close, Some(MODAL_CONTEXT)),
+        // the panel from the list.
+        KeyBinding::new("escape", Close, Some(PANEL_CONTEXT)),
     ]
 }
 
@@ -70,22 +69,24 @@ pub(super) struct QuestionCard {
     pub questions: Vec<Question>,
     /// The options picked for each question.
     pub picked: Vec<BTreeSet<usize>>,
-    /// An "Other" answer for each question, created when the modal is first drawn.
+    /// An "Other" answer for each question, created when the panel is first drawn.
     pub other: Vec<Option<Entity<InputState>>>,
     /// The open question; `questions.len()` is the review step before sending.
     pub current: usize,
     /// The highlighted row of each question; `options.len()` is its "Other" field.
     cursor: Vec<usize>,
-    /// Closed with Escape: the question still waits, and its card opens the modal again.
+    /// Closed with Escape: the question still waits, and its card opens the panel again.
     pub dismissed: bool,
     /// Take the keyboard on the next frame. `Some(false)` only when the prompt box has it
     /// (or nothing does), so a question arriving while you type in a terminal doesn't
-    /// steal the keys; `Some(true)` always, for a modal you opened yourself.
+    /// steal the keys; `Some(true)` always, for a panel you opened yourself.
     claim_focus: Option<bool>,
+    scroll: ScrollHandle,
+    reveal_cursor: bool,
     focus: FocusHandle,
 }
 
-/// What a key or click in the modal asks for.
+/// What a key or click in the panel asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Nav {
     Up,
@@ -141,6 +142,8 @@ impl QuestionCard {
             current: 0,
             dismissed: false,
             claim_focus: Some(false),
+            scroll: ScrollHandle::new(),
+            reveal_cursor: false,
             focus: cx.focus_handle(),
             questions,
         })
@@ -279,12 +282,41 @@ impl QuestionCard {
     }
 }
 
+/// Scroll only after keyboard navigation, so ordinary redraws leave manual scrolling alone.
+fn reveal_row(list: Div, scroll: &ScrollHandle, index: usize) -> Div {
+    let scroll = scroll.clone();
+    list.on_children_prepainted(move |children, window, cx| {
+        let Some(row) = children.get(index) else { return };
+        let panel = scroll.bounds();
+        let delta = if row.origin.y < panel.origin.y {
+            panel.origin.y - row.origin.y
+        } else {
+            (panel.bottom() - row.bottom()).min(px(0.))
+        };
+        if delta != px(0.) {
+            let mut offset = scroll.offset();
+            offset.y += delta;
+            scroll.set_offset(offset);
+            window.defer(cx, |window, _| window.refresh());
+        }
+    })
+}
+
 impl ThreadView {
     /// The first question card still waiting for an answer.
-    fn waiting_question(&self) -> Option<usize> {
+    pub(super) fn waiting_question(&self) -> Option<usize> {
         self.rows.iter().position(|r| {
             matches!(r, Row::Approval(ApprovalRow { kind: ApprovalKind::Question(_), outcome: None, .. }))
         })
+    }
+
+    pub(super) fn question_focus(&self) -> Option<FocusHandle> {
+        let Row::Approval(ApprovalRow { kind: ApprovalKind::Question(card), .. }) =
+            &self.rows[self.waiting_question()?]
+        else {
+            return None;
+        };
+        (!card.dismissed).then(|| card.focus.clone())
     }
 
     fn question_card(&mut self, ix: usize) -> Option<&mut QuestionCard> {
@@ -294,15 +326,15 @@ impl ThreadView {
         }
     }
 
-    /// Open the modal for card `ix` again (its card's "Answer…" button).
+    /// Open the panel for card `ix` again (its card's "Answer…" button).
     pub(super) fn open_questions(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(card) = self.question_card(ix) {
             card.open(true);
+            self.remeasure(ix, cx);
         }
-        cx.notify();
     }
 
-    /// A key or click in the modal for card `ix`.
+    /// A key or click in the panel for card `ix`.
     pub(super) fn question_nav(&mut self, ix: usize, nav: Nav, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Row::Approval(ApprovalRow { kind: ApprovalKind::Question(card), outcome: None, .. })) =
             self.rows.get_mut(ix)
@@ -310,6 +342,7 @@ impl ThreadView {
             return;
         };
         let after = card.nav(nav, cx);
+        card.reveal_cursor = matches!(nav, Nav::Up | Nav::Down | Nav::Previous | Nav::Next | Nav::Confirm);
         match after {
             After::FocusOther => {
                 if let Some(Some(other)) = card.other.get(card.current) {
@@ -327,17 +360,24 @@ impl ThreadView {
         self.remeasure(ix, cx);
     }
 
-    /// Escape: out of the "Other" field, or else close the modal (the question still waits).
+    /// Escape: out of the "Other" field, or else close the panel (the question still waits).
     fn close_questions(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(card) = self.question_card(ix) else { return };
         let in_other = card.other.iter().flatten().any(|o| o.focus_handle(cx).is_focused(window));
         if in_other {
             window.focus(&card.focus, cx);
         } else {
-            card.dismissed = true;
-            self.leave_questions(window, cx);
+            self.hide_questions(ix, window, cx);
         }
         cx.notify();
+    }
+
+    fn hide_questions(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(card) = self.question_card(ix) {
+            card.dismissed = true;
+            self.leave_questions(window, cx);
+            self.remeasure(ix, cx);
+        }
     }
 
     fn skip_questions(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -345,13 +385,12 @@ impl ThreadView {
         self.leave_questions(window, cx);
     }
 
-    /// Give the keyboard back to the prompt box.
+    /// Continue with the next open card or return to the prompt.
     fn leave_questions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self.prompt.focus_handle(cx);
-        window.focus(&prompt, cx);
+        window.focus(&self.prompt_focus(cx), cx);
     }
 
-    /// The modal over the conversation, while a question waits and hasn't been closed.
+    /// The panel below the conversation, while a question waits and hasn't been closed.
     pub(super) fn render_questions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ix = self.waiting_question()?;
         let prompt = self.prompt.focus_handle(cx);
@@ -384,6 +423,7 @@ impl ThreadView {
                 card.other[qi] = Some(input);
             }
         }
+        let reveal = std::mem::take(&mut card.reveal_cursor);
         if let Some(force) = card.claim_focus.take() {
             let free = window.focused(cx).is_none_or(|f| f == prompt);
             if force || free {
@@ -394,7 +434,7 @@ impl ThreadView {
         let theme = cx.theme();
         let (fg, muted, secondary, accent, border) =
             (theme.foreground, theme.muted_foreground, theme.secondary, theme.primary, theme.border);
-        let (popover, overlay) = (theme.popover, theme.overlay);
+        let popover = theme.popover;
         let q_color = color(cx);
         let card = match &self.rows[ix] {
             Row::Approval(ApprovalRow { kind: ApprovalKind::Question(card), .. }) => card,
@@ -403,6 +443,9 @@ impl ThreadView {
         let count = card.questions.len();
         let reviewing = card.current == count;
         let complete = card.answers(cx).is_some();
+        if reveal && reviewing {
+            card.scroll.scroll_to_bottom();
+        }
 
         let chip = |text: &str| {
             div().flex_none().px_1p5().rounded_sm().bg(secondary).text_xs().text_color(muted).child(text.to_string())
@@ -488,7 +531,7 @@ impl ThreadView {
                     .child(div().flex_none().text_color(if picked { accent } else { muted }).child(mark))
                     .child(
                         v_flex()
-                            .debug_selector(move || format!("modal-option-{oi}"))
+                            .debug_selector(move || format!("panel-option-{oi}"))
                             .flex_1()
                             .min_w_0()
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
@@ -499,11 +542,13 @@ impl ThreadView {
             });
             let on_other = cursor == q.options.len();
             v_flex()
+                // The free-text field follows the question and its list.
+                .when(reveal && on_other, |group| reveal_row(group, &card.scroll, 2))
                 .gap_1()
                 .child(
                     h_flex().items_start().gap_2().when(!q.header.is_empty(), |el| el.child(chip(&q.header))).child(
                         div()
-                            .debug_selector(|| "modal-question".into())
+                            .debug_selector(|| "panel-question".into())
                             .flex_1()
                             .min_w_0()
                             .text_sm()
@@ -513,6 +558,7 @@ impl ThreadView {
                 )
                 .child(
                     v_flex()
+                        .when(reveal && !on_other, |list| reveal_row(list, &card.scroll, cursor))
                         .id(SharedString::from(format!("question-list-{qi}")))
                         .key_context(LIST_CONTEXT)
                         .track_focus(&card.focus)
@@ -543,11 +589,11 @@ impl ThreadView {
         });
 
         let hint = if reviewing {
-            "Enter sends · ← back · Esc closes"
+            "Enter sends · ← back · Esc hides"
         } else if card.questions[card.current].multi {
-            "↑↓ move · Space ticks · Enter done · ←→ questions · Esc closes"
+            "↑↓ move · Space ticks · Enter done · ←→ questions · Esc hides"
         } else {
-            "↑↓ move · 1–9 or Enter picks · ←→ questions · Esc closes"
+            "↑↓ move · 1–9 or Enter picks · ←→ questions · Esc hides"
         };
         let step = if reviewing {
             "Ready to send".to_string()
@@ -559,10 +605,10 @@ impl ThreadView {
 
         let agent = self.agent_kind.label();
         let panel = v_flex()
-            .debug_selector(|| "question-modal".into())
-            .id("question-modal")
+            .debug_selector(|| "question-panel".into())
+            .id("question-panel")
             .test_support()
-            .key_context(MODAL_CONTEXT)
+            .key_context(PANEL_CONTEXT)
             .on_action(cx.listener(move |this, _: &Up, window, cx| this.question_nav(ix, Nav::Up, window, cx)))
             .on_action(cx.listener(move |this, _: &Down, window, cx| this.question_nav(ix, Nav::Down, window, cx)))
             .on_action(cx.listener(move |this, _: &Toggle, window, cx| this.question_nav(ix, Nav::Toggle, window, cx)))
@@ -574,19 +620,16 @@ impl ThreadView {
             )
             .on_action(cx.listener(move |this, _: &Next, window, cx| this.question_nav(ix, Nav::Next, window, cx)))
             .on_action(cx.listener(move |this, _: &Close, window, cx| this.close_questions(ix, window, cx)))
-            // A click on the panel doesn't reach the backdrop, which would close it.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .w_full()
-            .max_w(px(MODAL_WIDTH))
-            .max_h(relative(0.85))
+            .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&card.scroll)
             .gap_2()
             .p_4()
             .rounded_lg()
             .border_1()
             .border_color(q_color)
             .bg(popover)
-            .shadow_lg()
             .child(
                 h_flex()
                     .justify_between()
@@ -602,12 +645,18 @@ impl ThreadView {
                 // Only the list's focus handle sits on the open question, so the review step
                 // keeps it on this row instead.
                 h_flex()
+                    .flex_wrap()
                     .pt_1()
                     .gap_2()
                     .border_t_1()
                     .border_color(border)
                     .when(reviewing, |el| el.key_context(LIST_CONTEXT).track_focus(&card.focus))
                     .child(div().flex_1().pt_1().text_xs().text_color(muted).child(hint))
+                    .child(Button::new("question-hide").ghost().small().label("Hide").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.hide_questions(ix, window, cx);
+                        },
+                    )))
                     .child(
                         Button::new("question-skip")
                             .ghost()
@@ -628,30 +677,6 @@ impl ThreadView {
                     ),
             );
 
-        // A shaded backdrop over the conversation only; a click on it closes the modal.
-        Some(
-            div()
-                .id("question-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(overlay)
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        if let Some(card) = this.question_card(ix) {
-                            card.dismissed = true;
-                        }
-                        this.leave_questions(window, cx);
-                        cx.notify();
-                    }),
-                )
-                .child(panel)
-                .into_any_element(),
-        )
+        Some(panel.into_any_element())
     }
 }

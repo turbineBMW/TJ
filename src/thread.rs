@@ -833,6 +833,7 @@ pub struct ThreadView {
     /// Labels are being written; `label_again` asks for another batch when they're in.
     labeling: bool,
     label_again: bool,
+    pub(crate) council: Option<Entity<crate::workspace::council_view::Council>>,
     prompt: Entity<TextareaState>,
     /// Where attached images are saved, next to the transcript (none for demos and tests).
     files_dir: Option<PathBuf>,
@@ -969,6 +970,7 @@ impl ThreadView {
             labels: HashMap::new(),
             labeling: false,
             label_again: false,
+            council: None,
             prompt,
             files_dir: setup.transcript.as_deref().map(crate::composer::files_dir),
             attachments: Vec::new(),
@@ -1403,7 +1405,10 @@ impl ThreadView {
     }
 
     pub fn prompt_focus(&self, cx: &App) -> FocusHandle {
-        self.prompt.focus_handle(cx)
+        if let Some(view) = &self.council {
+            return view.read(cx).preferred_focus(cx);
+        }
+        self.question_focus().unwrap_or_else(|| self.prompt.focus_handle(cx))
     }
 
     /// Put `text` in the prompt box, ready to edit and send.
@@ -2703,6 +2708,9 @@ impl ThreadView {
         }
         cx.emit(ThreadChanged);
         self.remeasure(ix, cx);
+        if is_question && let Some(next) = self.waiting_question() {
+            self.remeasure(next, cx);
+        }
     }
 
     /// Open a Bash card in the activity dialog, where all of its command and output can be
@@ -3672,17 +3680,6 @@ impl ThreadView {
         self.rows.iter().any(|r| matches!(r, Row::Approval(a) if a.outcome.is_none()))
     }
 
-    /// Whether the question modal is open over this thread.
-    fn question_modal_open(&self) -> bool {
-        self.rows.iter().any(|r| {
-            matches!(
-                r,
-                Row::Approval(ApprovalRow { kind: ApprovalKind::Question(card), outcome: None, .. })
-                    if !card.dismissed
-            )
-        })
-    }
-
     /// The pending tool permission card the keyboard acts on: the one whose feedback field has
     /// focus, else the first still waiting.
     fn pending_tool_approval(&self, window: &Window, cx: &App) -> Option<usize> {
@@ -3700,9 +3697,9 @@ impl ThreadView {
         first
     }
 
-    /// Whether a tool permission card is waiting for the user (and not behind a question modal).
+    /// Whether a tool permission card is waiting for the user (and not behind a question panel).
     fn has_pending_tool_approval(&self) -> bool {
-        !self.question_modal_open()
+        self.question_focus().is_none()
             && self
                 .rows
                 .iter()
@@ -3712,7 +3709,7 @@ impl ThreadView {
     /// Answer the waiting tool permission card from the keyboard, returning focus to the prompt
     /// box if the user was typing in the card's feedback field.
     fn answer_permission(&mut self, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
-        if self.question_modal_open() {
+        if self.question_focus().is_some() {
             return;
         }
         let Some(ix) = self.pending_tool_approval(window, cx) else {
@@ -3934,8 +3931,8 @@ impl ThreadView {
                 pad(div()).child(tool_card::render(card, window, cx, actions)).into_any_element()
             }
             Row::Approval(ApprovalRow { kind: ApprovalKind::Question(card), outcome, .. }) => {
-                // The questions are answered in the modal over the conversation; this card
-                // keeps them in the transcript, and opens the modal again once it's closed.
+                // The questions are answered in the panel below the conversation; this card
+                // keeps them in the transcript, and opens the panel again once it's closed.
                 let pending = outcome.is_none();
                 let (fg, success) = (theme.foreground, theme.success);
                 let q_color = questions::color(cx);
@@ -3965,6 +3962,10 @@ impl ThreadView {
                                 .text_color(success),
                         )
                     });
+                // Repeating a long list above the open panel pushes the explanation off screen.
+                if pending && !card.dismissed && self.waiting_question() == Some(ix) {
+                    return pad(header.rounded_b(inner_radius)).into_any_element();
+                }
                 let questions = card.questions.iter().map(|q| {
                     // The question wraps beside its header chip rather than running off the card.
                     h_flex()
@@ -4256,7 +4257,37 @@ impl Render for TranscriptView {
 
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_view(window, cx)
+        if let Some(view) = &self.council {
+            if !self.has_pending_approval() {
+                return view.clone().into_any_element();
+            }
+            let council = view.clone();
+            return v_flex()
+                .size_full()
+                .child(
+                    h_flex().p_2().gap_2().child("Thread needs you").child(
+                        Button::new("show-pending-thread")
+                            .primary()
+                            .small()
+                            .label("Return to thread")
+                            .on_click(move |_, window, cx| council.update(cx, |v, cx| v.hide(window, cx))),
+                    ),
+                )
+                .child(div().flex_1().min_h_0().child(view.clone()))
+                .into_any_element();
+        }
+        let content = self.render_view(window, cx);
+        let Some((workspace, id)) = &self.workspace else { return content };
+        let Some(workspace) = workspace.upgrade() else { return content };
+        let buttons = workspace.read(cx).council_buttons(id, cx);
+        if buttons.is_empty() {
+            return content;
+        }
+        v_flex()
+            .size_full()
+            .child(h_flex().flex_wrap().gap_1().p_1().children(buttons))
+            .child(div().flex_1().min_h_0().child(content))
+            .into_any_element()
     }
 }
 
@@ -4620,13 +4651,15 @@ impl ThreadView {
 
         let status_strip =
             (!fresh).then(|| self.render_status_strip(spinner, has_messages.then_some(&nav), cx)).flatten();
-        let card =
-            self.render_composer_card(status_strip, attach, account_menu, mode_menu, model_menu, cx).into_any_element();
+        let questions = self.render_questions(window, cx);
+        let asking = questions.is_some();
+        let card = questions.unwrap_or_else(|| {
+            self.render_composer_card(status_strip, attach, account_menu, mode_menu, model_menu, cx).into_any_element()
+        });
         if fresh {
             return self.render_intro(card, window, cx).into_any_element();
         }
 
-        let questions = self.render_questions(window, cx);
         let mut key_context = KeyContext::default();
         key_context.add(CONTEXT);
         if self.has_pending_tool_approval() {
@@ -4668,6 +4701,7 @@ impl ThreadView {
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .debug_selector(|| "thread-transcript".into())
                     .child(transcript)
                     .when(has_messages, |el| el.child(self.render_transcript_watch(cx))),
             )
@@ -4682,10 +4716,17 @@ impl ThreadView {
                     .w_full()
                     .justify_center()
                     .pb_2()
+                    .when(asking, |el| el.items_stretch().max_h(relative(0.45)).min_h_0())
                     // Same width and inset as the messages above, so the edges line up.
-                    .child(div().w_full().max_w(px(MAX_CONVERSATION_WIDTH)).px_3().child(card)),
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(MAX_CONVERSATION_WIDTH))
+                            .px_3()
+                            .when(asking, |el| el.flex().flex_col().min_h_0())
+                            .child(card),
+                    ),
             )
-            .children(questions)
             .into_any_element()
     }
 
@@ -6541,6 +6582,7 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(window, cx);
         let ix = first_card(&thread, vec![two_questions()], cx);
         frame(cx);
+        thread.update_in(cx, |t, window, cx| t.set_prompt("unsent draft", window, cx));
         // Space ticks options of a multi-select; Enter finishes it and opens the next question.
         cx.simulate_keystrokes("space down space");
         frame(cx);
@@ -6568,11 +6610,54 @@ mod tests {
             ("Which checks?".to_string(), "Tests, Lint".to_string()),
             ("Which branch?".to_string(), "release 2.0".to_string()),
         ]);
+        assert_eq!(thread.read_with(cx, |t, cx| t.prompt_text(cx)), "unsent draft");
         assert_eq!(responses(&thread, cx), vec![Decision::Answer { answers: expected }]);
     }
 
     #[gpui_kit::test]
-    fn a_long_question_wraps_inside_the_modal_and_its_card(cx: &mut TestAppContext) {
+    fn skipping_question_focuses_next_card(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let AgentEvent::PermissionRequested(mut second) = two_questions() else { unreachable!() };
+        second.id = "q2".into();
+        first_card(&thread, vec![two_questions()], cx);
+        thread.update(cx, |t, cx| t.handle(AgentEvent::PermissionRequested(second), cx));
+        frame(cx);
+        cx.update(|window, cx| window.click(gpui_kit::SharedString::from("question-skip"), cx));
+        frame(cx);
+        assert!(cx.update(|window, cx| thread.read(cx).question_focus().unwrap().is_focused(window)));
+        assert!(cx.debug_bounds("question-panel").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn tall_question_panel_stays_below_transcript(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let AgentEvent::PermissionRequested(mut request) = two_questions() else { unreachable!() };
+        request.input["questions"][0]["options"] = serde_json::Value::Array(
+            (0..40)
+                .map(|i| serde_json::json!({"label": format!("Check {i}"), "description": "Run this test"}))
+                .collect(),
+        );
+        first_card(&thread, vec![AgentEvent::PermissionRequested(request)], cx);
+        frame(cx);
+        let panel = cx.debug_bounds("question-panel").unwrap();
+        let transcript = cx.debug_bounds("thread-transcript").unwrap();
+        let height = cx.update(|window, _| window.viewport_size().height);
+        assert!(panel.size.height <= height * 0.45 + px(1.), "{panel:?} in {height:?}");
+        assert!(transcript.bottom() <= panel.origin.y);
+        assert!(cx.debug_bounds("panel-option-39").unwrap().bottom() > panel.bottom());
+        for _ in 0..39 {
+            cx.simulate_keystrokes("down");
+        }
+        frame(cx);
+        frame(cx);
+        let last = cx.debug_bounds("panel-option-39").unwrap();
+        assert!(last.origin.y >= panel.origin.y && last.bottom() <= panel.bottom(), "{last:?} in {panel:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_long_question_wraps_inside_the_panel_and_its_card(cx: &mut TestAppContext) {
         let (window, thread) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         let long = "In a shell, Ctrl+W deletes the previous word and Ctrl+T swaps two characters. ".repeat(4);
@@ -6595,20 +6680,25 @@ mod tests {
         let inside = |outer: gpui_kit::Bounds<gpui_kit::Pixels>, inner: gpui_kit::Bounds<gpui_kit::Pixels>| {
             inner.origin.x >= outer.origin.x && inner.right() <= outer.right()
         };
-        let modal = cx.debug_bounds("question-modal").expect("the modal is open");
-        let text = cx.debug_bounds("modal-question").expect("the open question's text");
-        assert!(inside(modal, text), "the question wraps inside the modal: {text:?} in {modal:?}");
+        let panel = cx.debug_bounds("question-panel").expect("the panel is open");
+        let transcript = cx.debug_bounds("thread-transcript").unwrap();
+        assert!(transcript.bottom() <= panel.origin.y && transcript.size.height > panel.size.height);
+        let text = cx.debug_bounds("panel-question").expect("the open question's text");
+        assert!(inside(panel, text), "the question wraps inside the panel: {text:?} in {panel:?}");
         assert!(text.size.height > px(30.), "on more than one line: {text:?}");
-        let option = cx.debug_bounds("modal-option-0").expect("the first option");
-        assert!(inside(modal, option), "the option's description wraps too: {option:?} in {modal:?}");
+        let option = cx.debug_bounds("panel-option-0").expect("the first option");
+        assert!(inside(panel, option), "the option's description wraps too: {option:?} in {panel:?}");
 
+        assert!(cx.debug_bounds("asked-question").is_none(), "the panel already shows the question");
+        cx.simulate_keystrokes("escape");
+        frame(cx);
         let card = cx.debug_bounds("asked-card").expect("the card in the conversation");
         let text = cx.debug_bounds("asked-question").expect("the card's question");
         assert!(inside(card, text), "the question wraps inside its card: {text:?} in {card:?}");
     }
 
     #[gpui_kit::test]
-    fn number_keys_pick_and_escape_closes_the_modal_until_it_is_reopened(cx: &mut TestAppContext) {
+    fn number_keys_pick_and_escape_closes_the_panel_until_it_is_reopened(cx: &mut TestAppContext) {
         let (window, thread) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         let ix = first_card(&thread, vec![two_questions()], cx);
@@ -6622,12 +6712,12 @@ mod tests {
         frame(cx);
         cx.simulate_keystrokes("escape");
         frame(cx);
-        let modal_open = cx.update(|window, _| window.try_find("question-modal").is_some());
-        assert!(modal_open, "the first Escape only leaves the field");
+        let panel_open = cx.update(|window, _| window.try_find("question-panel").is_some());
+        assert!(panel_open, "the first Escape only leaves the field");
         cx.simulate_keystrokes("escape");
         frame(cx);
-        let modal_open = cx.update(|window, _| window.try_find("question-modal").is_some());
-        assert!(!modal_open, "the second closes the modal");
+        let panel_open = cx.update(|window, _| window.try_find("question-panel").is_some());
+        assert!(!panel_open, "the second closes the panel");
         assert!(responses(&thread, cx).is_empty(), "closing doesn't answer");
         assert_eq!(thread.read_with(cx, |t, _| t.approval_outcome(ix)), None, "the question still waits");
 
