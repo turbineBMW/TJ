@@ -316,6 +316,9 @@ pub struct ThreadMeta {
     /// The agent running the thread; threads saved before TJ knew other agents are Claude's.
     #[serde(default)]
     pub agent: AgentKind,
+    /// Saved before contacting the new agent. Keep until its first successful turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_from: Option<AgentKind>,
     /// Hidden from the sidebar's list (shown under "Archived").
     #[serde(default, skip_serializing_if = "is_false")]
     pub archived: bool,
@@ -1229,6 +1232,7 @@ impl State {
                 model: None,
                 effort: None,
                 agent,
+                handoff_from: None,
                 archived: false,
                 named: false,
                 unseen: None,
@@ -1314,6 +1318,10 @@ pub enum Record {
     Decision {
         request_id: String,
         outcome: String,
+    },
+    AgentSwitch {
+        from: AgentKind,
+        to: AgentKind,
     },
     /// The thread moved to another account (shown as a notice when replayed).
     AccountSwitch {
@@ -1536,6 +1544,7 @@ mod tests {
             model: None,
             effort: None,
             agent: AgentKind::Claude,
+            handoff_from: None,
             archived: false,
             named: false,
             unseen: None,

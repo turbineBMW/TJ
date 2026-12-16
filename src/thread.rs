@@ -232,6 +232,7 @@ pub enum ThreadAction {
     SwitchAccount(String),
     /// Run the thread with another agent (only before its first message).
     SwitchAgent(AgentKind),
+    ContinueWith(AgentKind),
     /// Make the thread's agent the one new threads in its project start with.
     MakeAgentDefault,
     /// Make the thread's model and effort the default for new threads in its project.
@@ -372,6 +373,7 @@ const STOP_SIZE: f32 = 10.0;
 /// Who the thread is and where it keeps its transcript.
 #[derive(Clone, Default)]
 pub struct ThreadSetup {
+    pub handoff_from: Option<AgentKind>,
     pub title: Option<String>,
     /// The user named the thread; the overview keeps its own title to itself.
     pub named: bool,
@@ -776,7 +778,9 @@ pub struct ThreadView {
     /// Streamed text not yet written to the transcript; saved as one delta per block.
     pending_text: String,
     replaying: bool,
-    /// Context to prepend to the next prompt after an account switch.
+    /// A queued prompt or session ID alone does not establish delivery.
+    pub(crate) handoff_from: Option<AgentKind>,
+    /// Context to prepend after an account or agent switch.
     handoff: Option<String>,
     /// While the handoff summary is being written: the accounts it's between. Bumped
     /// `handoff_run` makes an older summary that arrives late be ignored.
@@ -895,7 +899,7 @@ impl ThreadView {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder(format!("Ask {}…  (Enter sends, Shift+Enter adds a line)", agent_kind.label()))
+                .placeholder("Ask anything…  (Enter sends, Shift+Enter adds a line)")
         });
         cx.subscribe_in(&prompt, window, |this, _, event: &InputEvent, window, cx| match event {
             // Shift+Enter has already inserted a newline; only a plain or Ctrl+Enter sends.
@@ -934,6 +938,7 @@ impl ThreadView {
             log: None,
             pending_text: String::new(),
             replaying: false,
+            handoff_from: setup.handoff_from,
             handoff: None,
             summarizing: None,
             handoff_run: 0,
@@ -994,10 +999,37 @@ impl ThreadView {
             legacy_total: 0.0,
             scripted_log: None,
         };
+        let recorded_source = records
+            .iter()
+            .rev()
+            .find_map(|r| match r {
+                Record::AgentSwitch { from, to } => Some((*to == agent_kind).then_some(*from)),
+                Record::AccountSwitch { .. } => Some(None),
+                _ => None,
+            })
+            .flatten();
         this.replay(records, cx);
+        this.log = log;
+        if let Some(from) = setup.handoff_from
+            && recorded_source != Some(from)
+        {
+            this.write(Record::AgentSwitch { from, to: agent_kind });
+            this.agent_boundary(from, agent_kind, cx);
+        }
+        // Older transfers and account-filtered sessions can lack a resumable ID.
+        if setup.session_id.is_none() && this.handoff_from.is_none() {
+            this.handoff_from = recorded_source;
+        }
+        if this.handoff_from.is_some() {
+            this.handoff = Some(crate::handoff::agent_context(
+                &this.plain,
+                &this.overview,
+                &this.touched,
+                setup.transcript.as_deref(),
+            ));
+        }
         // The saved session id wins over one seen in the transcript (an account switch clears it).
         this.session_id = setup.session_id;
-        this.log = log;
         // Messages sent before labels existed get theirs once.
         this.label_messages(cx);
         // Switched accounts but never sent a message: prepare that handoff again.
@@ -1027,6 +1059,7 @@ impl ThreadView {
                         row.outcome = Some(outcome);
                     }
                 }
+                Record::AgentSwitch { from, to } => self.agent_boundary(from, to, cx),
                 Record::AccountSwitch { from, to } => {
                     self.notice(NoticeKind::Info, format!("Switched from {from} to {to}."), cx);
                     self.unsent_switch = Some((from, to));
@@ -1043,6 +1076,16 @@ impl ThreadView {
         }
         // Whatever was waiting or running belonged to a process that is gone.
         self.end_orphaned_shells();
+        self.retire_approvals();
+        self.current_text = None;
+        self.plain_current = None;
+        self.status = Status::Idle;
+        // A turn that never finished was still spent.
+        self.cost_usd += std::mem::take(&mut self.cost_estimate);
+        self.replaying = false;
+    }
+
+    fn retire_approvals(&mut self) {
         for row in &mut self.rows {
             if let Row::Approval(row) = row
                 && row.outcome.is_none()
@@ -1050,12 +1093,6 @@ impl ThreadView {
                 row.outcome = Some("No longer needed".into());
             }
         }
-        self.current_text = None;
-        self.plain_current = None;
-        self.status = Status::Idle;
-        // A turn that never finished was still spent.
-        self.cost_usd += std::mem::take(&mut self.cost_estimate);
-        self.replaying = false;
     }
 
     /// What the thread has cost, the turn under way included.
@@ -1076,6 +1113,72 @@ impl ThreadView {
         }
     }
 
+    fn can_transfer(&self) -> bool {
+        !self.plain.is_empty()
+            && self.status == Status::Idle
+            && self.background.is_empty()
+            && self.waiting.is_empty()
+            && self.queued.is_none()
+            && !self.has_pending_approval()
+    }
+
+    pub fn check_transfer(&mut self, to: AgentKind, cx: &mut Context<Self>) -> bool {
+        if to == self.agent_kind || !self.can_transfer() {
+            return false;
+        }
+        if let Some(reason) = crate::accounts::sync_blocked_reason(cx, to) {
+            self.notice(NoticeKind::Error, reason, cx);
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    // Replay must discard the old provider's session capabilities too.
+    fn agent_boundary(&mut self, from: AgentKind, to: AgentKind, cx: &mut Context<Self>) {
+        self.unsent_switch = None;
+        self.session_id = None;
+        self.model = None;
+        self.listed_models = None;
+        self.listed_modes = None;
+        self.session_commands.clear();
+        self.context_tokens = None;
+        self.context_window = None;
+        self.current_text = None;
+        self.plain_current = None;
+        self.version_warned = false;
+        self.legacy_total = 0.;
+        self.overview_calls.clear();
+        self.interrupted = false;
+        self.making_way = false;
+        self.notice(NoticeKind::Info, format!("Handed off from {} to {}.", from.label(), to.label()), cx);
+    }
+
+    pub fn continue_with(&mut self, to: AgentKind, setup: ThreadSetup, backend: Backend, cx: &mut Context<Self>) {
+        let from = self.agent_kind;
+        self.handoff_from = Some(from);
+        self._pump = None;
+        self.agent = None;
+        self.handoff_run += 1;
+        self.summarizing = None;
+        self.write(Record::AgentSwitch { from, to });
+        self.agent_boundary(from, to, cx);
+        self.agent_kind = to;
+        self.backend = Some(backend);
+        self.account_id = setup.account_id;
+        self.account_name = setup.account_name;
+        self.model_choice = setup.model_choice;
+        self.effort = setup.effort;
+        self.command_picker = None;
+        self.handoff = Some(crate::handoff::agent_context(
+            &self.plain,
+            &self.overview,
+            &self.touched,
+            setup.transcript.as_deref(),
+        ));
+        self.send(crate::handoff::CONTINUE, cx);
+    }
+
     /// Move the thread to another account. The next message starts a new Claude session there,
     /// given this conversation's transcript as context, since a session can't change accounts.
     pub fn set_account(&mut self, id: &str, name: &str, config_dir: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -1083,6 +1186,7 @@ impl ThreadView {
             return;
         }
         let from = std::mem::replace(&mut self.account_name, name.to_string());
+        self.handoff_from = None;
         self.account_id = id.to_string();
         if let Some(Backend::Claude(options)) = &mut self.backend {
             options.config_dir = config_dir;
@@ -1674,7 +1778,9 @@ impl ThreadView {
             cx.notify();
             return;
         }
-        self.handoff = None;
+        if self.handoff_from.is_none() {
+            self.handoff = None;
+        }
         self.status = Status::Running;
         self.last_active = std::time::Instant::now();
         cx.emit(ThreadChanged);
@@ -3392,6 +3498,10 @@ impl ThreadView {
                 // A turn the user stopped themselves needs no telling, nor one that made way for a
                 // message sent now; one with messages still to answer isn't finished.
                 let stopped = std::mem::take(&mut self.interrupted);
+                if !self.replaying && !is_error && !stopped && !self.making_way && self.handoff_from.take().is_some() {
+                    self.handoff = None;
+                    cx.emit(ThreadChanged);
+                }
                 let made_way = std::mem::take(&mut self.making_way);
                 if !self.replaying && !stopped && !made_way {
                     let (kind, detail) = match (is_error, &error) {
@@ -3455,6 +3565,7 @@ impl ThreadView {
                 self._pump = None;
                 crate::usage::Usage::finish_refresh(cx, &self.usage_key());
                 self.end_orphaned_shells();
+                self.retire_approvals();
                 self.current_text = None;
                 // The turn it was on won't report its cost now; keep what it was estimated at.
                 self.cost_usd += std::mem::take(&mut self.cost_estimate);
@@ -4280,6 +4391,8 @@ impl ThreadView {
         let thread = cx.entity();
 
         let (agent_kind, fresh) = (self.agent_kind, self.is_fresh());
+        let can_transfer = self.can_transfer();
+        let empty_context = self.plain.is_empty();
         let account_menu = Button::new("account-menu")
             .ghost()
             .xsmall()
@@ -4294,16 +4407,42 @@ impl ThreadView {
                 move |menu, _window, _cx| {
                     let mut menu = menu;
                     if menus.agents.len() > 1 {
-                        // A thread keeps the agent it started with.
-                        menu = menu.label(if fresh { "Agent" } else { "Agent (a new thread can use another)" });
+                        menu = menu.label(if fresh {
+                            "Agent"
+                        } else if empty_context {
+                            "No conversation to hand off"
+                        } else if can_transfer {
+                            "Send context and continue with"
+                        } else {
+                            "Stop work before handing off"
+                        });
                         for kind in &menus.agents {
                             let (thread, kind) = (thread.clone(), *kind);
+                            let label = if fresh || kind == agent_kind {
+                                kind.label().to_string()
+                            } else {
+                                let target_mode = match (kind, mode) {
+                                    (AgentKind::Codex, PermissionMode::Plan) => PermissionMode::Ask,
+                                    _ => mode,
+                                };
+                                let permission = crate::agent::ModeChoice::defaults(kind)
+                                    .into_iter()
+                                    .find(|choice| choice.mode == target_mode)
+                                    .map_or_else(|| mode.label().to_string(), |choice| choice.name);
+                                format!("{} · {}", kind.label(), permission)
+                            };
                             menu = menu.item(
-                                PopupMenuItem::new(kind.label())
+                                PopupMenuItem::new(label)
                                     .checked(kind == agent_kind)
-                                    .disabled(!fresh && kind != agent_kind)
+                                    .disabled(!fresh && (!can_transfer || kind == agent_kind))
                                     .on_click(move |_, _, cx| {
-                                        thread.update(cx, |_, cx| cx.emit(ThreadAction::SwitchAgent(kind)))
+                                        thread.update(cx, |_, cx| {
+                                            cx.emit(if fresh {
+                                                ThreadAction::SwitchAgent(kind)
+                                            } else {
+                                                ThreadAction::ContinueWith(kind)
+                                            })
+                                        })
                                     }),
                             );
                         }
@@ -5667,6 +5806,38 @@ mod tests {
         assert_eq!(prompts(&thread, cx).len(), 1, "the stopped message never went out");
         assert_eq!(thread.read_with(cx, |t, _| t.status), Status::Idle);
         assert!(thread.read_with(cx, |t, _| t.has_pending_handoff()), "the handoff waits for the next message");
+    }
+
+    #[gpui_kit::test]
+    fn agent_handoff_retries_until_success_and_keeps_attachments(cx: &mut TestAppContext) {
+        use crate::agent::AgentKind;
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        thread.update(cx, |t, cx| {
+            t.send("Preserve the old API", cx);
+            t.handle(two_questions(), cx);
+            assert!(!t.can_transfer());
+            t.handle(AgentEvent::Exited { code: Some(1), stderr: "offline".into() }, cx);
+            assert!(t.can_transfer());
+            t.attach_image(png(8, 6), cx);
+        });
+        cx.run_until_parked();
+        thread.update(cx, |t, cx| {
+            t.continue_with(AgentKind::Codex, Default::default(), Backend::Scripted(vec![]), cx);
+            assert_eq!(t.attachments.len(), 1);
+            t.handle(turn_finished(Some("quota")), cx);
+            t.send("Retry", cx);
+            t.handle(AgentEvent::SessionInfo { session_id: "target".into(), model: None }, cx);
+            t.handle(turn_finished(Some("mode rejected")), cx);
+            t.send("Retry again", cx);
+            t.handle(turn_finished(None), cx);
+            t.send("Next", cx);
+        });
+        let sent = prompts(&thread, cx);
+        assert_eq!(sent.len(), 4);
+        assert!(sent[..3].iter().all(|p| p.contains("Preserve the old API")));
+        assert_eq!(sent[3], "Next");
+        assert!(!calls(&thread, cx).iter().any(|c| matches!(c, ScriptedCall::Images(_))));
     }
 
     #[gpui_kit::test]
