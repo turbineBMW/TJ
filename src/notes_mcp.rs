@@ -25,6 +25,14 @@ pub struct Context {
 }
 
 impl Context {
+    fn notes_enabled(&self) -> bool {
+        notes::load(&self.file).is_some_and(|book| book.notes_enabled)
+    }
+
+    pub fn instructions(&self) -> String {
+        notes::instructions(self.notes_enabled())
+    }
+
     /// Read `--file`, `--project-dir`, `--project-name`, `--thread` and `--transcript`.
     pub fn from_args(args: &[String]) -> anyhow::Result<Self> {
         let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
@@ -96,11 +104,17 @@ pub fn handle(message: &Value, context: &Context) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "tj", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": notes::INSTRUCTIONS,
+                "instructions": context.instructions(),
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools()}),
+        "tools/list" => {
+            let mut list = tools();
+            if !context.notes_enabled() {
+                list.as_array_mut().unwrap().retain(|tool| !is_note_tool(tool["name"].as_str().unwrap()));
+            }
+            json!({"tools": list})
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -277,9 +291,19 @@ fn kind(args: &Value) -> anyhow::Result<Option<Kind>> {
     }
 }
 
+fn is_note_tool(name: &str) -> bool {
+    name == "notes_list" || name.starts_with("note_")
+}
+
 fn call(name: &str, args: &Value, cx: &Context) -> anyhow::Result<String> {
+    if is_note_tool(name) {
+        anyhow::ensure!(cx.notes_enabled(), "Project notes are off");
+    }
     let edit = |change: &mut dyn FnMut(&mut notes::Notebook) -> anyhow::Result<String>| {
-        notes::update(&cx.file, &cx.project_name, &cx.project_dir, change)?
+        notes::update(&cx.file, &cx.project_name, &cx.project_dir, |book| {
+            anyhow::ensure!(!is_note_tool(name) || book.notes_enabled, "Project notes are off");
+            change(book)
+        })?
     };
     match name {
         // The thread consumes the tool call directly from its agent event stream.
@@ -569,8 +593,27 @@ mod tests {
     }
 
     #[test]
+    fn notes_are_opt_in_and_existing_servers_check_again() {
+        let cx = context("opt-in");
+        let list = || handle(&json!({"id":1,"method":"tools/list"}), &cx).unwrap();
+        assert!(!cx.instructions().contains("notes_list"));
+        assert!(cx.instructions().contains("overview_update"));
+        assert!(cx.instructions().contains("pr_track"));
+        assert_eq!(list()["result"]["tools"].as_array().unwrap().len(), 5);
+        assert!(call_tool(&cx, "note_add", json!({"title":"blocked"})).1);
+        assert!(!cx.file.exists());
+        notes::update(&cx.file, "proj", &cx.project_dir, |b| b.notes_enabled = true).unwrap();
+        assert!(cx.instructions().contains("notes_list"));
+        assert!(!call_tool(&cx, "note_add", json!({"title":"allowed"})).1);
+        notes::update(&cx.file, "proj", &cx.project_dir, |b| b.notes_enabled = false).unwrap();
+        assert!(call_tool(&cx, "notes_list", json!({})).1);
+        assert!(call_tool(&cx, "note_delete", json!({"number":1})).1);
+    }
+
+    #[test]
     fn initialize_echoes_the_version_and_offers_tools() {
         let cx = context("init");
+        notes::update(&cx.file, "proj", &cx.project_dir, |b| b.notes_enabled = true).unwrap();
         let reply = handle(&json!({"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}), &cx);
         let reply = reply.unwrap();
         assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
@@ -613,6 +656,7 @@ mod tests {
     #[test]
     fn notes_can_be_added_listed_closed_and_deleted() {
         let cx = context("crud");
+        notes::update(&cx.file, "proj", &cx.project_dir, |b| b.notes_enabled = true).unwrap();
         let (text, failed) =
             call_tool(&cx, "note_add", json!({"title": "Prune list", "body": "Later.", "kind": "idea"}));
         assert!(!failed && text.starts_with("Added note #1"), "{text}");

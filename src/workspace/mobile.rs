@@ -67,6 +67,7 @@ impl Workspace {
                 );
             }
             "notes" | "note" => {
+                ensure!(self.notes.read(cx).book(project).is_some_and(|b| b.notes_enabled), "Project notes are off");
                 let p = self.state.project(project).context("Unknown project")?;
                 if op == "note" {
                     ensure!(!text.is_empty(), "Missing note");
