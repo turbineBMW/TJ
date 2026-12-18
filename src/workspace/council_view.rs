@@ -5,12 +5,12 @@ use crate::{
     changes::{Review, ReviewScope},
     council::{Handoff, Kind},
     helper::{self, Choice, MenuOption, Progress},
+    working::ActivityDot,
 };
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Selectable as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Enter, IndentInline, InlineToken, MoveDown, MoveUp, Textarea, TextareaState};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::{TextView, TextViewState};
 use std::sync::Arc;
@@ -1034,7 +1034,7 @@ impl Council {
             })
             .children(self.replies.iter().map(|r| {
                 let status = match &r.answer {
-                    Answer::Working => Spinner::new().xsmall().into_any_element(),
+                    Answer::Working => ActivityDot::new().xsmall().into_any_element(),
                     Answer::Ready => Icon::new(IconName::CircleCheck).xsmall().text_color(success).into_any_element(),
                     Answer::Failed(_) => Icon::new(IconName::CircleX).xsmall().text_color(danger).into_any_element(),
                 };

@@ -103,7 +103,7 @@ fn message_line(text: &str, max: usize) -> String {
 /// How long the line in a notification about the thread may be.
 const NEEDS_YOU_DETAIL: usize = 180;
 
-/// Coalesce streamed text deltas at the 12/second animation cadence so rapid token chunks don't
+/// Coalesce streamed text deltas so rapid token chunks don't
 /// re-linkify Markdown and redraw the view dozens of times a second.
 const STREAM_FLUSH: std::time::Duration = std::time::Duration::from_millis(83);
 
@@ -3856,7 +3856,6 @@ impl ThreadView {
                         el.child(
                             TextView::new(&row.body)
                                 .selectable(true)
-                                .stream_fade(true)
                                 .code_block_actions(move |block, _, _| code_block_buttons(block, thread.clone()))
                                 .on_link_click(move |url, event, window, cx| {
                                     if let ClickEvent::Mouse(click) = event
