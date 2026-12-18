@@ -27,7 +27,50 @@ pub const HOST: &str = "github.com";
 
 // ---------- running gh and git ----------
 
-/// The `gh` binary, found once on `PATH` (or in `~/.local/bin`, where the installer puts it).
+fn is_mise_shim_dir(dir: &Path) -> bool {
+    dir.ends_with("mise/shims")
+}
+
+/// Resolve `gh` once, bypassing `mise/shims` so each call does not fork `mise` before `gh`.
+fn resolve_gh_binary(dirs: Vec<PathBuf>, resolve_mise: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
+    let mut first_shim: Option<PathBuf> = None;
+    let mut resolve_mise = Some(resolve_mise);
+    for dir in &dirs {
+        let candidate = dir.join("gh");
+        if !candidate.is_file() {
+            continue;
+        }
+        if !is_mise_shim_dir(dir) {
+            return candidate;
+        }
+        if first_shim.is_none() {
+            first_shim = Some(candidate);
+            if let Some(real) = resolve_mise.take().and_then(|f| f())
+                && real.is_absolute()
+                && real.is_file()
+                && !real.parent().is_some_and(is_mise_shim_dir)
+            {
+                return real;
+            }
+        }
+    }
+    first_shim.unwrap_or_else(|| PathBuf::from("gh"))
+}
+
+fn mise_which_gh() -> Option<PathBuf> {
+    let mut cmd = Command::new("mise");
+    cmd.args(["which", "gh"]).current_dir(crate::store::home_dir()).stdin(Stdio::null());
+    crate::spawn_trace::record_cmd("github::mise_which_gh", &cmd);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = PathBuf::from(std::str::from_utf8(&out.stdout).ok()?.trim());
+    Some(path)
+}
+
+/// The `gh` binary, found once on `PATH` (or in `~/.local/bin`, where the installer puts it),
+/// resolving through `mise which gh` once if `PATH` points at a mise shim.
 fn gh_binary() -> PathBuf {
     static FOUND: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     FOUND
@@ -35,14 +78,26 @@ fn gh_binary() -> PathBuf {
             let mut dirs: Vec<PathBuf> =
                 std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
             dirs.push(crate::store::home_dir().join(".local/bin"));
-            dirs.into_iter().map(|d| d.join("gh")).find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("gh"))
+            resolve_gh_binary(dirs, mise_which_gh)
         })
         .clone()
 }
 
-/// Whether `gh` is installed.
+/// Whether `gh` is installed. Once confirmed, remembered so subsequent loads and update checks
+/// don't fork `gh --version` again.
 pub fn gh_installed() -> bool {
-    Command::new(gh_binary()).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
+    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if INSTALLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    let mut cmd = Command::new(gh_binary());
+    cmd.arg("--version").stdout(Stdio::null()).stderr(Stdio::null());
+    crate::spawn_trace::record_cmd("github::gh_installed", &cmd);
+    let ok = cmd.status().is_ok();
+    if ok {
+        INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok
 }
 
 fn gh_command(token: Option<&str>) -> Command {
@@ -82,6 +137,7 @@ fn run_gh(token: Option<&str>, args: &[&str], input: Option<&str>) -> anyhow::Re
     if input.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    crate::spawn_trace::record_cmd("github::run_gh", &cmd);
     let mut child = cmd.spawn().context("could not run gh (is the GitHub CLI installed?)")?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         stdin.write_all(input.as_bytes())?;
@@ -121,7 +177,10 @@ fn git_command(root: &Path, token: Option<&str>) -> Command {
 }
 
 fn git(root: &Path, token: Option<&str>, args: &[&str]) -> anyhow::Result<String> {
-    let out = git_command(root, token).args(args).output().context("could not run git")?;
+    let mut cmd = git_command(root, token);
+    cmd.args(args);
+    crate::spawn_trace::record_cmd("github::git", &cmd);
+    let out = cmd.output().context("could not run git")?;
     if !out.status.success() {
         return Err(failure("git", &out));
     }
@@ -761,6 +820,44 @@ impl Destination {
             return Err(failure("git push", &out));
         }
         Ok(())
+    }
+}
+
+/// Lightweight snapshot polled while a pull request's checks are running or mergeability is
+/// being calculated (one `gh pr view` call instead of re-reading diff, comments, and compare).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrCheckStatus {
+    pub state: PrState,
+    pub checks: Vec<Check>,
+    pub review_decision: String,
+    pub mergeable: String,
+    pub merge_state: String,
+    pub head_sha: String,
+}
+
+const CHECKS_FIELDS: &str = "state,isDraft,statusCheckRollup,reviewDecision,mergeable,mergeStateStatus,headRefOid";
+
+pub fn pull_request_checks(token: &str, remote: &Remote, number: u64) -> anyhow::Result<PrCheckStatus> {
+    let (slug, n) = (remote.slug(), number.to_string());
+    let out = run_gh(Some(token), &["pr", "view", &n, "-R", &slug, "--json", CHECKS_FIELDS], None)?;
+    let v: Value = serde_json::from_str(&out)?;
+    Ok(parse_check_status(&v))
+}
+
+pub fn parse_check_status(v: &Value) -> PrCheckStatus {
+    let state = match (v["state"].as_str().unwrap_or("OPEN"), v["isDraft"].as_bool().unwrap_or(false)) {
+        ("MERGED", _) => PrState::Merged,
+        ("CLOSED", _) => PrState::Closed,
+        (_, true) => PrState::Draft,
+        _ => PrState::Open,
+    };
+    PrCheckStatus {
+        state,
+        checks: v["statusCheckRollup"].as_array().into_iter().flatten().map(parse_check).collect(),
+        review_decision: v["reviewDecision"].as_str().unwrap_or("").to_string(),
+        mergeable: v["mergeable"].as_str().unwrap_or("UNKNOWN").to_string(),
+        merge_state: v["mergeStateStatus"].as_str().unwrap_or("UNKNOWN").to_string(),
+        head_sha: v["headRefOid"].as_str().unwrap_or("").to_string(),
     }
 }
 
@@ -2254,5 +2351,61 @@ diff --git a/y.rs b/y.rs\n--- a/y.rs\n+++ b/y.rs\n@@ -10,3 +12,4 @@ fn f()\n ctx
             rendered.contains("✅ Merging: one StoredFileViewer.\n🧪 Tested: 14 tests.\n⚠️ Risk: shared code."),
             "expected each 80/20 item on its own line, got:\n{rendered:?}"
         );
+    }
+
+    #[test]
+    fn resolve_gh_binary_bypasses_mise_shims() {
+        let temp = tempfile::tempdir().unwrap();
+        let shims = temp.path().join("mise/shims");
+        let real_mise = temp.path().join("mise/installs/gh/bin");
+        let system = temp.path().join("usr/bin");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&real_mise).unwrap();
+        std::fs::create_dir_all(&system).unwrap();
+        std::fs::write(shims.join("gh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(real_mise.join("gh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(system.join("gh"), "#!/bin/sh\n").unwrap();
+
+        // When mise/shims comes first, resolve through `mise which gh` once to the real binary.
+        let resolved = resolve_gh_binary(vec![shims.clone(), system.clone()], || Some(real_mise.join("gh")));
+        assert_eq!(resolved, real_mise.join("gh"));
+
+        // If `mise which gh` fails, skip the shim and fall through to the system binary.
+        let fallback = resolve_gh_binary(vec![shims.clone(), system.clone()], || None);
+        assert_eq!(fallback, system.join("gh"));
+
+        // If a non-shim directory comes first, don't call mise at all.
+        let mut called = false;
+        let direct = resolve_gh_binary(vec![system.clone(), shims], || {
+            called = true;
+            None
+        });
+        assert_eq!(direct, system.join("gh"));
+        assert!(!called);
+    }
+
+    #[test]
+    fn parse_check_status_reads_checks_and_mergeability() {
+        let v = json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "reviewDecision": "APPROVED",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "headRefOid": "abc1234",
+            "statusCheckRollup": [
+                { "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://example.com/1" },
+                { "name": "lint", "status": "IN_PROGRESS", "conclusion": "" }
+            ]
+        });
+        let status = parse_check_status(&v);
+        assert_eq!(status.state, PrState::Open);
+        assert_eq!(status.review_decision, "APPROVED");
+        assert_eq!(status.mergeable, "MERGEABLE");
+        assert_eq!(status.merge_state, "CLEAN");
+        assert_eq!(status.head_sha, "abc1234");
+        assert_eq!(status.checks.len(), 2);
+        assert_eq!(status.checks[0].state, ChecksState::Passing);
+        assert_eq!(status.checks[1].state, ChecksState::Pending);
     }
 }

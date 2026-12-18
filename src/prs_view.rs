@@ -32,8 +32,24 @@ pub const CONTEXT: &str = "Prs";
 const LIST_WIDTH: f32 = 340.0;
 /// Showing the tab reads again the open ones last read longer ago than this.
 const STALE: Duration = Duration::from_secs(120);
-/// While TJ runs, the open ones are read again this often.
+/// While TJ is focused, open tracked PRs are read again this often.
 const POLL: Duration = Duration::from_secs(10 * 60);
+/// In power-saver mode, poll half as often (and only while this page is visible).
+const POLL_POWER_SAVER: Duration = Duration::from_secs(20 * 60);
+
+fn poll_interval(power_saver: bool) -> Duration {
+    if power_saver { POLL_POWER_SAVER } else { POLL }
+}
+
+fn should_background_poll(window_active: bool, visible: bool, power_saver: bool) -> bool {
+    if !window_active {
+        return false;
+    }
+    if power_saver && !visible {
+        return false;
+    }
+    true
+}
 
 gpui_kit::actions!(
     prs,
@@ -143,6 +159,8 @@ pub struct PrsView {
     own_repo: Option<String>,
     /// Never read from hosts (tests).
     offline: bool,
+    /// Whether this page is currently visible in a focused window.
+    visible: bool,
     /// What the header says after an action, and whether it went well.
     flash: Option<(bool, String)>,
     list_scroll: ScrollHandle,
@@ -168,8 +186,18 @@ impl PrsView {
         })];
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(POLL).await;
-                if this.update(cx, |this: &mut Self, cx| this.read_stale(POLL / 2, cx)).is_err() {
+                let interval = cx.update(|cx| poll_interval(crate::power_profile::power_saver(cx)));
+                cx.background_executor().timer(interval).await;
+                if this
+                    .update(cx, |this: &mut Self, cx| {
+                        let window_active = this.workspace.read_with(cx, |w, _| w.is_window_active()).unwrap_or(false);
+                        let power_saver = crate::power_profile::power_saver(cx);
+                        if should_background_poll(window_active, this.visible, power_saver) {
+                            this.read_stale(interval / 2, cx);
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -187,6 +215,7 @@ impl PrsView {
             reading: HashSet::new(),
             own_repo: None,
             offline,
+            visible: false,
             flash: None,
             list_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -216,6 +245,17 @@ impl PrsView {
     pub fn set_own_repo(&mut self, repo: Option<String>, cx: &mut Context<Self>) {
         self.own_repo = repo;
         cx.notify();
+    }
+
+    /// Track whether this page is on screen in a focused window; returning to it catches up stale PRs.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            self.read_stale(STALE, cx);
+        }
     }
 
     /// The page came to the front: focus it, and read again the open ones not read lately.
@@ -1151,4 +1191,22 @@ fn checks_dot(checks: Checks, c: &Colors) -> Option<Div> {
         Checks::Failing => c.red,
     };
     Some(div().size(px(7.)).rounded_full().bg(color))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{poll_interval, should_background_poll};
+
+    #[test]
+    fn background_poll_pauses_when_unfocused_or_hidden_in_power_saver() {
+        assert_eq!(poll_interval(false), Duration::from_secs(10 * 60));
+        assert_eq!(poll_interval(true), Duration::from_secs(20 * 60));
+        assert!(!should_background_poll(false, true, false));
+        assert!(!should_background_poll(false, false, false));
+        assert!(should_background_poll(true, false, false));
+        assert!(!should_background_poll(true, false, true));
+        assert!(should_background_poll(true, true, true));
+    }
 }

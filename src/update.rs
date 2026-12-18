@@ -33,6 +33,12 @@ use crate::workspace::Workspace;
 pub const FIRST_CHECK: Duration = Duration::from_secs(5);
 /// How often TJ checks GitHub for new commits on `main`.
 pub const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
+/// In power-saver mode, check half as often.
+pub const CHECK_EVERY_POWER_SAVER: Duration = Duration::from_secs(60 * 60);
+
+pub fn check_interval(power_saver: bool) -> Duration {
+    if power_saver { CHECK_EVERY_POWER_SAVER } else { CHECK_EVERY }
+}
 
 const BRANCH: &str = "main";
 const DEFAULT_REMOTE: &str = "origin";
@@ -172,11 +178,11 @@ fn fetch_github_main(repo: &Path, remote: &Remote) -> anyhow::Result<(String, St
 
 fn curl_github_main(remote: &Remote) -> anyhow::Result<(String, Option<String>)> {
     let url = format!("https://api.github.com/repos/{}/commits/{BRANCH}", remote.slug());
-    let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "10", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: tj", &url])
-        .stdin(Stdio::null())
-        .output()
-        .context("could not run curl")?;
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--max-time", "10", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: tj", &url])
+        .stdin(Stdio::null());
+    crate::spawn_trace::record_cmd("update::curl_github_main", &cmd);
+    let out = cmd.output().context("could not run curl")?;
     if !out.status.success() {
         bail!("curl failed");
     }
@@ -187,17 +193,17 @@ fn curl_github_main(remote: &Remote) -> anyhow::Result<(String, Option<String>)>
 /// Non-interactive `git ls-remote <remote> refs/heads/main`. Disables terminal prompts and
 /// `SSH_ASKPASS` so a background check can never pop up an auth dialog.
 fn ls_remote_main(repo: &Path, remote: &str) -> anyhow::Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(repo)
         .args(["-c", "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=10"])
         .args(["ls-remote", "--exit-code", remote, &format!("refs/heads/{BRANCH}")])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .env_remove("SSH_ASKPASS")
-        .stdin(Stdio::null())
-        .output()
-        .context("could not run git ls-remote")?;
+        .stdin(Stdio::null());
+    crate::spawn_trace::record_cmd("update::ls_remote_main", &cmd);
+    let out = cmd.output().context("could not run git ls-remote")?;
     if !out.status.success() {
         bail!("git ls-remote failed");
     }

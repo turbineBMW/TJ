@@ -81,7 +81,10 @@ impl Changes {
 }
 
 fn git(root: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    Command::new("git").arg("-C").arg(root).args(args).stdin(Stdio::null()).output().context("could not run git")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(root).args(args).stdin(Stdio::null());
+    crate::spawn_trace::record_cmd("changes::git", &cmd);
+    cmd.output().context("could not run git")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,7 +114,7 @@ pub fn checkout_status(root: &Path) -> CheckoutStatus {
     // any remote-tracking branch already contains HEAD, without fetching.
     if status.ahead > 0
         || (status.upstream.is_none()
-            && git(root, &["rev-list", "-1", "HEAD", "--not", "--remotes"])
+            && git(root, &["--no-optional-locks", "rev-list", "-1", "HEAD", "--not", "--remotes"])
                 .is_ok_and(|out| out.status.success() && !out.stdout.is_empty()))
     {
         Unpushed

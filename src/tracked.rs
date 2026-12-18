@@ -464,11 +464,11 @@ fn gitlab_merge_request(host: &str, repo: &str, number: u64) -> anyhow::Result<V
         })
         .collect();
     let url = format!("https://{host}/api/v4/projects/{project}/merge_requests/{number}");
-    let out = Command::new("curl")
-        .args(["-sSL", "--max-time", "20", "-H", "Accept: application/json", "-w", "\n%{http_code}", &url])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| anyhow::anyhow!("could not run curl: {err}"))?;
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sSL", "--max-time", "20", "-H", "Accept: application/json", "-w", "\n%{http_code}", &url])
+        .stdin(Stdio::null());
+    crate::spawn_trace::record_cmd("tracked::gitlab_merge_request", &cmd);
+    let out = cmd.output().map_err(|err| anyhow::anyhow!("could not run curl: {err}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let (body, code) = text.rsplit_once('\n').unwrap_or((&text, ""));
     if !out.status.success() {
