@@ -1,4 +1,4 @@
-//! All working indicators share a half-second grid and one wake per visible window.
+//! All working indicators share a one-second grid and one wake per visible window.
 //! Keep the text readable in both phases. No intermediate animation frames: the dots
 //! move one place per step.
 use gpui_kit::component::{ActiveTheme as _, Sizable, Size};
@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const STEPS_PER_SECOND: u32 = 2;
+const STEPS_PER_SECOND: u32 = 1;
 /// The shared clock, and each window's next wake-up.
 struct Wake {
     at: Instant,
@@ -205,10 +205,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn indicators_switch_together_twice_a_second() {
+    fn indicators_switch_together_once_a_second() {
         let accent = gpui_kit::hsla(0.6, 1., 0.5, 1.);
         let half = gpui_kit::hsla(0.6, 1., 0.5, 0.5);
-        for (ms, expected) in [(0, accent), (499, accent), (500, half), (999, half), (1000, accent), (1750, half)] {
+        for (ms, expected) in [(0, accent), (999, accent), (1000, half), (1999, half), (2000, accent), (3500, half)] {
             let (n, _) = step(Duration::from_millis(ms), Cadence::Blink);
             assert_eq!(color(n, accent), expected);
         }
