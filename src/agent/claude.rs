@@ -52,10 +52,10 @@ where every line printed wakes you up.";
 
 /// What TJ adds to every agent's system prompt: [`TJ_INSTRUCTIONS`], then what the notes
 /// are for when the session has them, then the 80/20 summary when it's asked for.
-pub fn instructions(notes: bool, eighty_twenty: bool) -> String {
+pub fn instructions(notes: Option<&NotesServer>, eighty_twenty: bool) -> String {
     let mut instructions = TJ_INSTRUCTIONS.to_string();
-    if notes {
-        instructions = format!("{instructions}\n\n{}", crate::notes::INSTRUCTIONS);
+    if let Some(server) = notes {
+        instructions = format!("{instructions}\n\n{}", server.context.instructions());
     }
     if eighty_twenty {
         instructions = format!("{instructions}\n\n{}", crate::summary::INSTRUCTIONS);
@@ -80,7 +80,7 @@ pub struct SessionOptions {
     /// Also ask for an 80/20 summary at the end of finished work (`summary::INSTRUCTIONS`).
     pub eighty_twenty: bool,
     /// Give the session TJ's notes server (`tj notes-mcp`), run by this binary, and tell
-    /// Claude what the notes are for (`notes::INSTRUCTIONS`).
+    /// Claude what the notes are for when enabled.
     pub notes: Option<Box<NotesServer>>,
 }
 
@@ -126,7 +126,7 @@ impl SessionOptions {
         ]
         .map(String::from)
         .to_vec();
-        args.extend(["--append-system-prompt".into(), instructions(self.notes.is_some(), self.eighty_twenty)]);
+        args.extend(["--append-system-prompt".into(), instructions(self.notes.as_deref(), self.eighty_twenty)]);
         if let Some(notes) = &self.notes {
             // Its tools only touch TJ's own notes file, so they don't ask for approval.
             args.extend(["--mcp-config".into(), notes.mcp_config(), "--allowedTools".into(), "mcp__tj".into()]);
@@ -1971,7 +1971,7 @@ echo done >> calls
         let notes = NotesServer { binary: "/usr/bin/tj".into(), context };
         let args = SessionOptions { notes: Some(Box::new(notes)), eighty_twenty: true, ..Default::default() }.args();
         let at = args.iter().position(|a| a == "--append-system-prompt").expect("flag");
-        assert!(args[at + 1].contains(crate::notes::INSTRUCTIONS));
+        assert!(args[at + 1].contains(&crate::notes::instructions(false)));
         assert!(args[at + 1].ends_with(crate::summary::INSTRUCTIONS), "the 80/20 rule stays last");
         let at = args.iter().position(|a| a == "--mcp-config").expect("flag");
         let config: Value = serde_json::from_str(&args[at + 1]).unwrap();

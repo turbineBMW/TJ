@@ -106,7 +106,7 @@ impl AcpOptions {
             "cwd": self.cwd.display().to_string(),
             "mcpServers": servers,
         });
-        let instructions = super::claude::instructions(self.notes.is_some(), self.eighty_twenty);
+        let instructions = super::claude::instructions(self.notes.as_deref(), self.eighty_twenty);
         if self.agent == AgentKind::Codex {
             params["systemPrompt"] = json!({
                 "mode": "append",

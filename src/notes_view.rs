@@ -16,6 +16,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariant, ButtonVariants as _},
     input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    switch::Switch,
     text::TextView,
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
@@ -420,6 +421,31 @@ impl NotesView {
         });
     }
 
+    fn confirm_disable(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let project = self.project_name.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert.confirm()
+                .title(format!("Delete all notes for {project}?"))
+                .description("This permanently deletes open and completed notes and turns off notes for this project. Tracked pull requests are kept.")
+                .ok_text("Delete and disable notes")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |v, cx| {
+                        if v.edit(cx, Notebook::delete_and_disable).is_some() {
+                            v.selected = None;
+                            v.flash = None;
+                            v.filter = Filter::Pending;
+                        }
+                        window.focus(&v.focus, cx);
+                        cx.notify();
+                    });
+                    true
+                })
+        });
+    }
+
     // ---------- cleanup ----------
 
     /// Notes of projects that aren't in TJ any more.
@@ -579,6 +605,15 @@ impl NotesView {
                         .tooltip("Alt+N")
                         .disabled(self.editor.is_some())
                         .on_click(cx.listener(|this, _, window, cx| this.start_editor(None, window, cx))),
+                )
+                .child(
+                    Button::new("notes-disable")
+                        .small()
+                        .danger()
+                        .icon(IconName::CircleSlash)
+                        .tooltip("Delete and disable notes")
+                        .disabled(self.editor.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm_disable(window, cx))),
                 )
             })
     }
@@ -1170,6 +1205,46 @@ impl Focusable for NotesView {
 impl Render for NotesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Self::colors(cx);
+        if !self.book(cx).is_some_and(|book| book.notes_enabled) {
+            let saved = self.book(cx).map_or(0, |book| book.notes.len());
+            return v_flex()
+                .id("notes-off")
+                .track_focus(&self.focus)
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .p_6()
+                .bg(c.bg)
+                .text_color(c.fg)
+                .child(Icon::new(IconName::StickyNote).size(px(52.)).text_color(c.muted))
+                .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("Project notes are off"))
+                .child(div().text_color(c.muted).child("Turn on notes to save work for later with your agent."))
+                .child(h_flex().gap_3().child("Enable project notes").child(
+                    div().id("enable-project-notes").test_support().child(
+                        Switch::new("notes-enable").checked(false).on_change(cx.listener(
+                            |this, _: &bool, window, cx| {
+                                this.edit(cx, |book| book.notes_enabled = true);
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+                ))
+                .when(saved > 0, |el| {
+                    el.child(
+                        div()
+                            .text_sm()
+                            .text_color(c.muted)
+                            .child(format!("Saved notes available here when enabled · {saved}")),
+                    )
+                })
+                .child(div().text_sm().text_color(c.muted).child("Agent instructions change in new sessions."))
+                .when_some(self.store.read(cx).error.clone(), |el, error| {
+                    el.child(div().text_color(c.red).child(error))
+                })
+                .into_any_element();
+        }
         let orphans = self.orphans(cx).len();
         if self.cleanup && orphans == 0 {
             self.cleanup = false;
@@ -1254,6 +1329,7 @@ impl Render for NotesView {
             ))
             .child(self.render_header(orphans, &c, cx))
             .child(body)
+            .into_any_element()
     }
 }
 

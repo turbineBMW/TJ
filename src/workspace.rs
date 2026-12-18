@@ -3932,6 +3932,9 @@ impl Workspace {
         let tabs = panes.as_ref().and_then(|panes| panes.read(cx).header_tabs(panes.clone(), avatar(16.), cx));
 
         // Every action is its own round chip.
+        let danger = theme.danger;
+        let notes_off =
+            !self.active_project().and_then(|p| self.notes.read(cx).book(&p.id)).is_some_and(|b| b.notes_enabled);
         let chip_opt = |id: &'static str, icon: IconName, tip: Option<SharedString>, active: bool| {
             div()
                 .id(id)
@@ -4084,9 +4087,29 @@ impl Workspace {
                     chip(
                         "header-notes",
                         IconName::StickyNote,
-                        crate::keybindings::tooltip("Project notes: what was put off for later", "open_notes", cx)
-                            .into(),
+                        crate::keybindings::tooltip(
+                            if notes_off {
+                                "Project notes are off"
+                            } else {
+                                "Project notes: what was put off for later"
+                            },
+                            "open_notes",
+                            cx,
+                        )
+                        .into(),
                     )
+                    .relative()
+                    .when(notes_off, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(IconName::CircleSlash).size(px(26.)).text_color(danger)),
+                        )
+                    })
                     .on_click(cx.listener(|this, _, window, cx| this.open_notes(window, cx))),
                 )
                 .child(
@@ -5826,6 +5849,37 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn notes_switch_enables_the_project_and_unblocks_editing(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (window, workspace, paths, _) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let id = workspace.read_with(cx, |w, _| w.state.projects[0].id.clone());
+        let file = crate::notes::notes_file(&paths.data_dir, &id);
+        workspace.update_in(cx, |w, window, cx| w.open_notes(window, cx));
+        let view = workspace.read_with(cx, |w, _| w.notes_views[&id].clone());
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("alt-n");
+        assert!(!view.read_with(cx, |v, _| v.is_editing()));
+        let switch = cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find(SharedString::from("enable-project-notes")).unwrap().bounds()
+        });
+        cx.simulate_click(switch.center(), gpui_kit::Modifiers::default());
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(crate::notes::load(&file).unwrap().notes_enabled);
+        let disable = cx.update(|window, _| window.try_find(SharedString::from("notes-disable")).unwrap().bounds());
+        cx.simulate_click(disable.center(), gpui_kit::Modifiers::default());
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(crate::notes::load(&file).unwrap().notes_enabled);
+        cx.simulate_keystrokes("alt-n");
+        assert!(view.read_with(cx, |v, _| v.is_editing()));
+    }
+
+    #[gpui_kit::test]
     fn notes_open_from_their_shortcut_start_threads_and_outlive_their_project(cx: &mut TestAppContext) {
         use crate::notes::{Author, NewNote, NoteStatus, Source};
         use crate::notes_view::NotesEvent;
@@ -5841,6 +5895,7 @@ mod tests {
         let file = crate::notes::notes_file(&paths.data_dir, &project_id);
         let source = Source { thread: Some(first.clone()), prompt: Some(1), ..Default::default() };
         crate::notes::update(&file, "demo-project", &project, |b| {
+            b.notes_enabled = true;
             b.add(NewNote {
                 title: "Prune list".into(),
                 author: Author::Agent,

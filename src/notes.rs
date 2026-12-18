@@ -25,8 +25,7 @@ fn tidy_url(url: &str) -> String {
     crate::tracked::parse_url(url).map_or_else(|| url.trim().to_string(), |l| l.url)
 }
 
-/// What Claude is told about the notes in every session that has the notes tools.
-pub const INSTRUCTIONS: &str = "TJ shows an Overview panel for each thread (title, goal, task list, now, next). \
+const OVERVIEW: &str = "TJ shows an Overview panel for each thread (title, goal, task list, now, next). \
 You keep it with the tj MCP tool overview_update, whenever a request takes more than a couple of tool calls:
 - Before you start: give the goal, the tasks you plan (the current one first among the open ones) and now. \
 Give a title too on your first call in a thread.
@@ -34,9 +33,9 @@ Give a title too on your first call in a thread.
 so the panel marks the current task.
 - Just before your final reply: give the tasks in their final state, now as \"\" and next as what is left \
 for the user (or \"\").
-Leave out fields that haven't changed. Skip it for simple replies; TJ fills in the overview itself then.
+Leave out fields that haven't changed. Skip it for simple replies; TJ fills in the overview itself then.";
 
-TJ keeps a list of notes for this project (the `tj` MCP server's \
+const NOTES: &str = "TJ keeps a list of notes for this project (the `tj` MCP server's \
 notes_list, note_read, note_add, note_update and note_delete tools). The notes are how deferred work \
 survives a long session:
 - When you and the user decide to put something off (a feature, fix, follow-up, idea or open question \
@@ -46,9 +45,9 @@ anything already decided.
 - When the user asks what's pending, left over or deferred, check notes_list.
 - When you finish work a note describes, close it with note_update (status \"done\") and a one-line \
 resolution (what was done, and the PR if there is one).
-- Prefer closing a note over deleting it; delete only duplicates or notes that were wrong.
+- Prefer closing a note over deleting it; delete only duplicates or notes that were wrong.";
 
-TJ also keeps track of the pull requests this project sends to other repositories and hosts (the \
+const PRS: &str = "TJ also keeps track of the pull requests this project sends to other repositories and hosts (the \
 pr_track, pr_list, pr_update and pr_untrack tools), and shows them on the GitHub tab's Other repos page:
 - After you open a pull request or merge request on a repository other than this project's own, or mail \
 a patch series, call pr_track with its web address (for a patch, its lore.kernel.org or patchwork link), \
@@ -58,6 +57,10 @@ output itself; tracking a PR twice is harmless.
 reads the latest state from GitHub and GitLab).
 - Set a mailed patch's or other link's status by hand with pr_update when you learn it was merged or \
 dropped.";
+
+pub fn instructions(enabled: bool) -> String {
+    if enabled { format!("{OVERVIEW}\n\n{NOTES}\n\n{PRS}") } else { format!("{OVERVIEW}\n\n{PRS}") }
+}
 
 /// What a note is about.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +203,8 @@ pub struct Notebook {
     pub next_number: u64,
     #[serde(default)]
     pub notes: Vec<Note>,
+    #[serde(default)]
+    pub notes_enabled: bool,
     /// The pull requests the project's sessions sent out, anywhere ([`crate::tracked`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prs: Vec<TrackedPr>,
@@ -226,8 +231,14 @@ impl Notebook {
             project_path: path.to_path_buf(),
             next_number: 1,
             notes: Vec::new(),
+            notes_enabled: false,
             prs: Vec::new(),
         }
+    }
+
+    pub fn delete_and_disable(&mut self) {
+        self.notes.clear();
+        self.notes_enabled = false;
     }
 
     pub fn get(&self, number: u64) -> Option<&Note> {
@@ -608,7 +619,7 @@ impl NotesStore {
 
     /// How many of a project's notes are still to be done.
     pub fn pending(&self, project_id: &str) -> usize {
-        self.books.get(project_id).map_or(0, Notebook::pending)
+        self.book(project_id).filter(|b| b.notes_enabled).map_or(0, Notebook::pending)
     }
 
     /// Change a project's notes, saving them at once.
@@ -725,6 +736,24 @@ mod tests {
         assert_eq!(book.project_path, folder);
         delete(&path).unwrap();
         assert!(load(&path).is_none());
+    }
+
+    #[test]
+    fn legacy_notes_are_preserved_until_deleted_and_prs_survive() {
+        let mut book = Notebook::new("project", Path::new("/p"));
+        book.add(NewNote { title: "Existing".into(), ..Default::default() });
+        book.prs.push(TrackedPr::new("https://github.com/example/repo/pull/1", Author::Agent).unwrap());
+        let mut legacy = serde_json::to_value(&book).unwrap();
+        legacy.as_object_mut().unwrap().remove("notes_enabled");
+        let mut restored: Notebook = serde_json::from_value(legacy).unwrap();
+        assert!(!restored.notes_enabled);
+        assert_eq!(restored.notes, book.notes);
+        restored.notes_enabled = true;
+        restored.delete_and_disable();
+        assert!(!restored.notes_enabled);
+        assert!(restored.notes.is_empty());
+        assert_eq!(restored.prs, book.prs);
+        assert_eq!(restored.next_number, book.next_number);
     }
 
     #[test]
