@@ -1179,7 +1179,10 @@ pub fn oneshot(
     parse_oneshot(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// A plain-text answer for `input`, streamed: each piece of text goes to `on` as it's written.
+/// A plain-text answer for `input`, streamed: each piece of text goes to `on` as it's written
+/// and each tool call as activity. Claude works in `cwd` with read, search, web and subagent
+/// tools, plus Bash when bubblewrap can mount `cwd` read-only for it
+/// ([`crate::helper::read_only_command`]); it never gets edit tools.
 /// The login's background lock is held only until the first reply arrives (any token refresh
 /// happens before then), so several answers on one account stream at once. Blocking.
 pub fn stream_text(
@@ -1194,29 +1197,53 @@ pub fn stream_text(
     use crate::helper::Progress;
     let lock = background_lock(config_dir);
     let mut guard = Some(lock.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut command = Command::new(claude_binary()?);
+    let binary = claude_binary()?;
+    // Bash only when the sandbox makes the project read-only; the other tools can't write.
+    let (mut command, tools) = match crate::helper::read_only_command(cwd, binary.as_os_str()) {
+        Some(command) => (command, "Bash,Read,Grep,Glob,LSP,WebSearch,WebFetch,Task"),
+        None => (Command::new(&binary), "Read,Grep,Glob,LSP,WebSearch,WebFetch"),
+    };
+    let system_prompt = format!("{system_prompt}\n\n{}", crate::helper::EXPLORE);
     command
         .args(["-p", "--model", model, "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
-        .args(["--tools", "", "--no-session-persistence", "--strict-mcp-config"])
-        .args(["--settings", r#"{"disableAllHooks":true}"#, "--system-prompt", system_prompt])
+        .args(["--tools", tools, "--allowedTools", tools, "--permission-mode", "dontAsk"])
+        .args(["--no-session-persistence", "--strict-mcp-config"])
+        .args(["--settings", r#"{"disableAllHooks":true}"#, "--system-prompt", &system_prompt])
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
         .current_dir(cwd);
     apply_config_dir(&mut command, config_dir);
     let mut result = None;
-    let mut thinking = false;
+    let (mut thinking, mut wrote) = (false, false);
     let (status, errors) = crate::helper::stream_lines(&mut command, input.as_bytes(), cancel, &mut |line| {
         let Ok(value) = serde_json::from_str::<Value>(line) else { return };
         match value["type"].as_str() {
-            Some("stream_event") => {
+            // A subagent's own text isn't part of the answer.
+            Some("stream_event") if value["parent_tool_use_id"].is_null() => {
                 guard = None;
-                let delta = &value["event"]["delta"];
+                let event = &value["event"];
+                if event["type"] == "message_start" && wrote {
+                    on(Progress::Text("\n\n".into()));
+                    wrote = false;
+                }
+                let delta = &event["delta"];
                 match delta["type"].as_str() {
-                    Some("text_delta") => on(Progress::Text(delta["text"].as_str().unwrap_or_default().into())),
+                    Some("text_delta") => {
+                        wrote = true;
+                        on(Progress::Text(delta["text"].as_str().unwrap_or_default().into()));
+                    }
                     Some("thinking_delta") if !thinking => {
                         thinking = true;
                         on(Progress::Status("Thinking".into()));
                     }
                     _ => {}
+                }
+            }
+            Some("assistant") => {
+                let content = value["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+                for call in content.iter().filter(|c| c["type"] == "tool_use") {
+                    thinking = false;
+                    let name = call["name"].as_str().unwrap_or("Tool");
+                    on(Progress::Status(crate::helper::tool_activity(name, &call["input"], cwd)));
                 }
             }
             Some("result") => {
