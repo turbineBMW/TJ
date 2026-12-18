@@ -42,6 +42,7 @@ mod remote;
 mod sample;
 mod settings;
 mod settings_view;
+mod spawn_trace;
 mod store;
 mod summary;
 mod switcher;

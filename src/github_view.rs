@@ -54,8 +54,20 @@ const LIST_WIDTH: f32 = 340.0;
 const NARROW_WIDTH: f32 = 1000.0;
 /// The local branch's state is read again this often while the tab is open.
 const LOCAL_POLL: Duration = Duration::from_secs(15);
+/// In power-saver mode, poll half as often while the tab is open.
+const LOCAL_POLL_POWER_SAVER: Duration = Duration::from_secs(30);
 /// Showing the tab again after this long reloads the pull requests.
 const STALE: Duration = Duration::from_secs(45);
+/// Cap retries when GitHub reports `mergeable == "UNKNOWN"` so a stubborn PR never loops forever.
+const MAX_MERGEABLE_RETRIES: u8 = 3;
+
+fn local_poll_interval(power_saver: bool) -> Duration {
+    if power_saver { LOCAL_POLL_POWER_SAVER } else { LOCAL_POLL }
+}
+
+fn mergeable_retry_delay(attempt: u8) -> Option<Duration> {
+    if attempt >= MAX_MERGEABLE_RETRIES { None } else { Some(Duration::from_secs(3u64 << attempt)) }
+}
 
 gpui_kit::actions!(
     github,
@@ -216,6 +228,8 @@ pub struct GitHubView {
     detail: Option<PrDetail>,
     bodies: FormattedBodies,
     detail_loading: bool,
+    checks_loading: bool,
+    mergeable_retries: u8,
     section: Section,
     run_filter: RunFilter,
     runs: Vec<WorkflowRun>,
@@ -332,6 +346,8 @@ impl GitHubView {
             detail: None,
             bodies: FormattedBodies::default(),
             detail_loading: false,
+            checks_loading: false,
+            mergeable_retries: 0,
             section: Section::Conversation,
             run_filter: RunFilter::All,
             runs: Vec::new(),
@@ -503,20 +519,23 @@ impl GitHubView {
         self._poll.is_some()
     }
 
-    /// Keep the 15-second git/GitHub poll running only while this tab is visible in a focused
+    /// Keep the periodic git/GitHub poll running only while this tab is visible in a focused
     /// window. Returning to the tab restarts it and runs a catch-up poll if one is due.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
         }
         self.visible = visible;
+        let tracked_visible = visible && self.showing_tracked(cx);
+        self.tracked.update(cx, |t, cx| t.set_visible(tracked_visible, cx));
         if !visible {
             self._poll = None;
             return;
         }
         if self.phase == Phase::Ready {
             self.start_polling(cx);
-            if self.last_polled.is_none_or(|at| at.elapsed() >= LOCAL_POLL) {
+            let interval = local_poll_interval(crate::power_profile::power_saver(cx));
+            if self.last_polled.is_none_or(|at| at.elapsed() >= interval) {
                 self.poll_once(cx);
             }
         }
@@ -621,7 +640,8 @@ impl GitHubView {
         }
         self._poll = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(LOCAL_POLL).await;
+                let interval = cx.update(|cx| local_poll_interval(crate::power_profile::power_saver(cx)));
+                cx.background_executor().timer(interval).await;
                 let polled = this.update(cx, |this: &mut Self, cx| {
                     if !this.visible {
                         this._poll = None;
@@ -644,6 +664,7 @@ impl GitHubView {
     /// Reload the pull requests, the picked one and the local branch; `fetch` first brings in
     /// what's new on the remote.
     fn refresh(&mut self, fetch: bool, cx: &mut Context<Self>) {
+        self.mergeable_retries = 0;
         if fetch && let (Some(remote), Some(token)) = (self.remote.clone(), self.token()) {
             let root = self.root.clone();
             self.run(
@@ -731,19 +752,14 @@ impl GitHubView {
                             .chain([detail.pr.author.clone()])
                             .collect();
                         this.want_avatars(people, cx);
-                        // GitHub works mergeability out lazily; ask again shortly.
+                        // GitHub works mergeability out lazily; ask again with bounded backoff
+                        // while the tab stays visible, using the lightweight checks query.
                         let unknown = detail.pr.state == PrState::Open && detail.mergeable == "UNKNOWN";
                         this.set_detail(detail);
                         if unknown {
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor().timer(Duration::from_secs(3)).await;
-                                let _ = this.update(cx, |this: &mut Self, cx| {
-                                    if this.selected == Some(number) && !this.detail_loading {
-                                        this.load_detail(number, cx);
-                                    }
-                                });
-                            })
-                            .detach();
+                            this.schedule_mergeable_retry(number, cx);
+                        } else {
+                            this.mergeable_retries = 0;
                         }
                     }
                     Err(err) => this.say(false, format!("Couldn't load #{number}: {err:#}")),
@@ -753,6 +769,112 @@ impl GitHubView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Apply a lightweight check/mergeability snapshot to the open detail and list row.
+    /// Returns `(changed, head_moved)` so callers only redraw on actual changes and reload the full
+    /// diff/comments if new commits were pushed.
+    fn apply_check_status(&mut self, number: u64, status: github::PrCheckStatus) -> (bool, bool) {
+        let mut changed = false;
+        let mut head_moved = false;
+        if let Some(detail) = self.detail.as_mut().filter(|d| d.pr.number == number) {
+            if !detail.head_sha.is_empty() && !status.head_sha.is_empty() && detail.head_sha != status.head_sha {
+                head_moved = true;
+            }
+            if detail.pr.state != status.state {
+                detail.pr.state = status.state;
+                changed = true;
+            }
+            if detail.pr.checks != status.checks {
+                detail.pr.checks = status.checks.clone();
+                changed = true;
+            }
+            if detail.pr.review_decision != status.review_decision {
+                detail.pr.review_decision = status.review_decision.clone();
+                changed = true;
+            }
+            if detail.mergeable != status.mergeable {
+                detail.mergeable = status.mergeable.clone();
+                changed = true;
+            }
+            if detail.merge_state != status.merge_state {
+                detail.merge_state = status.merge_state.clone();
+                changed = true;
+            }
+        }
+        if let Some(row) = self.prs.iter_mut().find(|p| p.number == number) {
+            if row.checks != status.checks {
+                row.checks = status.checks;
+                changed = true;
+            }
+            if row.state != status.state {
+                row.state = status.state;
+                changed = true;
+            }
+            if row.review_decision != status.review_decision {
+                row.review_decision = status.review_decision;
+                changed = true;
+            }
+        }
+        (changed, head_moved)
+    }
+
+    fn schedule_mergeable_retry(&mut self, number: u64, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        let Some(delay) = mergeable_retry_delay(self.mergeable_retries) else { return };
+        self.mergeable_retries += 1;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if this.visible && this.selected == Some(number) && !this.detail_loading && !this.checks_loading {
+                    this.load_checks(number, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Lightweight poll for check status and mergeability (1 `gh` call instead of 5+).
+    fn load_checks(&mut self, number: u64, cx: &mut Context<Self>) {
+        if self.checks_loading || self.detail_loading {
+            return;
+        }
+        let (Some(remote), Some(token)) = (self.remote.clone(), self.token()) else { return };
+        self.checks_loading = true;
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { github::pull_request_checks(&token, &remote, number) })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if this.generation != generation || this.selected != Some(number) {
+                    this.checks_loading = false;
+                    return;
+                }
+                this.checks_loading = false;
+                if let Ok(status) = result {
+                    let unknown = status.state == PrState::Open && status.mergeable == "UNKNOWN";
+                    let (changed, head_moved) = this.apply_check_status(number, status);
+                    if head_moved {
+                        this.mergeable_retries = 0;
+                        this.load_detail(number, cx);
+                        return;
+                    }
+                    if unknown {
+                        this.schedule_mergeable_retry(number, cx);
+                    } else {
+                        this.mergeable_retries = 0;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn load_local(&mut self, cx: &mut Context<Self>) {
@@ -979,16 +1101,17 @@ impl GitHubView {
         }
     }
 
-    /// While the Pull requests page is open and the picked one has checks still running, read it
-    /// again, so they move on to passed or failed without leaving the page.
+    /// While the Pull requests page is open and the picked one has checks still running, read its
+    /// check status again with a single lightweight query so it moves on without re-fetching diff
+    /// and comments.
     fn poll_detail(&mut self, cx: &mut Context<Self>) {
-        if self.page != Page::PullRequests || self.detail_loading {
+        if self.page != Page::PullRequests || self.detail_loading || self.checks_loading {
             return;
         }
         if let Some(number) = self.selected
             && self.detail.as_ref().is_some_and(|d| d.pr.number == number && d.pr.checks_running())
         {
-            self.load_detail(number, cx);
+            self.load_checks(number, cx);
         }
     }
 
@@ -1070,6 +1193,7 @@ impl GitHubView {
     fn select(&mut self, number: u64, cx: &mut Context<Self>) {
         if self.selected != Some(number) {
             self.selected = Some(number);
+            self.mergeable_retries = 0;
             self.clear_detail();
             self.drafts.clear();
             self.compose = None;
@@ -1114,6 +1238,8 @@ impl GitHubView {
             return;
         }
         self.page = page;
+        let tracked_visible = self.visible && self.showing_tracked(cx);
+        self.tracked.update(cx, |t, cx| t.set_visible(tracked_visible, cx));
         self.list_page = true;
         let loaded_at = if page == Page::Actions { self.runs_loaded_at } else { self.loaded_at };
         if loaded_at.is_none_or(|at| at.elapsed() > STALE) {
@@ -4530,12 +4656,11 @@ fn fetch_avatar(login: &str) -> Option<Arc<Image>> {
     if !login.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '[' || ch == ']') {
         return None;
     }
-    let out = std::process::Command::new("curl")
-        .args(["-sfL", "--max-time", "10", &format!("https://avatars.githubusercontent.com/{login}?s=96")])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success() && !o.stdout.is_empty())?;
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-sfL", "--max-time", "10", &format!("https://avatars.githubusercontent.com/{login}?s=96")])
+        .stdin(std::process::Stdio::null());
+    crate::spawn_trace::record_cmd("github_view::fetch_avatar", &cmd);
+    let out = cmd.output().ok().filter(|o| o.status.success() && !o.stdout.is_empty())?;
     let format = match image::guess_format(&out.stdout).ok()? {
         image::ImageFormat::Jpeg => ImageFormat::Jpeg,
         image::ImageFormat::Gif => ImageFormat::Gif,
@@ -4543,4 +4668,21 @@ fn fetch_avatar(login: &str) -> Option<Arc<Image>> {
         _ => ImageFormat::Png,
     };
     Some(Arc::new(Image::from_bytes(format, out.stdout)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{local_poll_interval, mergeable_retry_delay};
+
+    #[test]
+    fn power_saver_doubles_local_poll_interval_and_mergeable_retries_are_capped() {
+        assert_eq!(local_poll_interval(false), Duration::from_secs(15));
+        assert_eq!(local_poll_interval(true), Duration::from_secs(30));
+        assert_eq!(mergeable_retry_delay(0), Some(Duration::from_secs(3)));
+        assert_eq!(mergeable_retry_delay(1), Some(Duration::from_secs(6)));
+        assert_eq!(mergeable_retry_delay(2), Some(Duration::from_secs(12)));
+        assert_eq!(mergeable_retry_delay(3), None);
+    }
 }

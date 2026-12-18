@@ -123,12 +123,19 @@ const IDLE_STOP: Duration = Duration::from_secs(10 * 60);
 const IDLE_KEEP: usize = 3;
 /// How often reminders picked on a notification are checked for being due.
 const REMINDER_CHECK: Duration = Duration::from_secs(15);
-/// How often the sidebar checks Git status, and the least time
-/// between two checks of one project's folder.
-const DIRTY_CHECK: Duration = Duration::from_secs(5);
+/// Fallback interval for sidebar Git status checks on a lively project (changes to `.git/`
+/// metadata trigger immediate debounced refreshes via inotify).
+const DIRTY_CHECK: Duration = Duration::from_secs(60);
+/// Fallback interval for lively projects while the system is in power-saver mode.
+const DIRTY_CHECK_POWER_SAVER: Duration = Duration::from_secs(120);
 /// How often a quiet project's folder is checked: one with no agent working in it that isn't
 /// the project on screen in a focused window. Also the longest any project waits.
 const DIRTY_CHECK_QUIET: Duration = Duration::from_secs(10 * 60);
+/// Minimum interval between nudged Git status checks so bursts of `.git/` or thread events
+/// coalesce into one `git status` call.
+const DIRTY_NUDGE_COOLDOWN: Duration = Duration::from_secs(2);
+/// Settle delay after an inotify event inside `.git/` before checking Git status.
+const GIT_WATCH_COALESCE: Duration = Duration::from_millis(250);
 /// A check that took a while waits this many times as long before the next, so `git status`
 /// in a huge folder never uses more than about a tenth of a core.
 const DIRTY_BACKOFF: u32 = 10;
@@ -136,11 +143,17 @@ const DIRTY_BACKOFF: u32 = 10;
 /// How long after a check of a project's folder the next one waits. `lively` is a project an
 /// agent works in, or the one on screen in a focused window; `took` is how long the last
 /// check ran.
-fn dirty_wait(lively: bool, took: Duration) -> Duration {
+fn dirty_wait(lively: bool, power_saver: bool, took: Duration) -> Duration {
     if !lively {
         return DIRTY_CHECK_QUIET;
     }
-    (took * DIRTY_BACKOFF).clamp(DIRTY_CHECK, DIRTY_CHECK_QUIET)
+    let floor = if power_saver { DIRTY_CHECK_POWER_SAVER } else { DIRTY_CHECK };
+    (took * DIRTY_BACKOFF).clamp(floor, DIRTY_CHECK_QUIET)
+}
+
+/// How long a nudged project waits after its last check before running again.
+fn dirty_nudge_wait(took: Duration) -> Duration {
+    (took * DIRTY_BACKOFF).clamp(DIRTY_NUDGE_COOLDOWN, DIRTY_CHECK_QUIET)
 }
 
 /// When a project's folder was last checked for uncommitted changes, and how long that took.
@@ -273,8 +286,12 @@ pub struct Workspace {
     _subscriptions: Vec<Subscription>,
     /// Checks every minute for Claude processes idle long enough to stop.
     _idle_check: Option<Task<()>>,
-    /// Checks every few seconds for uncommitted changes in each project.
+    /// Fallback timer for uncommitted changes when worktree edits don't touch `.git/`.
     _dirty_check: Option<Task<()>>,
+    /// One-shot retry when a nudged project was held back by `DIRTY_NUDGE_COOLDOWN`.
+    _dirty_nudge_retry: Option<Task<()>>,
+    /// Non-recursive inotify watcher on each project's `.git/` metadata directories.
+    git_watch: Option<GitWatch>,
     /// Shows reminders picked on notifications when they're due.
     _reminder_check: Option<Task<()>>,
     /// Watches the project files for changes from other machines, and takes them in.
@@ -398,6 +415,8 @@ impl Workspace {
             _subscriptions: vec![notes_observer],
             _idle_check: None,
             _dirty_check: None,
+            _dirty_nudge_retry: None,
+            git_watch: None,
             _reminder_check: None,
             _projects_watch: None,
             _update_check: None,
@@ -464,12 +483,16 @@ impl Workspace {
         }
 
         this.find_icons(cx);
+        this.watch_git_repos(cx);
         this._dirty_check = Some(cx.spawn(async move |this, cx| {
             loop {
                 if this.update(cx, |w: &mut Workspace, cx| w.check_dirty(cx)).is_err() {
                     break;
                 }
-                cx.background_executor().timer(DIRTY_CHECK).await;
+                let wait = cx.update(|cx| {
+                    if crate::power_profile::power_saver(cx) { DIRTY_CHECK_POWER_SAVER } else { DIRTY_CHECK }
+                });
+                cx.background_executor().timer(wait).await;
             }
         }));
         this.watch_attention(window, cx);
@@ -1094,6 +1117,10 @@ impl Workspace {
 
     // ---------- notifications ----------
 
+    pub(crate) fn is_window_active(&self) -> bool {
+        self.window_active
+    }
+
     /// Follow the window's focus, answer clicks on notifications, and show reminders when due.
     fn watch_attention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
@@ -1102,6 +1129,9 @@ impl Workspace {
                 this.recheck_accounts(cx);
                 // Folders that turned up, and changes the watcher may have missed.
                 this.pick_up_project_files(window, cx);
+                if let Some(project) = this.active_project_id() {
+                    this.dirty_nudged.insert(project);
+                }
             }
             this.mark_shown_seen(cx);
             // Back in focus, the project on screen is lively again: bring its count up to date.
@@ -1448,6 +1478,7 @@ impl Workspace {
         self.checkouts.remove(&project.path);
         self.dirty_checked.remove(project_id);
         self.dirty_nudged.remove(project_id);
+        self.sync_git_watches();
         self.show_archived.remove(project_id);
         self.renaming.take_if(|(target, _)| match target {
             RenameTarget::Project(id) => id == project_id,
@@ -1512,6 +1543,7 @@ impl Workspace {
             }
         }
         if found || rescan.changed {
+            self.sync_git_watches();
             if found {
                 self.save();
             }
@@ -1651,6 +1683,7 @@ impl Workspace {
         let project = self.add_project_with_defaults(path, cx);
         self.bring_back_notes(&project, cx);
         self.find_icons(cx);
+        self.sync_git_watches();
         self.check_dirty(cx);
         self.new_thread(&project, window, cx);
     }
@@ -1688,28 +1721,110 @@ impl Workspace {
         lively
     }
 
+    /// Watch `.git/` metadata directories (non-recursively) across open projects so commits,
+    /// branch switches, staging, and worktree changes refresh the sidebar immediately without
+    /// fast polling.
+    fn watch_git_repos(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) {
+            return;
+        }
+        match GitWatch::new() {
+            Ok((watch, rx)) => {
+                let task = cx.spawn(async move |this, cx| {
+                    while let Ok(first) = rx.recv().await {
+                        cx.background_executor().timer(GIT_WATCH_COALESCE).await;
+                        let mut projects = HashSet::new();
+                        projects.insert(first);
+                        while let Ok(id) = rx.try_recv() {
+                            projects.insert(id);
+                        }
+                        let alive = this
+                            .update(cx, |w: &mut Workspace, cx| {
+                                w.dirty_nudged.extend(projects);
+                                w.check_dirty(cx);
+                            })
+                            .is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
+                });
+                let mut watch = watch;
+                watch._task = Some(task);
+                self.git_watch = Some(watch);
+                self.sync_git_watches();
+            }
+            Err(err) => eprintln!("tj: could not watch git metadata: {err}"),
+        }
+    }
+
+    fn sync_git_watches(&mut self) {
+        let Some(watch) = &mut self.git_watch else { return };
+        let mut desired: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        for project in &self.state.projects {
+            for dir in git_watch_dirs(&project.path) {
+                desired.entry(dir).or_default().insert(project.id.clone());
+            }
+            if let Some(trees) = self.checkouts.get(&project.path) {
+                for tree in trees {
+                    if tree.path != project.path {
+                        for dir in git_watch_dirs(&tree.path) {
+                            desired.entry(dir).or_default().insert(project.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        watch.sync(desired);
+    }
+
     /// Refresh checkout labels and Git status in the background for each project that is
-    /// due a check: every few seconds for a lively project, every ten minutes for the rest,
-    /// and less often for a folder `git status` is slow in (see [`dirty_wait`]). A call while
-    /// a check runs is dropped: the poll comes round again in a few seconds.
+    /// due a check: immediately (with a short cooldown) when nudged by the `.git/` watcher or a
+    /// thread event, on a slow fallback interval for lively projects, every ten minutes for quiet
+    /// ones, and less often for a folder `git status` is slow in (see [`dirty_wait`]).
     fn check_dirty(&mut self, cx: &mut Context<Self>) {
         if self.dirty_checking {
             return;
         }
         let lively = self.lively_projects(cx);
+        let power_saver = crate::power_profile::power_saver(cx);
         let now = Instant::now();
+        let mut next_nudge_delay: Option<Duration> = None;
         let folders: Vec<(String, PathBuf)> = self
             .state
             .projects
             .iter()
             .filter(|p| {
+                let nudged = self.dirty_nudged.contains(&p.id);
                 self.dirty_checked.get(&p.id).is_none_or(|last| {
-                    let lively = lively.contains(&p.id) || self.dirty_nudged.contains(&p.id);
-                    now.saturating_duration_since(last.at) >= dirty_wait(lively, last.took)
+                    let elapsed = now.saturating_duration_since(last.at);
+                    let wait = if nudged {
+                        dirty_nudge_wait(last.took)
+                    } else {
+                        dirty_wait(lively.contains(&p.id), power_saver, last.took)
+                    };
+                    if elapsed >= wait {
+                        true
+                    } else {
+                        if nudged {
+                            let rem = wait - elapsed;
+                            next_nudge_delay = Some(next_nudge_delay.map_or(rem, |d| d.min(rem)));
+                        }
+                        false
+                    }
                 })
             })
             .map(|p| (p.id.clone(), p.path.clone()))
             .collect();
+        if let Some(delay) = next_nudge_delay {
+            self._dirty_nudge_retry = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = this.update(cx, |w: &mut Workspace, cx| {
+                    w._dirty_nudge_retry = None;
+                    w.check_dirty(cx);
+                });
+            }));
+        }
         if folders.is_empty() {
             return;
         }
@@ -1763,7 +1878,11 @@ impl Workspace {
                     this.dirty_checked.insert(id, checked);
                 }
                 if changed {
+                    this.sync_git_watches();
                     cx.notify();
+                }
+                if !this.dirty_nudged.is_empty() {
+                    this.check_dirty(cx);
                 }
             });
         })
@@ -2551,26 +2670,38 @@ impl Workspace {
         self._update_check = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(crate::update::FIRST_CHECK).await;
             loop {
-                let check_target = target.clone();
-                let result = cx.background_executor().spawn(async move { crate::update::check(&check_target) }).await;
-                let alive = this
-                    .update(cx, |w: &mut Workspace, cx| {
-                        // Only update state on a clean answer; a transient network failure keeps
-                        // whatever we last knew.
-                        if let Ok(found) = result {
-                            let next =
-                                found.filter(|u| w.installed_update_sha.as_deref() != Some(u.remote_sha.as_str()));
-                            if w.available_update != next {
-                                w.available_update = next;
-                                cx.notify();
-                            }
-                        }
+                let (should_run, next_wait) = this
+                    .read_with(cx, |w: &Workspace, cx| {
+                        let power_saver = crate::power_profile::power_saver(cx);
+                        let run = !power_saver || w.window_active;
+                        (run, crate::update::check_interval(power_saver))
                     })
-                    .is_ok();
-                if !alive {
+                    .unwrap_or((false, crate::update::CHECK_EVERY));
+                if should_run {
+                    let check_target = target.clone();
+                    let result =
+                        cx.background_executor().spawn(async move { crate::update::check(&check_target) }).await;
+                    let alive = this
+                        .update(cx, |w: &mut Workspace, cx| {
+                            // Only update state on a clean answer; a transient network failure keeps
+                            // whatever we last knew.
+                            if let Ok(found) = result {
+                                let next =
+                                    found.filter(|u| w.installed_update_sha.as_deref() != Some(u.remote_sha.as_str()));
+                                if w.available_update != next {
+                                    w.available_update = next;
+                                    cx.notify();
+                                }
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                } else if this.upgrade().is_none() {
                     break;
                 }
-                cx.background_executor().timer(crate::update::CHECK_EVERY).await;
+                cx.background_executor().timer(next_wait).await;
             }
         }));
     }
@@ -4222,23 +4353,142 @@ impl Checkout {
     }
 }
 
+/// Resolve `(git_dir, common_dir)` for a repository checkout or linked worktree.
+fn resolve_git_dirs(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some((dot_git.clone(), dot_git));
+    }
+    if !dot_git.is_file() {
+        return None;
+    }
+    let pointer = std::fs::read_to_string(&dot_git).ok()?;
+    let rel = pointer.trim().strip_prefix("gitdir:")?.trim();
+    let git_dir = {
+        let p = Path::new(rel);
+        if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
+    };
+    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|s| {
+            let p = Path::new(s.trim());
+            if p.is_absolute() { p.to_path_buf() } else { git_dir.join(p) }
+        })
+        .unwrap_or_else(|| git_dir.clone());
+    Some((git_dir, common_dir))
+}
+
+/// Non-recursive `.git` metadata directories worth watching for a project checkout.
+fn git_watch_dirs(root: &Path) -> Vec<PathBuf> {
+    let Some((git_dir, common_dir)) = resolve_git_dirs(root) else { return Vec::new() };
+    let mut dirs = Vec::new();
+    for candidate in [
+        git_dir.clone(),
+        common_dir.clone(),
+        common_dir.join("refs/heads"),
+        common_dir.join("refs/remotes"),
+        common_dir.join("worktrees"),
+    ] {
+        if candidate.is_dir() && !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+/// Shared non-recursive OS watcher for `.git/` metadata across all open projects.
+struct GitWatch {
+    watcher: notify::RecommendedWatcher,
+    dirs: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, HashSet<String>>>>,
+    watched: HashSet<PathBuf>,
+    _task: Option<Task<()>>,
+}
+
+impl GitWatch {
+    fn new() -> notify::Result<(Self, smol::channel::Receiver<String>)> {
+        use notify::EventKind;
+        let (tx, rx) = smol::channel::bounded(64);
+        let dirs: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, HashSet<String>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let dirs_cb = dirs.clone();
+        let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(event) = res else { return };
+            if matches!(event.kind, EventKind::Access(_)) {
+                return;
+            }
+            let Ok(map) = dirs_cb.lock() else { return };
+            for path in &event.paths {
+                for key in [Some(path.as_path()), path.parent()].into_iter().flatten() {
+                    if let Some(ids) = map.get(key) {
+                        for id in ids {
+                            let _ = tx.try_send(id.clone());
+                        }
+                    }
+                }
+            }
+        })?;
+        Ok((Self { watcher, dirs, watched: HashSet::new(), _task: None }, rx))
+    }
+
+    fn sync(&mut self, desired: HashMap<PathBuf, HashSet<String>>) {
+        use notify::{RecursiveMode, Watcher as _};
+        let to_remove: Vec<PathBuf> = self.watched.iter().filter(|d| !desired.contains_key(*d)).cloned().collect();
+        for dir in to_remove {
+            let _ = self.watcher.unwatch(&dir);
+            self.watched.remove(&dir);
+        }
+        for dir in desired.keys() {
+            if !self.watched.contains(dir) && self.watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
+                self.watched.insert(dir.clone());
+            }
+        }
+        if let Ok(mut map) = self.dirs.lock() {
+            *map = desired;
+        }
+    }
+}
+
+/// Cached `git worktree list` paths keyed by common git dir and `<common>/worktrees` mtime so
+/// steady-state status checks don't fork `git worktree list` every time.
+fn worktree_paths(root: &Path, common_dir: &Path) -> Option<Vec<PathBuf>> {
+    /// Common git dir -> (`worktrees` mtime, worktree paths).
+    type WorktreeCache = HashMap<PathBuf, (Option<std::time::SystemTime>, Vec<PathBuf>)>;
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<WorktreeCache>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    let stamp = std::fs::metadata(common_dir.join("worktrees")).and_then(|m| m.modified()).ok();
+    if let Ok(guard) = CACHE.lock()
+        && let Some((cached_stamp, cached_paths)) = guard.get(common_dir)
+        && *cached_stamp == stamp
+        && cached_paths.iter().all(|p| p.exists())
+    {
+        return Some(cached_paths.clone());
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(root).args(["worktree", "list", "--porcelain", "-z"]);
+    crate::spawn_trace::record_cmd("workspace::worktree_list", &cmd);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let paths: Vec<PathBuf> = out
+        .stdout
+        .split(|b| *b == 0)
+        .filter_map(|field| Some(PathBuf::from(std::ffi::OsStr::from_bytes(field.strip_prefix(b"worktree ")?))))
+        .collect();
+    if let Ok(mut guard) = CACHE.lock() {
+        guard.insert(common_dir.to_path_buf(), (stamp, paths.clone()));
+    }
+    Some(paths)
+}
+
 /// Include linked worktrees even before they have been opened in TJ.
 fn git_checkouts(root: &Path) -> Vec<Checkout> {
-    let dot = root.join(".git");
-    if (dot.is_file() || dot.join("worktrees").is_dir())
-        && let Ok(out) =
-            std::process::Command::new("git").current_dir(root).args(["worktree", "list", "--porcelain", "-z"]).output()
-        && out.status.success()
+    if let Some((git_dir, common_dir)) = resolve_git_dirs(root)
+        && (git_dir != common_dir || common_dir.join("worktrees").is_dir())
+        && let Some(paths) = worktree_paths(root, &common_dir)
     {
-        use std::os::unix::ffi::OsStrExt;
-        let trees: Vec<_> = out
-            .stdout
-            .split(|b| *b == 0)
-            .filter_map(|field| {
-                let path = PathBuf::from(std::ffi::OsStr::from_bytes(field.strip_prefix(b"worktree ")?));
-                Checkout::read(&path)
-            })
-            .collect();
+        let trees: Vec<_> = paths.iter().filter_map(|path| Checkout::read(path)).collect();
         if trees.iter().any(|tree| tree.path == root) {
             return trees;
         }
@@ -4517,7 +4767,10 @@ fn account_dirs(accounts: &Accounts, home: &std::path::Path, enabled: bool) -> c
 
 #[cfg(test)]
 mod tests {
-    use super::{DIRTY_CHECK, Launch, Workspace, dirty_wait};
+    use super::{
+        DIRTY_CHECK, DIRTY_CHECK_POWER_SAVER, DIRTY_NUDGE_COOLDOWN, GitWatch, Launch, Workspace, dirty_nudge_wait,
+        dirty_wait, git_watch_dirs,
+    };
     use crate::store::{Paths, State, new_id};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -4575,15 +4828,46 @@ mod tests {
     fn a_quiet_or_slow_project_is_checked_for_changes_less_often() {
         use std::time::Duration;
         let (ms, min) = (Duration::from_millis, |m: u64| Duration::from_secs(m * 60));
-        // A lively project with a quick `git status`: every few seconds.
-        assert_eq!(dirty_wait(true, ms(20)), DIRTY_CHECK);
-        // A four-second check waits forty seconds, however lively the project.
-        assert_eq!(dirty_wait(true, Duration::from_secs(4)), Duration::from_secs(40));
+        // A lively project with a quick `git status` uses the 60s fallback (inotify handles `.git/`).
+        assert_eq!(dirty_wait(true, false, ms(20)), DIRTY_CHECK);
+        // Power-saver doubles the lively fallback interval.
+        assert_eq!(dirty_wait(true, true, ms(20)), DIRTY_CHECK_POWER_SAVER);
+        // A slow check backs off beyond the fallback floor.
+        assert_eq!(dirty_wait(true, false, Duration::from_secs(10)), Duration::from_secs(100));
         // Never longer than a quiet project waits.
-        assert_eq!(dirty_wait(true, min(5)), min(10));
+        assert_eq!(dirty_wait(true, false, min(5)), min(10));
         // No agent working and not on screen: ten minutes, quick or not.
-        assert_eq!(dirty_wait(false, ms(20)), min(10));
-        assert_eq!(dirty_wait(false, Duration::from_secs(4)), min(10));
+        assert_eq!(dirty_wait(false, false, ms(20)), min(10));
+        assert_eq!(dirty_wait(false, true, Duration::from_secs(4)), min(10));
+        // Nudges coalesce bursts with a short cooldown and still respect slow-repo backoff.
+        assert_eq!(dirty_nudge_wait(ms(20)), DIRTY_NUDGE_COOLDOWN);
+        assert_eq!(dirty_nudge_wait(Duration::from_secs(1)), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn git_watch_notifies_project_when_head_changes() {
+        use std::collections::{HashMap, HashSet};
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        assert!(std::process::Command::new("git").arg("-C").arg(dir).args(["init", "-q"]).status().unwrap().success());
+        let (mut watch, rx) = GitWatch::new().expect("inotify watcher");
+        let mut desired = HashMap::new();
+        for watch_dir in git_watch_dirs(dir) {
+            desired.entry(watch_dir).or_insert_with(HashSet::new).insert("proj-1".to_string());
+        }
+        assert!(!desired.is_empty(), "expected .git watch dirs for initialized repo");
+        watch.sync(desired);
+        // Touch `.git/HEAD` like a branch switch.
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feature\n").unwrap();
+        let notified = smol::block_on(async {
+            smol::future::race(async { rx.recv().await.ok() }, async {
+                smol::Timer::after(Duration::from_secs(2)).await;
+                None
+            })
+            .await
+        });
+        assert_eq!(notified.as_deref(), Some("proj-1"));
     }
 
     #[gpui_kit::test]

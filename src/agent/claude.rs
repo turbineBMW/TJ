@@ -404,23 +404,45 @@ fn parse_usage_response(response: &Value) -> anyhow::Result<UsageSnapshot> {
 
 /// Omarchy's mise launcher runs `mise x claude` in the checkout. A parent
 /// mise.toml can then replace even an explicit CLAUDE_CONFIG_DIR. Resolve
-/// the installed CLI outside the checkout and keep the real session cwd.
+/// the installed CLI outside the checkout once per `(PATH, home)` and keep the real session cwd.
 pub(crate) fn claude_binary() -> anyhow::Result<PathBuf> {
     let home = crate::store::home_dir();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    if !uses_mise_launcher(std::env::split_paths(&path)) {
+    resolve_claude_binary(&path, &home, || {
+        let mut cmd = Command::new("mise");
+        cmd.args(["which", "claude"]).current_dir(&home);
+        crate::spawn_trace::record_cmd("claude::claude_binary", &cmd);
+        let output = cmd.output().context("could not resolve the installed Claude CLI with mise")?;
+        let binary = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
+        anyhow::ensure!(
+            output.status.success() && binary.is_absolute() && binary.is_file(),
+            "Could not locate Claude with mise. Refusing to let project settings select the Claude account."
+        );
+        Ok(binary)
+    })
+}
+
+fn resolve_claude_binary(
+    path: &std::ffi::OsStr,
+    home: &Path,
+    mise_which: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    static CACHE: std::sync::Mutex<Option<(std::ffi::OsString, PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
+    if !uses_mise_launcher(std::env::split_paths(path)) {
         return Ok("claude".into());
     }
-    let output = Command::new("mise")
-        .args(["which", "claude"])
-        .current_dir(home)
-        .output()
-        .context("could not resolve the installed Claude CLI with mise")?;
-    let binary = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
-    anyhow::ensure!(
-        output.status.success() && binary.is_absolute() && binary.is_file(),
-        "Could not locate Claude with mise. Refusing to let project settings select the Claude account."
-    );
+    if let Ok(guard) = CACHE.lock()
+        && let Some((cached_path, cached_home, cached_bin)) = guard.as_ref()
+        && cached_path == path
+        && cached_home == home
+        && cached_bin.is_file()
+    {
+        return Ok(cached_bin.clone());
+    }
+    let binary = mise_which()?;
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((path.to_os_string(), home.to_path_buf(), binary.clone()));
+    }
     Ok(binary)
 }
 
@@ -1757,6 +1779,32 @@ echo done >> calls
         assert!(uses_mise_launcher(paths.iter().cloned()));
         std::fs::write(&cli, "#!/bin/bash\nexec /usr/bin/claude").unwrap();
         assert!(!uses_mise_launcher(paths.into_iter()));
+    }
+
+    #[test]
+    fn resolve_claude_binary_caches_mise_lookup_for_same_path_and_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let shims = temp.path().join("mise/shims");
+        let real = temp.path().join("real-claude");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::write(shims.join("claude"), "#!/bin/sh\n").unwrap();
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+
+        let path_env = std::env::join_paths([&shims]).unwrap();
+        let mut calls = 0usize;
+        let first = resolve_claude_binary(&path_env, temp.path(), || {
+            calls += 1;
+            Ok(real.clone())
+        })
+        .unwrap();
+        let second = resolve_claude_binary(&path_env, temp.path(), || {
+            calls += 1;
+            Ok(real.clone())
+        })
+        .unwrap();
+        assert_eq!(first, real);
+        assert_eq!(second, real);
+        assert_eq!(calls, 1, "mise which claude should run once for unchanged PATH and home");
     }
 
     #[test]
