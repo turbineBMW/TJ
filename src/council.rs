@@ -1,4 +1,5 @@
-//! Independent, single-turn council requests. Only the builder sees selected answers together.
+//! Independent council requests. Each member gets the same starting data, then explores the
+//! project read-only with its own tools. Only the builder sees selected answers together.
 use crate::{
     agent::SlashCommand,
     helper::{self, Progress, Target},
@@ -98,15 +99,17 @@ impl Kind {
     }
 
     /// One member's answer, as Markdown, with its text and activity sent to `on` as they come.
+    /// The member starts from `input` and explores the project at `root` with its own tools,
+    /// read-only ([`helper::run_text`]).
     pub fn ask(
         self,
         target: &Target,
+        root: &Path,
         input: &str,
         cancel: &AtomicBool,
         on: &mut dyn FnMut(Progress),
     ) -> anyhow::Result<String> {
-        let dir = tempfile::tempdir()?;
-        helper::run_text(target, dir.path(), self.instructions(), input, cancel, on)
+        helper::run_text(target, root, self.instructions(), input, cancel, on)
     }
 
     pub fn handoff(self, prompt: &str, selected: &[(String, String)], how: Handoff) -> Option<String> {
