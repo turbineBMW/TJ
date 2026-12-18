@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// One member's call. Swapped out in tests.
-type Ask = fn(Kind, &helper::Target, &str, &AtomicBool, &mut dyn FnMut(Progress)) -> anyhow::Result<String>;
+type Ask =
+    fn(Kind, &helper::Target, &std::path::Path, &str, &AtomicBool, &mut dyn FnMut(Progress)) -> anyhow::Result<String>;
 
 enum Answer {
     Working,
@@ -191,7 +192,7 @@ impl Workspace {
                     mention: None,
                     files: None,
                     listing: false,
-                    ask: |kind, target, input, cancel, on| kind.ask(target, input, cancel, on),
+                    ask: |kind, target, root, input, cancel, on| kind.ask(target, root, input, cancel, on),
                 }
             });
             if let Some(old) = self.councils.insert(key, view.clone()) {
@@ -580,11 +581,11 @@ impl Council {
             return;
         }
         let target = helper::resolve(&choice, None, cx.global::<helper::AccountDirs>());
-        let (ask, kind, cancel) = (self.ask, self.kind, self.cancel.clone());
+        let (ask, kind, cancel, root) = (self.ask, self.kind, self.cancel.clone(), self.root.clone());
         let (generation, attempt) = (self.generation, self.replies[ix].attempt);
         let (tx, rx) = smol::channel::unbounded::<Progress>();
         let work = cx.background_executor().spawn(async move {
-            ask(kind, &target, &data, &cancel, &mut |p| {
+            ask(kind, &target, &root, &data, &cancel, &mut |p| {
                 let _ = tx.try_send(p);
             })
             .map_err(|e| format!("{e:#}"))
@@ -1425,7 +1426,7 @@ mod tests {
                 let view = workspace.read(cx).councils[&(id.clone(), Kind::Plan)].clone();
                 view.update(cx, |v, cx| {
                     v.members = vec![member.clone()];
-                    v.ask = |_, _, data, _, _| Ok(data.to_owned());
+                    v.ask = |_, _, _, data, _, _| Ok(data.to_owned());
                     v.run(cx);
                 });
             }
@@ -1464,7 +1465,7 @@ mod tests {
         view.update(cx, |v, cx| {
             assert_eq!(v.input.read(cx).value().to_string(), "add search using @notes.md");
             v.members = choices.clone();
-            v.ask = |_, target, data, _, on| {
+            v.ask = |_, target, _, data, _, on| {
                 assert!(data.contains("add search") && data.contains("remember the cache"));
                 let helper::Target::Claude { model, .. } = target else { panic!() };
                 on(helper::Progress::Status("Thinking".into()));
@@ -1536,7 +1537,7 @@ mod tests {
             let member = w.council_options()[0].choice.clone();
             view.update(cx, |v, cx| {
                 v.members = vec![member];
-                v.ask = |_, _, _, _, _| panic!("stale preview sent");
+                v.ask = |_, _, _, _, _, _| panic!("stale preview sent");
                 v.scope = Some(ReviewScope::Branch);
                 v.preview(false, cx);
             });
@@ -1586,7 +1587,7 @@ mod tests {
             let member = w.council_options()[0].choice.clone();
             view.update(cx, |v, _| {
                 v.members = vec![member];
-                v.ask = |_, _, data, _, _| Ok(data.to_owned());
+                v.ask = |_, _, _, data, _, _| Ok(data.to_owned());
             });
             view
         });
@@ -1626,7 +1627,7 @@ mod tests {
         });
         view.update(cx, |v, _| {
             v.members = choices;
-            v.ask = |kind, target, data, _, _| {
+            v.ask = |kind, target, _, data, _, _| {
                 assert_eq!(kind, crate::council::Kind::Review);
                 assert!(data.contains("+local change"));
                 let helper::Target::Claude { model, .. } = target else { panic!() };
@@ -1646,7 +1647,7 @@ mod tests {
         });
         cx.update(|window, cx| window.render_frame(cx));
         view.update(cx, |v, cx| {
-            v.ask = |_, _, _, _, _| Ok("finding-retried".into());
+            v.ask = |_, _, _, _, _, _| Ok("finding-retried".into());
             v.start(failed, cx);
         });
         cx.run_until_parked();
