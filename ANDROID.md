@@ -14,7 +14,7 @@ The personal APK requires Android 12 or newer. Install `android/build/outputs/ap
 
 ### Set up each computer
 
-Run these from the checkout. Finish any active turns and close standalone TJ before starting the service. A standalone process and a service must not write the same live sessions. The service uses the existing TJ data and your user account. Ensure your systemd user environment can find the agent executables and gh. A user service normally runs while your user manager is active. Sleep and shutdown interrupt access.
+Run these from the checkout. Finish any active turns and close standalone TJ before starting the service. A standalone process and a service must not write the same live sessions. The service uses the existing TJ data and your user account. It starts with your desktop session (`graphical-session.target`), not at boot, so it gets the session's PATH and can find the agent executables (`claude`, `codex-acp`, `agy`) and gh. After a reboot the phone can't reach TJ until you log in to the desktop. Logging out doesn't stop the service. Sleep and shutdown interrupt access.
 
 Build the desktop and host binary.
 
@@ -38,6 +38,12 @@ systemctl --user daemon-reload
 
 ```bash
 systemctl --user enable --now tj-host.service
+```
+
+If you installed an earlier version of the unit, which started at boot with `default.target`, move it to the desktop session as well. This doesn't restart a running host.
+
+```bash
+systemctl --user reenable tj-host.service
 ```
 
 Launch plain `tj` to request a window from the host. The launcher forwards the Wayland display name. Other desktop command-line options can start a separate instance, so avoid those while hosting. Close the window or run `tj detach` to return to headless operation. Quitting or restarting the service stops agents and shells.
