@@ -1,5 +1,9 @@
 [Unit]
 Description=TJ personal session host
+# Start once the desktop session has imported its environment into the user manager. Started
+# earlier (default.target at boot), the host gets a bare PATH without ~/.local/bin or mise
+# shims, and agents such as codex-acp and agy fail to start.
+After=graphical-session.target
 
 [Service]
 ExecStart=%h/.local/bin/tj host
@@ -8,4 +12,4 @@ RestartSec=5
 UMask=0077
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
