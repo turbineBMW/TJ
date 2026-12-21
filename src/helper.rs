@@ -606,6 +606,40 @@ pub fn parse_agy_models(text: &str) -> Vec<ModelChoice> {
         .collect()
 }
 
+/// [`antigravity_models`]' list as a thread's model menu has it: one entry per model with its
+/// thinking levels, which `agy models` lists one by one ("Gemini Neon (High)"). The "Default" entry
+/// of the `known` list is kept.
+pub fn agy_thread_models(listed: &[ModelChoice], known: &[ModelChoice]) -> Vec<ModelChoice> {
+    use crate::agent::pricing::{LEVELS, split_level};
+    let mut models: Vec<ModelChoice> = known.iter().filter(|m| m.value == "default").cloned().collect();
+    if models.is_empty() {
+        models = ModelChoice::unlisted(AgentKind::Antigravity);
+        models[0].description = "Antigravity's default model".into();
+    }
+    for model in listed {
+        let (value, level) = split_level(&model.value);
+        let name = match level {
+            Some(_) => model.name.rsplit_once(" (").map_or(model.name.as_str(), |(name, _)| name),
+            None => &model.name,
+        };
+        let ix = models.iter().position(|m| m.value == value).unwrap_or_else(|| {
+            models.push(ModelChoice {
+                value: value.into(),
+                name: name.into(),
+                description: String::new(),
+                resolved: Some(name.into()),
+                efforts: Vec::new(),
+            });
+            models.len() - 1
+        });
+        models[ix].efforts.extend(level.map(str::to_owned));
+    }
+    for model in models.iter_mut().filter(|m| m.value != "default") {
+        model.efforts.sort_by_key(|e| LEVELS.iter().position(|l| l == e));
+    }
+    models
+}
+
 /// The models cached by the `codex` CLI in `$CODEX_HOME/models_cache.json` (default
 /// `~/.codex/models_cache.json`), so Council and Settings -> Models can list Codex models even
 /// without `codex-acp`.
@@ -959,6 +993,24 @@ mod tests {
         assert!(prompt.len() <= AGY_PROMPT_MAX);
         assert!(prompt.starts_with("Be brief.") && prompt.ends_with("NEWEST"));
         assert_eq!(agy_prompt("Be brief.", "hi"), "Be brief.\n\n---\n\nhi");
+    }
+
+    #[test]
+    fn agy_models_are_grouped_by_thinking_level_for_threads() {
+        let text = "gemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-xhigh\tGemini Neon (XHigh)\n\
+                    gemini-4-neon-low\tGemini Neon (Low)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n";
+        let known =
+            [ModelChoice { efforts: vec!["high".into()], ..model("default", "Default") }, model("gone", "Gone")];
+        let models = agy_thread_models(&parse_agy_models(text), &known);
+        let summary: Vec<_> = models.iter().map(|m| (m.value.as_str(), m.name.as_str(), m.efforts.join(" "))).collect();
+        assert_eq!(
+            summary,
+            [
+                ("default", "Default", "high".into()),
+                ("gemini-4-neon", "Gemini Neon", "low high xhigh".into()),
+                ("gemini-pro-orchestrator", "Orchestrator (Carbon)", String::new()),
+            ]
+        );
     }
 
     #[test]
