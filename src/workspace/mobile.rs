@@ -41,9 +41,7 @@ impl Workspace {
                     }).collect::<Vec<_>>();
                     json!({"id":p.id,"name":p.name,"threads":threads})
                 }).collect::<Vec<_>>();
-                return Ok(
-                    json!({"projects":projects,"detail":detail,"windowed":cx.graphical_environment().is_some()}),
-                );
+                return Ok(snapshot(json!(projects), detail, b, cx.graphical_environment().is_some()));
             }
             "terminal" | "type" | "spawn" => {
                 let panes = self.project_panes(project, None, window, cx).context("Unknown project")?;
@@ -143,5 +141,56 @@ impl Workspace {
             _ => anyhow::bail!("Unsupported operation"),
         }
         Ok(json!({}))
+    }
+}
+
+/// A short digest of a snapshot part. The phone sends back the tags it holds and gets only the
+/// parts that changed, so polling an idle thread costs a few hundred bytes instead of up to 100 KB.
+fn tag(value: &Value) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(value.to_string());
+    digest[..12].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Builds the snapshot reply. Older phones send no tags and always get every part.
+fn snapshot(projects: Value, detail: Value, b: &Value, windowed: bool) -> Value {
+    let projects_tag = tag(&projects);
+    let detail_tag = tag(&detail);
+    let mut reply = json!({"windowed":windowed,"tag":projects_tag,"detail_tag":detail_tag});
+    if b["have"] == projects_tag {
+        reply["same"] = json!(true);
+    } else {
+        reply["projects"] = projects;
+    }
+    if b["have_detail"] == detail_tag {
+        reply["detail_same"] = json!(true);
+    } else {
+        reply["detail"] = detail;
+    }
+    reply
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{json, snapshot};
+
+    #[test]
+    fn snapshot_omits_parts_the_phone_already_has() {
+        let projects = json!([{"id":"p","threads":[]}]);
+        let detail = json!({"rows":[{"role":"You","text":"hi"}]});
+        let full = snapshot(projects.clone(), detail.clone(), &json!({"op":"snapshot"}), false);
+        assert_eq!(full["projects"], projects);
+        assert_eq!(full["detail"], detail);
+        assert!(full.get("same").is_none() && full.get("detail_same").is_none());
+
+        let have = json!({"have":full["tag"],"have_detail":full["detail_tag"]});
+        let short = snapshot(projects.clone(), detail.clone(), &have, false);
+        assert!(short.get("projects").is_none() && short.get("detail").is_none());
+        assert_eq!(short["same"], true);
+        assert_eq!(short["detail_same"], true);
+
+        let changed = snapshot(projects, json!({"rows":[]}), &have, false);
+        assert_eq!(changed["same"], true);
+        assert_eq!(changed["detail"], json!({"rows":[]}));
     }
 }

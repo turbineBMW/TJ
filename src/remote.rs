@@ -95,6 +95,47 @@ pub fn pairing_status() -> (String, bool) {
     }
     ("Enter this address on your phone, then start pairing.".into(), false)
 }
+/// The live pairing code, while one can still be used.
+pub fn pairing_code() -> Option<String> {
+    let guard = PAIRING.lock().unwrap();
+    let p = guard.as_ref()?;
+    let live = p.device.is_none() && p.remaining > 0 && p.expires.is_some_and(|end| Instant::now() < end);
+    live.then(|| p.code.clone())
+}
+
+/// What the pairing QR code holds. Scanning it opens TJ on the phone with the address and
+/// code filled in; the phone still asks for a biometric or PIN before pairing.
+pub fn pairing_link(address: &str, code: &str) -> String {
+    format!("tj://pair?host={address}&code={code}")
+}
+
+/// A QR code for `text`: its width in modules and whether each module is dark, row by row.
+pub fn qr(text: &str) -> Option<(usize, Vec<bool>)> {
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M).ok()?;
+    Some((code.width(), code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect()))
+}
+
+/// Draws a QR code with half blocks and explicit black and white, so it scans on light and
+/// dark terminals alike. Each character covers two rows; a four-module quiet zone surrounds it.
+fn terminal_qr(width: usize, dark: &[bool]) -> String {
+    let quiet = 4;
+    let side = width + 2 * quiet;
+    let at = |x: usize, y: usize| {
+        x >= quiet && y >= quiet && x < width + quiet && y < width + quiet && dark[(y - quiet) * width + x - quiet]
+    };
+    let mut out = String::new();
+    for y in (0..side).step_by(2) {
+        for x in 0..side {
+            let (top, bottom) = (at(x, y), y + 1 < side && at(x, y + 1));
+            let fg = if top { 30 } else { 97 };
+            let bg = if bottom { 40 } else { 107 };
+            out.push_str(&format!("\x1b[{fg};{bg}m▀"));
+        }
+        out.push_str("\x1b[0m\n");
+    }
+    out
+}
+
 pub fn serve_address() -> Option<String> {
     let output = std::process::Command::new("tailscale").args(["serve", "status", "--json"]).output().ok()?;
     let status: Value = serde_json::from_slice(&output.stdout).ok()?;
@@ -113,7 +154,12 @@ pub fn pair_cli() -> Result<()> {
     socket.send_to(b"pair", dir.join("desktop.sock"))?;
     let mut buf = [0; 6];
     ensure!(socket.recv(&mut buf)? == 6, "Pairing unavailable");
-    println!("Pairing code {} (30 seconds)", std::str::from_utf8(&buf)?);
+    let code = std::str::from_utf8(&buf)?;
+    if let Some((width, dark)) = serve_address().and_then(|address| qr(&pairing_link(&address, code))) {
+        print!("{}", terminal_qr(width, &dark));
+        println!("Scan this with the phone's camera or the Scan button in TJ.");
+    }
+    println!("Pairing code {code} (30 seconds)");
     Ok(())
 }
 pub fn revoke(id: &str) -> Result<()> {
@@ -176,6 +222,91 @@ pub fn desktop(detach: bool) -> bool {
         format!("show {}", std::env::var("WAYLAND_DISPLAY").unwrap_or_default())
     };
     socket.send_to(display.as_bytes(), dir.join("desktop.sock")).is_ok()
+}
+
+/// Plain `tj` from the installed binary: start the host service when it isn't running, then ask
+/// it for a window, so the session stays reachable from the phone after the window closes.
+/// Installs the user unit the first time. Returns false to run standalone instead: for other
+/// binaries (development builds), isolated test homes, a standalone TJ already running (a host
+/// beside it would write the same sessions), or a service that won't start.
+pub fn autostart() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let installed = store::home_dir().join(".local/bin/tj");
+    if std::env::var_os("TJ_HOME").is_some() || installed.canonicalize().ok().as_ref() != Some(&exe) {
+        return false;
+    }
+    // A window closed just before this launch may still be shutting down.
+    if (0..30).all(|_| {
+        standalone_running(&exe) && {
+            std::thread::sleep(Duration::from_millis(100));
+            true
+        }
+    }) {
+        return false;
+    }
+    if let Err(e) = install_unit() {
+        eprintln!("TJ host unit: {e:#}");
+        return false;
+    }
+    if !systemctl(&["start", "tj-host.service"]) {
+        return false;
+    }
+    // The host binds its socket before anything else, so it answers within a moment.
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(100));
+        if desktop(false) {
+            return true;
+        }
+    }
+    // Don't leave a host that may still come up beside the standalone window opening now.
+    systemctl(&["stop", "tj-host.service"]);
+    eprintln!("TJ host didn't start, so TJ runs without it. See systemctl --user status tj-host.service");
+    false
+}
+
+fn systemctl(args: &[&str]) -> bool {
+    std::process::Command::new("systemctl").arg("--user").args(args).status().is_ok_and(|s| s.success())
+}
+
+/// Writes the user unit unless one is installed already (it may have been edited).
+fn install_unit() -> Result<()> {
+    let dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| store::home_dir().join(".config"))
+        .join("systemd/user");
+    let path = dir.join("tj-host.service");
+    if path.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(&dir)?;
+    fs::write(&path, include_str!("../data/tj-host.service"))?;
+    ensure!(systemctl(&["daemon-reload"]), "systemctl --user daemon-reload failed");
+    Ok(())
+}
+
+/// Whether another TJ window runs without a host: the same binary, not the host or a helper.
+fn standalone_running(exe: &std::path::Path) -> bool {
+    let me = std::process::id().to_string();
+    let Ok(entries) = fs::read_dir("/proc") else { return false };
+    entries.flatten().any(|entry| {
+        let pid = entry.path();
+        // Only numeric entries are processes; /proc/self and /proc/thread-self are this one.
+        let name = entry.file_name();
+        if name == me.as_str() || !name.to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            return false;
+        }
+        // A binary replaced since it started reads as "… (deleted)".
+        let same = fs::read_link(pid.join("exe"))
+            .is_ok_and(|p| p == exe || p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) == exe.to_str());
+        same && fs::read(pid.join("cmdline")).is_ok_and(|c| standalone_args(&c))
+    })
+}
+
+/// Whether a TJ command line (NUL-separated) opens a window of its own rather than running the
+/// host or a helper command.
+fn standalone_args(cmdline: &[u8]) -> bool {
+    let first = cmdline.split(|b| *b == 0).nth(1).unwrap_or_default();
+    !matches!(first, b"host" | b"notes-mcp" | b"pair" | b"revoke" | b"detach")
 }
 
 pub struct Host {
@@ -409,6 +540,32 @@ mod tests {
         let code = p.begin(now);
         assert!(p.accept(&code, now));
         assert!(!p.accept(&code, now));
+    }
+    #[test]
+    fn pairing_link_fits_a_small_qr_code() {
+        let link = super::pairing_link("laptop.example-tailnet.ts.net:8443", "012345");
+        assert_eq!(link, "tj://pair?host=laptop.example-tailnet.ts.net:8443&code=012345");
+        let (width, dark) = super::qr(&link).unwrap();
+        assert_eq!(dark.len(), width * width);
+        // Version 4 or smaller, so each module stays large enough to scan from a screen.
+        assert!(width <= 33, "{width}");
+        let text = super::terminal_qr(width, &dark);
+        assert_eq!(text.lines().count(), (width + 8).div_ceil(2));
+    }
+    #[test]
+    fn only_window_command_lines_count_as_standalone() {
+        assert!(super::standalone_args(b"/home/u/.local/bin/tj\0"));
+        assert!(super::standalone_args(b"tj\0--project\0/tmp\0"));
+        assert!(super::standalone_args(b"tj"));
+        for helper in ["host", "notes-mcp", "pair", "revoke", "detach"] {
+            assert!(!super::standalone_args(format!("tj\0{helper}\0").as_bytes()), "{helper}");
+        }
+    }
+    #[test]
+    fn this_process_is_not_another_standalone_window() {
+        // Nothing else runs this test binary, so only this process (and its /proc/self and
+        // /proc/thread-self aliases) could match.
+        assert!(!super::standalone_running(&std::env::current_exe().unwrap()));
     }
     #[test]
     fn revoked_keys_fail() {

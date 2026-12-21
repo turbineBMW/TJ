@@ -1,0 +1,11 @@
+<resources>
+    <!-- Only shown until Compose draws: match the system light or dark background so the app
+         doesn't flash a dark window in light mode. -->
+    <style name="TJ" parent="android:Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@android:color/system_neutral1_10</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

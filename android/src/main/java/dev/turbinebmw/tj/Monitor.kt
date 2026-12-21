@@ -23,7 +23,7 @@ object Alerts {
             .authority("open").appendPath(host).appendPath(thread).build())
         val open = PendingIntent.getActivity(c,0,intent,PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(c,channel).setContentTitle(title).setContentText(host.substringBefore('.'))
-            .setSmallIcon(android.R.drawable.stat_notify_chat).setContentIntent(open)
+            .setSmallIcon(R.drawable.ic_stat_tj).setContentIntent(open)
             .setVisibility(Notification.VISIBILITY_SECRET).setAutoCancel(channel!="monitor")
             .setOngoing(channel=="monitor").build()
     }
@@ -66,12 +66,13 @@ class Monitor : Service() {
     override fun onCreate() {
         super.onCreate()
         Hosts.init(this)
-        startForeground(1,Alerts.build(this,"monitor","Monitoring TJ computers"))
+        startForeground(1,Alerts.build(this,"monitor","Watching your TJ computers"))
         Hosts.monitoring.value=true
         scope.launch {
             while (isActive) {
-                Hosts.poll()
-                delay(10000)
+                // While the app is open it polls by itself; polling here as well only doubles the traffic.
+                if (!Hosts.foreground) Hosts.poll()
+                delay(monitorDelay(Hosts.lively()))
             }
         }
     }
