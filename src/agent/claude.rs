@@ -408,30 +408,42 @@ fn parse_usage_response(response: &Value) -> anyhow::Result<UsageSnapshot> {
 pub(crate) fn claude_binary() -> anyhow::Result<PathBuf> {
     let home = crate::store::home_dir();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    resolve_claude_binary(&path, &home, || {
-        let mut cmd = Command::new("mise");
-        cmd.args(["which", "claude"]).current_dir(&home);
-        crate::spawn_trace::record_cmd("claude::claude_binary", &cmd);
-        let output = cmd.output().context("could not resolve the installed Claude CLI with mise")?;
-        let binary = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
-        anyhow::ensure!(
-            output.status.success() && binary.is_absolute() && binary.is_file(),
-            "Could not locate Claude with mise. Refusing to let project settings select the Claude account."
-        );
-        Ok(binary)
-    })
+    resolve_claude_binary(&path, &home, false, || mise_which_claude(&home))
+}
+
+/// [`claude_binary`], asking mise again, so an update that moved the CLI is picked up even while
+/// the version before it is still installed. On failure the known one stays in use.
+pub(crate) fn refresh_claude_binary() -> anyhow::Result<PathBuf> {
+    let home = crate::store::home_dir();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    resolve_claude_binary(&path, &home, true, || mise_which_claude(&home))
+}
+
+fn mise_which_claude(home: &Path) -> anyhow::Result<PathBuf> {
+    let mut cmd = Command::new("mise");
+    cmd.args(["which", "claude"]).current_dir(home);
+    crate::spawn_trace::record_cmd("claude::claude_binary", &cmd);
+    let output = cmd.output().context("could not resolve the installed Claude CLI with mise")?;
+    let binary = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
+    anyhow::ensure!(
+        output.status.success() && binary.is_absolute() && binary.is_file(),
+        "Could not locate Claude with mise. Refusing to let project settings select the Claude account."
+    );
+    Ok(binary)
 }
 
 fn resolve_claude_binary(
     path: &std::ffi::OsStr,
     home: &Path,
+    refresh: bool,
     mise_which: impl FnOnce() -> anyhow::Result<PathBuf>,
 ) -> anyhow::Result<PathBuf> {
     static CACHE: std::sync::Mutex<Option<(std::ffi::OsString, PathBuf, PathBuf)>> = std::sync::Mutex::new(None);
-    if !uses_mise_launcher(std::env::split_paths(path)) {
+    if !uses_mise_launcher("claude", std::env::split_paths(path)) {
         return Ok("claude".into());
     }
-    if let Ok(guard) = CACHE.lock()
+    if !refresh
+        && let Ok(guard) = CACHE.lock()
         && let Some((cached_path, cached_home, cached_bin)) = guard.as_ref()
         && cached_path == path
         && cached_home == home
@@ -446,20 +458,24 @@ fn resolve_claude_binary(
     Ok(binary)
 }
 
-fn uses_mise_launcher(paths: impl Iterator<Item = PathBuf>) -> bool {
-    let Some(dir) =
-        paths.filter(|dir| !dir.ends_with("omarchy/agent-accounts/bin")).find(|dir| dir.join("claude").is_file())
-    else {
+/// Omarchy's account switcher, whose commands start the next one of that name on `PATH`.
+pub(crate) fn is_account_dispatcher(dir: &Path) -> bool {
+    dir.ends_with("omarchy/agent-accounts/bin")
+}
+
+/// Whether `name` on these paths is mise's shim, or a script running it through `mise x`.
+pub(crate) fn uses_mise_launcher(name: &str, paths: impl Iterator<Item = PathBuf>) -> bool {
+    let Some(dir) = paths.filter(|dir| !is_account_dispatcher(dir)).find(|dir| dir.join(name).is_file()) else {
         return false;
     };
     if dir.ends_with("mise/shims") {
         return true;
     }
     let mut buf = [0; 1024];
-    let Ok(mut file) = std::fs::File::open(dir.join("claude")) else { return false };
+    let Ok(mut file) = std::fs::File::open(dir.join(name)) else { return false };
     let Ok(len) = file.read(&mut buf) else { return false };
     let script = String::from_utf8_lossy(&buf[..len]);
-    script.starts_with("#!") && script.contains("mise x ") && script.contains("claude")
+    script.starts_with("#!") && script.contains("mise x ") && script.contains(name)
 }
 
 /// Pin the current physical login directory, including an implicit ~/.claude.
@@ -1776,9 +1792,9 @@ echo done >> calls
         let paths = [dispatcher, temp.path().to_owned()];
         let cli = temp.path().join("claude");
         std::fs::write(&cli, "#!/bin/bash\nexec mise x \"claude\" -- \"claude\"").unwrap();
-        assert!(uses_mise_launcher(paths.iter().cloned()));
+        assert!(uses_mise_launcher("claude", paths.iter().cloned()));
         std::fs::write(&cli, "#!/bin/bash\nexec /usr/bin/claude").unwrap();
-        assert!(!uses_mise_launcher(paths.into_iter()));
+        assert!(!uses_mise_launcher("claude", paths.into_iter()));
     }
 
     #[test]
@@ -1792,12 +1808,12 @@ echo done >> calls
 
         let path_env = std::env::join_paths([&shims]).unwrap();
         let mut calls = 0usize;
-        let first = resolve_claude_binary(&path_env, temp.path(), || {
+        let first = resolve_claude_binary(&path_env, temp.path(), false, || {
             calls += 1;
             Ok(real.clone())
         })
         .unwrap();
-        let second = resolve_claude_binary(&path_env, temp.path(), || {
+        let second = resolve_claude_binary(&path_env, temp.path(), false, || {
             calls += 1;
             Ok(real.clone())
         })
@@ -1805,6 +1821,15 @@ echo done >> calls
         assert_eq!(first, real);
         assert_eq!(second, real);
         assert_eq!(calls, 1, "mise which claude should run once for unchanged PATH and home");
+
+        // After an update the old version can still be there; a refresh finds the new one.
+        let updated = temp.path().join("updated-claude");
+        std::fs::write(&updated, "#!/bin/sh\n").unwrap();
+        let refresh = |found| resolve_claude_binary(&path_env, temp.path(), true, || found);
+        assert_eq!(refresh(Ok(updated.clone())).unwrap(), updated);
+        assert!(refresh(Err(anyhow::anyhow!("mise failed"))).is_err());
+        let known = resolve_claude_binary(&path_env, temp.path(), false, || panic!("cached")).unwrap();
+        assert_eq!(known, updated);
     }
 
     #[test]

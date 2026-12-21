@@ -20,6 +20,7 @@ mod github;
 mod github_view;
 mod grow;
 mod handoff;
+mod harness;
 mod helper;
 mod highlight;
 mod history;

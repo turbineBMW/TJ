@@ -145,7 +145,7 @@ fn codex_cli_available_with(path: Option<&std::ffi::OsStr>, codex_path: Option<&
     }
 }
 
-fn executable_on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+pub(crate) fn executable_on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
     // The adapter runs in the project directory. Never resolve a relative entry there.
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
@@ -242,8 +242,8 @@ struct Inner {
 enum Pending {
     /// Startup blocks on the answer.
     Wait(mpsc::Sender<Result<Value, String>>),
-    /// A turn, started then; its response ends it.
-    Prompt(Instant),
+    /// A turn, started then on this model; its response ends it.
+    Prompt(Instant, Option<String>),
     /// Only a failure matters: it's shown as "Could not {what}".
     Report(&'static str),
 }
@@ -263,6 +263,8 @@ struct State {
     config: HashSet<String>,
     /// The model and thinking level the session started with: "default" goes back to them.
     default_model: Option<String>,
+    /// The model the next prompt runs on.
+    model: Option<String>,
     default_effort: Option<String>,
 }
 
@@ -514,6 +516,7 @@ impl Inner {
         let mut state = self.state.lock().unwrap();
         state.config = catalog.config.clone();
         state.default_model = catalog.current_model.clone();
+        state.model = catalog.current_model.clone();
         state.default_effort = catalog.current_effort.clone();
         let mut ops = Vec::new();
         if needs_mode && self.agent != AgentKind::Codex {
@@ -554,7 +557,7 @@ impl Inner {
             Op::Prompt(blocks) => self.request(
                 "session/prompt",
                 json!({ "sessionId": session, "prompt": blocks }),
-                Pending::Prompt(Instant::now()),
+                Pending::Prompt(Instant::now(), state.model.clone()),
             ),
             Op::Cancel => {
                 // Open permissions and elicitations are answered as cancelled, as the protocol asks.
@@ -579,6 +582,7 @@ impl Inner {
             }
             Op::Model(model) => {
                 let Some(model) = model.or(state.default_model.clone()) else { return Ok(()) };
+                state.model = Some(model.clone());
                 if state.config.contains("model") {
                     self.set_config(session, "model", &model, "switch model")
                 } else {
@@ -629,7 +633,7 @@ impl Inner {
                     && let Some(session) = message["params"]["sessionId"].as_str()
                     && self.state.lock().unwrap().session_id.as_deref() == Some(session)
                 {
-                    let prompted = self.pending.lock().unwrap().values().any(|p| matches!(p, Pending::Prompt(_)));
+                    let prompted = self.pending.lock().unwrap().values().any(|p| matches!(p, Pending::Prompt(..)));
                     if let Some(event) = parser.codex_status(status, prompted) {
                         self.emit(event);
                     }
@@ -719,11 +723,13 @@ impl Inner {
             Pending::Wait(tx) => {
                 let _ = tx.send(result);
             }
-            Pending::Prompt(started) => {
-                if self.agent == AgentKind::Codex
-                    && let Ok(reply) = &result
-                    && let Some(cost) = super::pricing::codex_cost(reply)
-                {
+            Pending::Prompt(started, model) => {
+                let cost = result.as_ref().ok().and_then(|reply| match self.agent {
+                    AgentKind::Codex => super::pricing::codex_cost(reply),
+                    AgentKind::Antigravity => super::pricing::antigravity_cost(model.as_deref()?, &reply["usage"]),
+                    _ => None,
+                });
+                if let Some(cost) = cost {
                     self.emit(AgentEvent::CostEstimate(cost));
                 }
                 parser.end_turn();
@@ -1896,6 +1902,44 @@ mod tests {
         assert_eq!(reply("Apple")["content"], json!({"fruit":"None of the above","note":"Apple","size":"Two"}));
         params["requestedSchema"]["properties"]["size"]["_meta"]["codex"]["isSecret"] = json!(true);
         assert!(parse_question_elicitation(&params).is_none());
+    }
+
+    #[test]
+    fn antigravity_turns_are_priced_on_the_picked_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = AcpOptions::antigravity(dir.path().to_owned());
+        options.binary = "/bin/sh".into();
+        options.permission_mode = PermissionMode::Ask;
+        options.model = Some("gemini-4-carbon".into());
+        options.args = vec!["-c".into(), r#"
+            read -r init
+            echo '{"id":1,"result":{}}'
+            read -r new
+            echo '{"id":2,"result":{"sessionId":"s","modes":{"currentModeId":"default"},"models":{"currentModelId":"gemini-4-neon-high","availableModels":[]}}}'
+            read -r model
+            echo '{"id":3,"result":{}}'
+            read -r prompt
+            echo '{"id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":1000,"outputTokens":1000,"cachedReadTokens":1000,"cachedWriteTokens":0,"totalTokens":3000}}}'
+        "#.into()];
+        let (session, events) = AcpSession::spawn(&options).unwrap();
+        session.send_message("test", &[]).unwrap();
+        let mut costs = Vec::new();
+        smol::block_on(smol::future::or(
+            async {
+                while let Ok(event) = events.recv().await {
+                    match event {
+                        AgentEvent::CostEstimate(cost) => costs.push(cost),
+                        AgentEvent::TurnFinished { .. } | AgentEvent::Exited { .. } => break,
+                        _ => {}
+                    }
+                }
+            },
+            async {
+                smol::Timer::after(Duration::from_secs(10)).await;
+            },
+        ));
+        assert_eq!(costs.len(), 1);
+        assert!((costs[0] - 0.0242).abs() < 1e-10, "{costs:?}");
     }
 
     #[test]

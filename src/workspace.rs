@@ -201,6 +201,15 @@ pub struct Launch {
     pub notes: bool,
 }
 
+/// A model list TJ reads from an agent's CLI.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ModelList {
+    /// Per account, by its id.
+    Claude(String),
+    Codex,
+    Antigravity,
+}
+
 /// Which optional external agent executables are installed on this machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InstalledTools {
@@ -310,14 +319,24 @@ pub struct Workspace {
     councils: HashMap<(String, crate::council::Kind), Entity<council_view::Council>>,
     /// The models `agy models` lists, for the Models tab (empty without `agy`).
     agy_models: Option<Vec<crate::agent::ModelChoice>>,
-    agy_models_loading: bool,
     codex_models_requested: bool,
     /// Models loaded from the `codex` CLI's local cache (or a default entry when no cache exists).
     codex_cli_models: Option<Vec<crate::agent::ModelChoice>>,
     installed_tools: InstalledTools,
     /// Probing installed tools on disk. Swapped out in tests.
     detect_tools: fn() -> InstalledTools,
-    models_loading: std::collections::HashSet<String>,
+    models_loading: HashSet<ModelList>,
+    /// Lists read from a CLI that has changed since. They stay in use until read again.
+    models_stale: HashSet<ModelList>,
+    /// The agents' CLIs as last seen, to notice an update.
+    harnesses: crate::harness::Harnesses,
+    harnesses_checking: bool,
+    /// When every model list was last marked for reading again.
+    models_refreshed: std::time::SystemTime,
+    prices_loading: bool,
+    /// A CLI changed and the prices haven't been read since.
+    prices_stale: bool,
+    _harness_check: Option<Task<()>>,
     /// Per account and project folder: the slash commands `claude` accepts there (loaded once,
     /// in the background; a project's own commands and skills are part of it).
     commands: HashMap<(String, PathBuf), Vec<crate::agent::SlashCommand>>,
@@ -457,12 +476,18 @@ impl Workspace {
             models: HashMap::new(),
             councils: HashMap::new(),
             agy_models: None,
-            agy_models_loading: false,
             codex_models_requested: false,
             codex_cli_models: None,
             installed_tools: InstalledTools::detect(),
             detect_tools: InstalledTools::detect,
             models_loading: Default::default(),
+            models_stale: Default::default(),
+            harnesses: Default::default(),
+            harnesses_checking: false,
+            models_refreshed: std::time::SystemTime::now(),
+            prices_loading: false,
+            prices_stale: false,
+            _harness_check: None,
             commands: Default::default(),
             commands_loading: Default::default(),
             usage_failed: HashMap::new(),
@@ -497,6 +522,19 @@ impl Workspace {
             #[cfg(test)]
             usage_fetcher: None,
         };
+        this._harness_check = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let checked = this.update(cx, |w: &mut Workspace, cx| {
+                    if w.window_active || !crate::power_profile::power_saver(cx) {
+                        w.check_harnesses(cx);
+                    }
+                });
+                if checked.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(crate::harness::CHECK_EVERY).await;
+            }
+        }));
         this._idle_check = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(60)).await;
@@ -839,6 +877,8 @@ impl Workspace {
         };
         if agent == AgentKind::Codex {
             self.load_codex_models(&project_path, cx);
+        } else if agent == AgentKind::Antigravity {
+            self.load_agy_models(cx);
         } else if claude {
             self.load_models(&account.id, cx);
             self.load_commands(&account.id, &project_path, cx);
@@ -921,12 +961,129 @@ impl Workspace {
         self.threads.get(thread_id).cloned()
     }
 
-    /// Ask `claude` once, in the background, which models an account offers.
+    /// Look, in the background, for agent CLIs that were updated while TJ runs.
+    fn check_harnesses(&mut self, cx: &mut Context<Self>) {
+        if self.no_summaries || std::mem::replace(&mut self.harnesses_checking, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async { crate::harness::Harnesses::detect() }).await;
+            let _ = this.update(cx, |this: &mut Workspace, cx| {
+                this.harnesses_checking = false;
+                this.harnesses_found(found, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Read the model lists again of agents whose CLI changed, and the prices with them.
+    fn harnesses_found(&mut self, found: crate::harness::Harnesses, cx: &mut Context<Self>) {
+        let mut changed = self.harnesses.update(found);
+        self.prices_stale |= !changed.is_empty();
+        if self.models_refreshed.elapsed().is_ok_and(|age| age >= crate::harness::REFRESH_EVERY) {
+            self.models_refreshed = std::time::SystemTime::now();
+            changed = vec![AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity];
+        }
+        for agent in changed {
+            self.mark_models_stale(agent);
+        }
+        self.reload_stale_models(cx);
+        self.load_prices(cx);
+    }
+
+    /// Have an agent's lists read again. One never asked for needs no mark: it's read when needed.
+    fn mark_models_stale(&mut self, agent: AgentKind) {
+        let lists: Vec<ModelList> = match agent {
+            AgentKind::Claude => {
+                let loading = self.models_loading.iter().filter(|l| matches!(l, ModelList::Claude(_))).cloned();
+                self.models.keys().cloned().map(ModelList::Claude).chain(loading).collect()
+            }
+            AgentKind::Codex if self.codex_models_requested => vec![ModelList::Codex],
+            AgentKind::Antigravity
+                if self.agy_models.is_some() || self.models_loading.contains(&ModelList::Antigravity) =>
+            {
+                vec![ModelList::Antigravity]
+            }
+            _ => Vec::new(),
+        };
+        self.models_stale.extend(lists);
+    }
+
+    /// Also retries, at the next check, a list that couldn't be read.
+    fn reload_stale_models(&mut self, cx: &mut Context<Self>) {
+        for list in self.models_stale.clone() {
+            self.load_list(&list, cx);
+        }
+    }
+
+    fn load_list(&mut self, list: &ModelList, cx: &mut Context<Self>) {
+        match list {
+            ModelList::Claude(id) if self.accounts.get(id).is_some() => self.load_models(id, cx),
+            // The account was removed.
+            ModelList::Claude(_) => {
+                self.models_stale.remove(list);
+            }
+            ModelList::Codex => {
+                let cwd = self.active_project().map(|p| p.path.clone()).unwrap_or_else(std::env::temp_dir);
+                self.load_codex_models(&cwd, cx);
+            }
+            ModelList::Antigravity => self.load_agy_models(cx),
+        }
+    }
+
+    /// Whether to read a list now: it's missing or stale, and isn't being read already.
+    fn start_loading(&mut self, list: &ModelList, loaded: bool) -> bool {
+        if (loaded && !self.models_stale.contains(list)) || !self.models_loading.insert(list.clone()) {
+            return false;
+        }
+        self.models_stale.remove(list);
+        true
+    }
+
+    /// A list was read, or couldn't be. If its CLI changed meanwhile it's read once more; after a
+    /// failure an older list stays, marked for the next check.
+    fn finish_loading(&mut self, list: &ModelList, ok: bool, loaded: bool, cx: &mut Context<Self>) {
+        self.models_loading.remove(list);
+        if !ok && loaded {
+            self.models_stale.insert(list.clone());
+        } else if self.models_stale.contains(list) {
+            self.load_list(list, cx);
+        }
+    }
+
+    /// Use the saved model prices, and read them again when an agent's CLI changed or they're old.
+    fn load_prices(&mut self, cx: &mut Context<Self>) {
+        use crate::agent::pricing;
+        if self.no_summaries || std::mem::replace(&mut self.prices_loading, true) {
+            return;
+        }
+        let updated = std::mem::take(&mut self.prices_stale);
+        cx.spawn(async move |this, cx| {
+            let read = async move {
+                match pricing::load_saved(crate::harness::REFRESH_EVERY) || updated {
+                    true => pricing::refresh(),
+                    false => Ok(()),
+                }
+            };
+            let result = cx.background_executor().spawn(read).await;
+            let _ = this.update(cx, |this: &mut Workspace, _| {
+                this.prices_loading = false;
+                // Without a connection, say: tried again at the next check.
+                if let Err(err) = result {
+                    this.prices_stale |= updated;
+                    eprintln!("tj: could not read model prices: {err:#}");
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Ask `claude`, in the background, which models an account offers: once, and again after
+    /// an update.
     fn load_models(&mut self, account_id: &str, cx: &mut Context<Self>) {
         if self.no_summaries
             || crate::accounts::blocked_reason(cx, AgentKind::Claude).is_some()
-            || self.models.contains_key(account_id)
-            || !self.models_loading.insert(account_id.to_string())
+            || !self.start_loading(&ModelList::Claude(account_id.to_string()), self.models.contains_key(account_id))
         {
             return;
         }
@@ -938,15 +1095,18 @@ impl Workspace {
                 .spawn(async move { crate::agent::claude::list_models(config_dir.as_deref()) })
                 .await;
             let _ = this.update(cx, |this: &mut Workspace, cx| {
-                this.models_loading.remove(&id);
+                let ok = models.is_ok();
                 match models {
                     Ok(models) => {
-                        this.models.insert(id, models);
+                        this.models.insert(id.clone(), models);
                         this.refresh_menus(cx);
+                        cx.notify();
                     }
-                    // The fallback list stays; the session itself still works.
+                    // The list before it, or the fallback, stays; the session itself still works.
                     Err(err) => eprintln!("tj: could not list models: {err:#}"),
                 }
+                let loaded = this.models.contains_key(&id);
+                this.finish_loading(&ModelList::Claude(id), ok, loaded, cx);
             });
         })
         .detach();
@@ -959,7 +1119,7 @@ impl Workspace {
         if self.installed_tools.codex_cli {
             self.load_codex_cli_models(cx);
         }
-        if self.codex_models_requested || !self.installed_tools.codex_acp {
+        if !self.installed_tools.codex_acp || !self.start_loading(&ModelList::Codex, self.codex_models_requested) {
             return;
         }
         self.codex_models_requested = true;
@@ -967,16 +1127,17 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { crate::agent::acp::codex_models(&cwd) }).await;
             let _ = this.update(cx, |this: &mut Workspace, cx| {
+                let ok = result.is_ok();
                 match result {
                     Ok(mut models) => {
-                        // Sessionless lookup omits efforts for non-default models.
-                        if let Some(previous) = this.state.agent_models.get(&AgentKind::Codex) {
-                            for model in &mut models {
-                                if model.efforts.is_empty()
-                                    && let Some(saved) = previous.iter().find(|m| m.value == model.value)
-                                {
-                                    model.efforts.clone_from(&saved.efforts);
-                                }
+                        // Sessionless lookup omits efforts for non-default models. The CLI's own
+                        // list has them for a model no session has listed yet.
+                        let previous = this.state.agent_models.get(&AgentKind::Codex).into_iter().flatten();
+                        let known: Vec<_> = previous.chain(this.codex_cli_models.iter().flatten()).collect();
+                        for model in models.iter_mut().filter(|m| m.efforts.is_empty()) {
+                            if let Some(saved) = known.iter().find(|m| m.value == model.value && !m.efforts.is_empty())
+                            {
+                                model.efforts.clone_from(&saved.efforts);
                             }
                         }
                         this.state.agent_models.insert(AgentKind::Codex, models);
@@ -988,6 +1149,7 @@ impl Workspace {
                         eprintln!("tj: could not list Codex models: {err:#}");
                     }
                 }
+                this.finish_loading(&ModelList::Codex, ok, true, cx);
                 cx.notify();
             });
         })
@@ -1001,6 +1163,10 @@ impl Workspace {
         }
         let next = (!models.is_empty()).then_some(models);
         if self.codex_cli_models != next {
+            // `codex` was offered other models than before, so the adapter will be too.
+            if self.codex_cli_models.is_some() {
+                self.mark_models_stale(AgentKind::Codex);
+            }
             self.codex_cli_models = next;
             cx.notify();
         }
@@ -1026,26 +1192,49 @@ impl Workspace {
         for id in ids {
             self.load_models(&id, cx);
         }
-        if self.no_summaries || self.agy_models.is_some() || self.agy_models_loading {
+        self.load_agy_models(cx);
+    }
+
+    fn load_agy_models(&mut self, cx: &mut Context<Self>) {
+        if self.no_summaries {
             return;
         }
         if !self.installed_tools.agy {
             self.agy_models = Some(Vec::new());
+            self.models_stale.remove(&ModelList::Antigravity);
             return;
         }
-        self.agy_models_loading = true;
+        if !self.start_loading(&ModelList::Antigravity, self.agy_models.is_some()) {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let models = cx.background_executor().spawn(async { crate::helper::antigravity_models() }).await;
             let _ = this.update(cx, |this: &mut Workspace, cx| {
-                this.agy_models_loading = false;
+                let ok = models.is_ok();
                 match models {
-                    Ok(models) => this.agy_models = Some(models),
+                    Ok(models) => this.keep_agy_models(models, cx),
                     Err(err) => eprintln!("tj: could not list Antigravity's models: {err:#}"),
                 }
+                let loaded = this.agy_models.is_some();
+                this.finish_loading(&ModelList::Antigravity, ok, loaded, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Offer the models `agy` lists to background jobs and, by thinking level, to threads.
+    fn keep_agy_models(&mut self, models: Vec<crate::agent::ModelChoice>, cx: &mut Context<Self>) {
+        if !models.is_empty() {
+            let known = self.state.agent_models.get(&AgentKind::Antigravity).map(Vec::as_slice).unwrap_or_default();
+            let threads = crate::helper::agy_thread_models(&models, known);
+            if threads != known {
+                self.state.agent_models.insert(AgentKind::Antigravity, threads);
+                self.save();
+                self.refresh_menus(cx);
+            }
+        }
+        self.agy_models = Some(models);
     }
 
     /// What a background job's menu in the Models tab offers.
@@ -1227,6 +1416,7 @@ impl Workspace {
             this.window_active = window.is_window_active();
             if this.window_active {
                 this.recheck_accounts(cx);
+                this.check_harnesses(cx);
                 // Folders that turned up, and changes the watcher may have missed.
                 this.pick_up_project_files(window, cx);
                 if let Some(project) = this.active_project_id() {
@@ -7991,6 +8181,55 @@ mod tests {
         cx.simulate_keystrokes("ctrl-alt-n");
         cx.update(|window, cx| window.render_frame(cx));
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "ctrl-alt-n works after click-switching");
+    }
+
+    #[gpui_kit::test]
+    fn an_updated_cli_has_its_model_list_read_again(cx: &mut TestAppContext) {
+        use super::{AgentKind, ModelList};
+        let (_, workspace, _, _) = open_quiet(cx);
+        let choice = |value: &str| crate::agent::ModelChoice {
+            value: value.into(),
+            name: value.into(),
+            description: String::new(),
+            resolved: None,
+            efforts: Vec::new(),
+        };
+        workspace.update(cx, |w, cx| {
+            let account = ModelList::Claude("default".into());
+            // Nothing was read yet, so nothing is out of date.
+            for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity] {
+                w.mark_models_stale(agent);
+            }
+            assert!(w.models_stale.is_empty());
+
+            assert!(w.start_loading(&account, false));
+            w.models.insert("default".into(), vec![choice("opus")]);
+            w.finish_loading(&account, true, true, cx);
+            assert!(!w.start_loading(&account, true), "read once while the CLI stays the same");
+
+            w.mark_models_stale(AgentKind::Claude);
+            assert!(w.start_loading(&account, true));
+            assert!(w.models.contains_key("default"), "the old list shows until the new one is in");
+            // Updated once more while the list is being read: that answer may be the old CLI's.
+            w.mark_models_stale(AgentKind::Claude);
+            assert!(!w.start_loading(&account, true));
+            w.finish_loading(&account, true, true, cx);
+            assert!(w.start_loading(&account, true));
+            // A failed read is tried again at the next check.
+            w.finish_loading(&account, false, true, cx);
+            assert!(w.models_stale.contains(&account));
+
+            w.agy_models = Some(Vec::new());
+            w.codex_models_requested = true;
+            w.mark_models_stale(AgentKind::Codex);
+            w.mark_models_stale(AgentKind::Antigravity);
+            assert!(w.models_stale.contains(&ModelList::Codex) && w.models_stale.contains(&ModelList::Antigravity));
+
+            w.keep_agy_models(vec![choice("gemini-5-new-low"), choice("gemini-5-new-high")], cx);
+            let threads = &w.state.agent_models[&AgentKind::Antigravity];
+            assert_eq!(threads.iter().map(|m| m.value.as_str()).collect::<Vec<_>>(), ["default", "gemini-5-new"]);
+            assert_eq!(threads[1].efforts, ["low", "high"]);
+        });
     }
 
     #[gpui_kit::test]
