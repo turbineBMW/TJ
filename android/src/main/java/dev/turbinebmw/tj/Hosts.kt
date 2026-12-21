@@ -25,6 +25,16 @@ fun JSONObject.items(name: String): List<JSONObject> {
     return List(a.length()) { a.getJSONObject(it) }
 }
 
+/** Operations that wait on Git or GitHub, which can take far longer than a snapshot. */
+private val slowOps = setOf("prs","pr","gh","gh_account","pulls","pull","checks","runs","jobs","log","fix","tracked_refresh")
+
+/** How long to wait for the reply to [op]: pushes, pulls and merges with a local tidy-up get the longest. */
+fun readTimeout(op: String) = when {
+    op.startsWith("git_") || op=="pr_merge" || op=="pr_checkout" -> 120000
+    op in slowOps || op.startsWith("pr_") || op.startsWith("run_") -> 60000
+    else -> 9000
+}
+
 data class Host(
     val name: String, val key: String, val epoch: String = "",
     val data: JSONObject = JSONObject(), val history: Map<String, JSONObject> = emptyMap(),
@@ -44,7 +54,7 @@ data class Host(
         try {
             conn.instanceFollowRedirects = false
             conn.connectTimeout = 5500
-            conn.readTimeout = if (body.optString("op") in listOf("prs","pr")) 45000 else 9000
+            conn.readTimeout = readTimeout(body.optString("op"))
             conn.requestMethod = "POST"
             if (!pairing) conn.setRequestProperty("Authorization", "Bearer $key")
             conn.setRequestProperty("Content-Type", "application/json")
@@ -120,6 +130,14 @@ object Hosts {
     val seen = MutableStateFlow<Set<String>>(emptySet())
     /** Unsent messages per computer and thread, kept while the app process lives. */
     val drafts = androidx.compose.runtime.mutableStateMapOf<String, String>()
+    /** The project tools open in the app, innermost last. */
+    val panels = androidx.compose.runtime.mutableStateOf(listOf<Panel>())
+    /** Tabs and filters per computer and project. */
+    val choices = androidx.compose.runtime.mutableStateMapOf<String, String>()
+    /** The last reply to each panel read. */
+    val cache = androidx.compose.runtime.mutableStateMapOf<String, JSONObject>()
+    /** Line comments written on a pull request's files, sent with its next review. */
+    val reviewDrafts = androidx.compose.runtime.mutableStateMapOf<String, List<Draft>>()
     /** The app is on screen and polls by itself, so live monitoring can rest. */
     @Volatile var foreground = false
     private val locks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
@@ -249,6 +267,11 @@ object Hosts {
             fetch(current,target)
             target
         }
+    }
+
+    /** Refreshes [h] with [thread]'s history, for example a thread the host just started. */
+    suspend fun open(h: Host, thread: String) = withContext(Dispatchers.IO) {
+        lock(h.name).withLock { all.value[h.name]?.let { runCatching { fetch(it,thread) } } }
     }
 
     /** Runs a project panel request (diff, PRs, notes, terminal) on the computer. */

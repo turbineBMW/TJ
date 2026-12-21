@@ -101,7 +101,10 @@ systemctl --user disable --now tj-host.service
 - Commands ask for a biometric or the device PIN. After one confirmation, further commands run without asking for five minutes while the app stays in the foreground. Leaving the app ends that window. Pairing and forgetting a computer always ask.
 - The inbox lists waiting requests, then finished and stopped turns you haven't opened on the phone.
 - Android Keystore protects the AES-GCM key for pairing credentials, project lists and the eight most recently fetched threads per computer. Each thread snapshot has up to 100 recent rows with a 96 KB text budget. The app does not queue offline commands. After a timeout, refresh and check the state before resending.
-- Diff and open PR inspection are read-only. The terminal shows text snapshots of the focused or first open terminal and sends input to that terminal after checking its identity. It can also open a new shell. Full terminal rendering, resizing, rich review and publishing actions, attachments, council, handoffs, advanced notes, account and settings controls remain follow-up work.
+- Each project has Changes, GitHub, Terminal and Notes. Changes is read-only. The terminal shows text snapshots of the focused or first open terminal and sends input to that terminal after checking its identity. It can also open a new shell.
+- GitHub matches the desktop tab. It shows the repository, the account in use and the local branch, with fetch, pull, push and branch switching. Pull requests filter by open, merged or closed. A pull request shows its conversation, review threads, files and commits. From it you can comment, reply, resolve threads, review with line comments, merge, update the branch, mark it ready, close or reopen it, check it out, and send feedback to an agent. Actions lists workflow runs with their jobs, steps and logs, and can rerun, cancel or send failed jobs to an agent. Other repos lists the pull requests and patches the project sent elsewhere.
+- Notes match the desktop tab. You can filter them, add, edit, close and reopen them, delete them, start a thread on one, and turn notes on or off. You can also move or delete notes left by removed projects.
+- Full terminal rendering, resizing, publishing a new pull request, attachments, council, handoffs, and account and settings controls remain follow-up work.
 
 ## Client contract
 
@@ -122,6 +125,82 @@ First send `{"op":"snapshot"}`. The data contains projects with nested threads, 
 | note | project, text with the title on the first line |
 | spawn | project |
 | type | project, target returned by terminal, text including any control characters |
+
+The `prs`, `pr`, `notes` and `note` operations stay for older phones. Newer phones use the structured operations below. Every one takes `project`. Reads need no epoch or ID. Writes need both, like the operations above. A host without them answers `Unsupported operation`.
+
+### Notes
+
+Notes come from the project's notebook on the host. Times are Unix seconds.
+
+| Operation | Additional JSON fields | Returns |
+| --- | --- | --- |
+| notebook | | notebook |
+| note_add | title, body, kind | notebook, number |
+| note_edit | number, title, body, kind | notebook |
+| note_status | number, status, optional resolution | notebook |
+| note_delete | number | notebook |
+| note_work | number | notebook, thread. Starts a thread on the note's prompt and marks the note in progress |
+| notes_on | enabled boolean. Turning off deletes every note in the project, as on the desktop | notebook |
+| notes_adopt | from, the id of an orphaned notebook. Moves its notes and tracked PRs into this project | notebook |
+| notes_discard | from, the id of an orphaned notebook. Deletes it | notebook |
+
+A notebook is `{"enabled", "notes", "orphans"}`. Each note has `number`, `title`, `body`, `kind` (`deferred`, `bug`, `idea` or `question`), `status` (`open`, `doing` or `done`), `author` (`user` or `agent`), `created`, `updated`, nullable `resolution`, nullable `source` with nullable `thread`, `thread_title`, `prompt`, `branch` and `commit`, and nullable `work_thread` and `work_thread_title`. Notes come newest first. A thread title is null when the thread no longer exists. `orphans` lists notebooks left by projects removed from TJ, each with `id`, `name`, `path`, `notes` (a count) and `prs` (a count).
+
+### Other repos
+
+Pull requests and patches the project's sessions sent to other repositories.
+
+| Operation | Additional JSON fields | Returns |
+| --- | --- | --- |
+| tracked | | tracked |
+| track | url, optional note | tracked |
+| tracked_status | url, status (`open`, `draft`, `merged` or `closed`) | tracked |
+| tracked_note | url, text | tracked |
+| untrack | url | tracked |
+| tracked_refresh | optional url, otherwise every GitHub and GitLab entry | tracked |
+
+The tracked object is `{"prs"}`. Each entry has `url`, `forge` (`github`, `gitlab`, `mailing_list` or `other`), `forge_label`, `repo`, nullable `number`, `reference` (such as `owner/repo#12`), `title`, `status`, `status_label`, `checks` (`none`, `pending`, `passing` or `failing`), `checks_label`, `review` (`none`, `required`, `approved` or `changes_requested`), `review_label`, nullable `author`, `head`, `base` and `folder`, `note`, nullable `thread` and `thread_title` for the thread that sent it, `added_by`, `added`, nullable `changed`, `checked` and `error`. Active entries come first, then newest first.
+
+### GitHub
+
+These run on the host's GitHub account for the project's remote, chosen as on the desktop.
+
+| Operation | Additional JSON fields | Returns |
+| --- | --- | --- |
+| gh | | repository |
+| gh_account | nullable login. Null picks automatically | repository |
+| pulls | filter (`open`, `merged` or `closed`) | `{"prs"}` |
+| pull | number | pull request detail |
+| checks | number | check status |
+| runs | filter (`all`, `running` or `failed`) | `{"runs"}` |
+| jobs | run | `{"jobs"}` |
+| log | job | `{"lines"}`, the readable part of the log |
+| pr_comment | number, text | message |
+| pr_review | number, event (`approve`, `request_changes` or `comment`), text, optional drafts, sha of the head the phone reviewed | message |
+| pr_reply | number, to (a line comment ID), text | message |
+| pr_resolve | number, thread (the review thread's `node`), resolved boolean | message |
+| pr_merge | number, method (`squash`, `merge` or `rebase`), delete_branch boolean, tidy boolean, sha | message |
+| pr_update_branch | number, sha | message |
+| pr_ready | number | message |
+| pr_open | number, open boolean, optional text posted as a comment first | message |
+| pr_checkout | number | message |
+| git_fetch, git_pull, git_push | | message |
+| git_switch | branch, remote_only boolean | message |
+| run_rerun | run, failed_only boolean | message |
+| run_cancel | run | message |
+| fix | kind, to, optional agent, and the fields for the kind below | thread, message |
+
+A repository is `{"repo", "url", "account", "accounts", "chosen", "info", "local", "branches", "merge_method", "pull_after_merge"}`. `account` is the login in use and `chosen` the one saved for the project, or null when TJ picks. `info` has `default_branch`, nullable `description`, `private`, `can_push`, `allow_squash`, `allow_merge`, `allow_rebase` and `delete_branch_on_merge`. `local` has nullable `branch` and `upstream`, `ahead`, `behind` and `dirty`. Each branch has `name`, `remote_only` and `current`. `merge_method` is the method to preselect.
+
+A pull request in a list has `number`, `title`, `author`, `head`, `base`, `state` (`open`, `draft`, `merged` or `closed`), `cross_repo`, `review_decision`, `checks`, `checks_state` (`none`, `pending`, `passing` or `failing`), `additions`, `deletions`, `changed_files`, `comments`, `labels`, `updated_at` and `url`. Each check has `name`, `state`, `status` and nullable `url`.
+
+The detail is `{"pr", "body", "created_at", "mergeable", "merge_state", "head_sha", "behind_by", "timeline", "commits", "threads", "files", "me", "local_branch", "checked_out"}`. Each timeline item has `index`, `author`, `body`, `at` and nullable `review` (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED` or `PENDING`). Each commit has `sha`, `headline`, `author` and `at`. Each review thread has `root`, nullable `node`, `resolved`, `path`, nullable `line`, `side`, `diff_hunk` and `comments`, each with `id`, `author`, `body`, `at` and nullable `reply_to`. Each file has `path`, `kind` (`added`, `modified`, `deleted` or `renamed`), `additions`, `deletions` and `patch`. `me` is the account's login. `checked_out` is true when the project is on the pull request's branch. Check status is `{"state", "checks", "checks_state", "review_decision", "mergeable", "merge_state", "head_sha"}`.
+
+A review's `drafts` are line comments sent with it, each with `path`, `side` (`LEFT` for the old line or `RIGHT` for the new), `start_line`, `line` and `body`.
+
+A run has `id`, `number`, `attempt`, `workflow`, `title`, `event`, `branch`, `sha`, `actor`, `state` (`queued`, `running`, `passed`, `failed`, `cancelled` or `skipped`), `state_label`, `active`, `started_at`, `updated_at` and `url`. A job has `id`, `name`, `state`, `state_label`, `started_at`, `completed_at`, `url` and `steps`, each with `name`, `state`, `state_label`, `started_at` and `completed_at`. GitHub times are ISO 8601.
+
+`fix` writes the same prompt as the desktop's Fix and Address buttons and sends it to an agent. `to` is an existing thread ID in the project, or empty for a new thread with the optional `agent` (`Claude`, `Codex` or `Antigravity`). Kinds are `job` with run and job, `run` with run for every failed job, `thread` with number and root, `review` with number and index, and `feedback` with number for all open feedback from others.
 
 ## Rebuild and test
 

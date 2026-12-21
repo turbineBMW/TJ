@@ -392,6 +392,10 @@ impl Host {
                                 .detach();
                             continue;
                         }
+                        if crate::mobile_github::handles(body["op"].as_str().unwrap_or_default()) {
+                            github_request(&mut commands, &key, body, reply, window, &workspace, cx);
+                            continue;
+                        }
                         let result = cx
                             .update(|cx| {
                                 window.update(cx, |_, win, cx| {
@@ -470,7 +474,11 @@ impl Default for Commands {
 }
 impl Commands {
     fn validate(&mut self, b: &Value) -> Result<()> {
-        if matches!(b["op"].as_str(), Some("snapshot" | "terminal" | "notes")) {
+        let op = b["op"].as_str().unwrap_or_default();
+        if matches!(op, "snapshot" | "terminal" | "notes" | "diff" | "prs" | "pr")
+            || crate::workspace::mobile_notebook_read(op)
+            || crate::mobile_github::is_read(op)
+        {
             return Ok(());
         }
         ensure!(b["epoch"] == self.epoch, "Host restarted. Refresh before retrying.");
@@ -482,6 +490,55 @@ impl Commands {
         }
         Ok(())
     }
+}
+
+/// A phone's GitHub request: checked and prepared on the UI thread, run in the background, and
+/// for a Fix prompt or tracked pull requests finished on the UI thread again.
+fn github_request(
+    commands: &mut Commands,
+    key: &str,
+    body: Value,
+    reply: Reply,
+    window: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    cx: &mut AsyncApp,
+) {
+    use crate::mobile_github::Done;
+    let prepared = cx.update(|cx| -> Result<_> {
+        ensure!(authorized(&directory()?, key), "Device revoked");
+        commands.validate(&body)?;
+        workspace.update(cx, |w, cx| w.mobile_github_prepare(&body, cx))
+    });
+    let (project, tracked) = match prepared {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            let _ = reply.send(json!({"error":e.to_string()}));
+            return;
+        }
+    };
+    let (epoch, workspace) = (commands.epoch.clone(), workspace.clone());
+    cx.spawn(async move |cx| {
+        let request = body.clone();
+        let done =
+            cx.background_executor().spawn(async move { crate::mobile_github::run(&project, tracked, &request) }).await;
+        let result = done.and_then(|done| match done {
+            Done::Data(data) => Ok(data),
+            Done::Send(text) => cx
+                .update(|cx| {
+                    window
+                        .update(cx, |_, win, cx| workspace.update(cx, |w, cx| w.mobile_send_fix(&body, &text, win, cx)))
+                })
+                .and_then(|r| r),
+            Done::Tracked(results) => {
+                cx.update(|cx| workspace.update(cx, |w, cx| w.mobile_tracked_apply(&body, results, cx)))
+            }
+        });
+        let _ = reply.send(match result {
+            Ok(data) => json!({"epoch":epoch,"data":data}),
+            Err(e) => json!({"error":format!("{e:#}")}),
+        });
+    })
+    .detach();
 }
 
 // Git and GitHub can block on disk, credentials or the network. Never run them on the UI thread.

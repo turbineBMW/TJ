@@ -35,14 +35,14 @@ for line in sys.stdin:
     key = ""
     host = subprocess.Popen([binary, "host"], cwd=root, env=env)
     try:
-        def call(op="snapshot", status=200, **fields):
+        def call(op="snapshot", expect=200, **fields):
             c = http.client.HTTPConnection("127.0.0.1", 48739, timeout=8)
             c.request("POST", "/v1", json.dumps(dict(op=op, **fields)),
                       {"Content-Type":"application/json", "Authorization":"Bearer "+key})
             r = c.getresponse()
             data = r.read()
-            assert r.status == status, (r.status,data)
-            return json.loads(data) if status==200 else None
+            assert r.status == expect, (r.status,data)
+            return json.loads(data) if expect==200 else None
         def exchange(code,expected):
             c=http.client.HTTPConnection("127.0.0.1",48739,timeout=8)
             c.request("POST","/v1/pair",json.dumps({"code":code}),{"Content-Type":"application/json"})
@@ -53,7 +53,7 @@ for line in sys.stdin:
         for _ in range(100):
             assert host.poll() is None
             try:
-                call(status=401)
+                call(expect=401)
                 exchange("000000",403)
                 code=cli("pair").splitlines()[-1].split()[2]
                 assert len(code)==6 and code.isdigit()
@@ -76,7 +76,33 @@ for line in sys.stdin:
         action("rename",thread=thread,text="Mobile")
         assert any(t["title"]=="Mobile" for t in call()["data"]["projects"][-1]["threads"])
         assert any("sample.txt" in f["title"] for f in action("diff")["items"])
+        assert "off" in call("note",epoch=epoch,id=str(uuid.uuid4()),project=project,text="Too early")["error"]
+        assert action("notes_on",enabled=True)["enabled"]
         assert action("note",text="Test note")["items"]
+        book=call("notebook",project=project)["data"]
+        assert book["enabled"] and book["notes"][0]["title"]=="Test note", book
+        added=action("note_add",title="Second",body="Details",kind="bug")
+        number=added["number"]
+        assert added["notes"][0]["number"]==number and added["notes"][0]["kind"]=="bug", added
+        assert action("note_edit",number=number,title="Second note",body="More",kind="idea")["notes"][0]["title"]=="Second note"
+        note=next(n for n in action("note_status",number=number,status="done",resolution="Fixed")["notes"] if n["number"]==number)
+        assert note["status"]=="done" and note["resolution"]=="Fixed", note
+        assert "done" in call("note_work",epoch=epoch,id=str(uuid.uuid4()),project=project,number=number)["error"]
+        assert all(n["number"]!=number for n in action("note_delete",number=number)["notes"])
+        link="https://example.com/review/7"
+        tracked=action("track",url=link,note="Waiting")["prs"]
+        assert tracked[0]["url"]==link and tracked[0]["note"]=="Waiting" and tracked[0]["forge"]=="other", tracked
+        assert action("track",url=link)["message"]=="Already tracked"
+        assert action("tracked_status",url=link,status="merged")["prs"][0]["status"]=="merged"
+        assert action("tracked_note",url=link,text="Landed")["prs"][0]["note"]=="Landed"
+        assert call("tracked_refresh",project=project)["data"]["prs"][0]["url"]==link
+        assert action("untrack",url=link)["prs"]==[]
+        # No GitHub remote: reads and writes fail cleanly, and writes still use up their command ID.
+        assert "error" in call("gh",project=project)
+        once=str(uuid.uuid4())
+        assert "already" not in call("git_fetch",epoch=epoch,id=once,project=project)["error"]
+        assert "already" in call("git_fetch",epoch=epoch,id=once,project=project)["error"]
+        assert "restarted" in call("git_fetch",epoch="old",id=str(uuid.uuid4()),project=project)["error"]
         shell=action("spawn")
         action("type",target=shell["target"],text="echo 123$((2+2))\r")
         for _ in range(30):
@@ -109,8 +135,8 @@ for line in sys.stdin:
         action("answer",thread=thread,key=detail["pending"]["key"],choice="answer",answers=answers)
         assert not call(thread=thread)["data"]["detail"]["request"]
         cli("revoke",key.split(".")[0])
-        call(status=401)
-        print("Headless question and answer, diff, note, PTY, duplicate command and revocation checks passed")
+        call(expect=401)
+        print("Headless question and answer, diff, notes, other repos, GitHub errors, PTY, duplicate command and revocation checks passed")
     finally:
         host.terminate()
         host.wait()
