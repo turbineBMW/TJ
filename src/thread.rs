@@ -2596,20 +2596,21 @@ impl ThreadView {
     }
 
     pub fn set_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
-        // Codex handles its own permissions. Antigravity relies on TJ for Full access.
         if self.agent_kind != AgentKind::Claude
             && self.agent.is_some()
             && self.status != Status::Idle
             && mode != self.mode
         {
             let agent = self.agent_kind.label();
-            let text = if self.agent_kind == AgentKind::Codex {
+            let text = if mode == PermissionMode::FullAccess && self.agent_kind == AgentKind::Codex {
+                "Full access from now on: TJ approves whatever Codex asks. Codex's sandbox and reviews end with your next message.".into()
+            } else if mode == PermissionMode::FullAccess {
+                format!("Full access from now on: TJ approves whatever {agent} asks.")
+            } else if self.agent_kind == AgentKind::Codex {
                 format!(
                     "Requested {}. Codex manages permissions and may still ask for approval.",
                     self.mode_choice(mode).name
                 )
-            } else if mode == PermissionMode::FullAccess {
-                format!("Full access from now on: TJ approves whatever {agent} asks.")
             } else {
                 format!(
                     "{agent} uses {} from your next message. This turn keeps the mode it started with.",
@@ -3068,6 +3069,18 @@ impl ThreadView {
             }
             AgentEvent::ToolFinished { id, .. } if self.overview_calls.remove(id) => return,
             _ => {}
+        }
+        if let AgentEvent::PermissionRequested(request) = &event
+            && !self.replaying
+            && self.mode == PermissionMode::FullAccess
+            && !request.asks_the_user()
+            && let Some(agent) = &self.agent
+        {
+            // Full access is the same with every agent: whatever it still asks is approved here.
+            match agent.respond(request, Decision::Approve) {
+                Ok(()) => return,
+                Err(err) => self.notice(NoticeKind::Error, format!("Could not approve: {err:#}"), cx),
+            }
         }
         if let AgentEvent::ToolFinished { images, .. } = &mut event {
             self.save_tool_images(images);
@@ -5448,6 +5461,50 @@ mod tests {
                 t.decide(ix, Decision::Approve, cx);
             });
             assert_eq!(responses(&thread, cx).len(), 1);
+        }
+    }
+
+    /// The rule is the thread's own, so it holds for every agent.
+    #[gpui_kit::test]
+    fn full_access_approves_requests_but_leaves_questions_to_the_user(cx: &mut TestAppContext) {
+        use crate::agent::{AgentKind, PermissionMode};
+        let request = |tool: &str| {
+            AgentEvent::PermissionRequested(crate::agent::PermissionRequest {
+                id: format!("ask-{tool}"),
+                tool_name: tool.into(),
+                tool_use_id: None,
+                description: None,
+                input: serde_json::json!({"command": "ls"}),
+                suggestions: Vec::new(),
+                reason: None,
+                no_standing_grant: false,
+            })
+        };
+        for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity] {
+            let (window, thread) = open(cx);
+            let cx = &mut VisualTestContext::from_window(window, cx);
+            thread.update(cx, |t, cx| {
+                t.agent_kind = agent;
+                t.mode = PermissionMode::FullAccess;
+                t.status = Status::Running;
+                t.handle(request("Bash"), cx);
+                assert!(t.approval_rows().is_empty() && t.status == Status::Running, "{agent:?}");
+            });
+            let approved = |cx: &mut VisualTestContext| {
+                let approve = |c: &ScriptedCall| matches!(c, ScriptedCall::Respond { decision: Decision::Approve, .. });
+                calls(&thread, cx).iter().filter(|c| approve(c)).count()
+            };
+            assert_eq!(approved(cx), 1, "{agent:?}");
+            thread.update(cx, |t, cx| {
+                for tool in ["AskUserQuestion", "ExitPlanMode", crate::agent::ELICITATION_TOOL] {
+                    t.handle(request(tool), cx);
+                }
+                assert_eq!(t.approval_rows().len(), 3, "{agent:?}");
+                t.mode = PermissionMode::Auto;
+                t.handle(request("Bash"), cx);
+                assert_eq!(t.approval_rows().len(), 4, "other modes still ask");
+            });
+            assert_eq!(approved(cx), 1, "{agent:?}");
         }
     }
 

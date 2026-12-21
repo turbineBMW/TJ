@@ -132,6 +132,8 @@ impl SessionOptions {
             args.extend(["--mcp-config".into(), notes.mcp_config(), "--allowedTools".into(), "mcp__tj".into()]);
         }
         args.extend(["--permission-mode".into(), self.permission_mode.claude_name().into()]);
+        // Grants nothing by itself: without it a running session refuses a switch to Full access.
+        args.push("--allow-dangerously-skip-permissions".into());
         if let Some(model) = &self.model {
             args.extend(["--model".into(), model.clone()]);
         }
@@ -2049,6 +2051,7 @@ echo done >> calls
     #[test]
     fn sessions_are_told_how_tj_shows_commands() {
         let args = SessionOptions::default().args();
+        assert!(args.contains(&"--allow-dangerously-skip-permissions".to_string()));
         let at = args.iter().position(|a| a == "--append-system-prompt").expect("flag");
         assert_eq!(args[at + 1], TJ_INSTRUCTIONS);
         assert!(TJ_INSTRUCTIONS.contains("exactly one command in each code block"));
