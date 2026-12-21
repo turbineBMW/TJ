@@ -29,6 +29,7 @@ mod keymap;
 mod labels;
 mod line_comment;
 mod md_link;
+mod mobile_github;
 mod notes;
 mod notes_mcp;
 mod notes_view;

@@ -8066,3 +8066,9 @@ mod tests {
 }
 
 mod mobile;
+mod mobile_notes;
+
+/// Whether a phone's notebook operation only reads, so it needs no epoch or command ID.
+pub(crate) fn mobile_notebook_read(op: &str) -> bool {
+    mobile_notes::NOTEBOOK_READS.contains(&op)
+}

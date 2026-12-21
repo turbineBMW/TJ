@@ -43,8 +43,14 @@ import kotlinx.coroutines.channels.Channel
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
-/** A project tool opened from a computer: changes, pull requests, terminal or notes. */
-data class Panel(val project: String, val name: String, val op: String, val number: Int = 0)
+/**
+ * A project tool opened from a computer, one level of the back stack: `diff`, `terminal`, `notes`,
+ * `note` ([number] is the note), `github`, `pull` ([number] is the pull request), `run` ([id] is
+ * the workflow run) or `log` ([id] is the job, [run] its run). [extra] carries JSON the next screen
+ * shows before its own load, such as the run or job picked from a list.
+ */
+data class Panel(val project: String, val name: String, val op: String, val number: Int = 0,
+                 val id: Long = 0, val run: Long = 0, val extra: String = "")
 
 /**
  * After the user confirms with a biometric or the device PIN, further commands run without
@@ -55,18 +61,30 @@ private const val TRUST_MS = 5 * 60 * 1000L
 
 @OptIn(ExperimentalMaterial3Api::class)
 class MainActivity : ComponentActivity() {
-    private var host by mutableStateOf("")
-    private var thread by mutableStateOf("")
-    private var panel by mutableStateOf<Panel?>(null)
+    internal var host by mutableStateOf("")
+    internal var thread by mutableStateOf("")
+    // These live in Hosts, like message drafts, so they survive rotation and other
+    // configuration changes that recreate the activity.
+    /** The open project tools, innermost last. Back pops one. */
+    internal var panels: List<Panel>
+        get() = Hosts.panels.value
+        set(v) { Hosts.panels.value = v }
+    private val panel get() = panels.lastOrNull()
+    /** Tabs and filters per computer and project, kept while the app process lives. */
+    internal val choices get() = Hosts.choices
+    /** The last reply to each panel read, shown at once when the screen opens again. */
+    internal val cache get() = Hosts.cache
+    /** Line comments written on a pull request's files, sent with its next review. */
+    internal val drafts get() = Hosts.reviewDrafts
     private var pairing by mutableStateOf(false)
     private var pairName by mutableStateOf("")
     private var pairCode by mutableStateOf("")
-    private var working by mutableStateOf(false)
+    internal var working by mutableStateOf(false)
     private var signal: CancellationSignal? = null
     private var trustedUntil = 0L
     private val snackbar = SnackbarHostState()
     /** Wakes the poll loop at once, for example after opening another screen. */
-    private val kick = Channel<Unit>(Channel.CONFLATED)
+    internal val kick = Channel<Unit>(Channel.CONFLATED)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -83,7 +101,8 @@ class MainActivity : ComponentActivity() {
         WorkManager.getInstance(this).enqueueUniquePeriodicWork("availability",ExistingPeriodicWorkPolicy.KEEP,
             PeriodicWorkRequestBuilder<CheckHosts>(15,TimeUnit.MINUTES)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build())
-        if (savedInstanceState==null) open(intent)
+        // A fresh start opens no project tools; a recreated activity keeps the ones open.
+        if (savedInstanceState==null) { panels=emptyList(); open(intent) }
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { pollLoop() } }
         setContent {
             val dark = isSystemInDarkTheme()
@@ -106,7 +125,7 @@ class MainActivity : ComponentActivity() {
                 val hosts = Hosts.all.value
                 val selected = host.takeIf { it in hosts }.orEmpty()
                 val focus = if (selected.isEmpty()) hosts.values else listOfNotNull(hosts[selected])
-                val fast = pollDelay(thread.isNotEmpty() && panel==null, Hosts.lively(focus))
+                val fast = pollDelay(thread.isNotEmpty() && panels.isEmpty(), Hosts.lively(focus))
                 fun every(name: String) = if (selected.isEmpty() || name==selected) fast else 30000L
                 val now = android.os.SystemClock.elapsedRealtime()
                 val due = hosts.keys.filter { now-(polled[it] ?: 0L) >= every(it)-250 }
@@ -145,27 +164,27 @@ class MainActivity : ComponentActivity() {
             // A pairing QR code scanned with the camera app: fill in the form, but let the user
             // look at the address and tap Pair, since any app or web page can send such a link.
             pairingLink(data.toString())?.let { (name,code) -> pairName=name; pairCode=code }
-            panel = null
+            panels = emptyList()
             pairing = true
             return
         }
         val path = data.pathSegments ?: return
         host = path.getOrNull(0).orEmpty().takeIf { it in Hosts.all.value }.orEmpty()
         thread = if (host.isEmpty()) "" else path.getOrNull(1).orEmpty()
-        panel = null
+        panels = emptyList()
         pairing = false
     }
 
-    private fun say(s: String) { lifecycleScope.launch { snackbar.showSnackbar(s,withDismissAction=true) } }
+    internal fun say(s: String) { lifecycleScope.launch { snackbar.showSnackbar(s,withDismissAction=true) } }
 
-    private fun failure(e: Exception, write: Boolean) = when (e) {
+    internal fun failure(e: Exception, write: Boolean) = when (e) {
         is java.io.IOException -> if (write) "No reply from the computer. Refresh and check before trying again."
             else "Can't reach the computer. Check Tailscale."
-        else -> e.message ?: "Request failed"
+        else -> e.message?.let { if (it=="Unsupported operation") "Update TJ on the computer to use this." else it } ?: "Request failed"
     }
 
     /** Runs [action] after a biometric or PIN check, or at once inside the confirmation window. */
-    private fun confirm(title: String, fresh: Boolean=false, write: Boolean=true, detail: String?=null, action: suspend () -> Unit) {
+    internal fun confirm(title: String, fresh: Boolean=false, write: Boolean=true, detail: String?=null, action: suspend () -> Unit) {
         if (working) return
         fun run() {
             working=true
@@ -205,11 +224,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun back() {
+    internal fun push(p: Panel) { panels=panels+p }
+
+    internal fun back() {
         when {
             pairing -> pairing=false
-            panel?.number?.let { it!=0 }==true -> panel=panel!!.copy(number=0)
-            panel!=null -> panel=null
+            panels.isNotEmpty() -> panels=panels.dropLast(1)
             thread.isNotEmpty() -> thread=""
             else -> host=""
         }
@@ -220,18 +240,28 @@ class MainActivity : ComponentActivity() {
         val h=hosts[host]
         BackHandler(pairing || host.isNotEmpty()) { back() }
         LaunchedEffect(host,thread) { kick.trySend(Unit) }
-        LaunchedEffect(h==null) { if (h==null) { host=""; thread=""; panel=null } }
+        LaunchedEffect(h==null) { if (h==null) { host=""; thread=""; panels=emptyList() } }
         val p=panel
         when {
             pairing -> PairScreen()
             h==null -> InboxScreen(hosts.values)
-            p!=null -> PanelScreen(h,p)
+            p!=null -> key(p) {
+                when (p.op) {
+                    "notes" -> NotesScreen(h,p)
+                    "note" -> NoteScreen(h,p)
+                    "github" -> GitHubScreen(h,p)
+                    "pull" -> PullScreen(h,p)
+                    "run" -> RunScreen(h,p)
+                    "log" -> LogScreen(h,p)
+                    else -> PanelScreen(h,p)
+                }
+            }
             thread.isNotEmpty() -> key(host,thread) { ConversationScreen(h,h.threads.find { it.getString("id")==thread }) }
             else -> HostScreen(h)
         }
     }
 
-    @Composable private fun Screen(
+    @Composable internal fun Screen(
         title: String, subtitle: String?=null, onBack: (()->Unit)?=null,
         actions: @Composable RowScope.()->Unit={}, bottom: @Composable ()->Unit={},
         fab: @Composable ()->Unit={}, content: @Composable (PaddingValues)->Unit,
@@ -255,13 +285,13 @@ class MainActivity : ComponentActivity() {
             bottomBar=bottom,floatingActionButton=fab,snackbarHost={ SnackbarHost(snackbar) },content=content)
     }
 
-    private fun statusLine(h: Host): String {
+    internal fun statusLine(h: Host): String {
         if (h.online) return "Connected"
         val last=if (h.last==0L) "never" else android.text.format.DateUtils.getRelativeTimeSpanString(h.last).toString()
         return "${h.status} · last contact $last"
     }
 
-    @Composable private fun Overflow(content: @Composable ColumnScope.(close: ()->Unit)->Unit) {
+    @Composable internal fun Overflow(content: @Composable ColumnScope.(close: ()->Unit)->Unit) {
         var open by remember { mutableStateOf(false) }
         Box {
             IconButton(onClick={open=true}) { Icon(Icons.Filled.MoreVert,"More") }
@@ -462,7 +492,7 @@ class MainActivity : ComponentActivity() {
             dismissButton={TextButton(onClick={forgetting=false}) { Text("Cancel") }})
     }
 
-    @Composable private fun Offline(h: Host) {
+    @Composable internal fun Offline(h: Host) {
         Card(colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.errorContainer)) {
             ListItem(headlineContent={Text("Showing cached data")},supportingContent={Text(statusLine(h))},
                 leadingContent={Icon(Icons.Filled.Warning,null)},
@@ -484,11 +514,11 @@ class MainActivity : ComponentActivity() {
                 NewThread(h,id)
             }
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal=16.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                for ((op,label) in listOf("diff" to "Changes","prs" to "Pull requests","terminal" to "Terminal","notes" to "Notes")) {
+                for ((op,label) in listOf("diff" to "Changes","github" to "GitHub","terminal" to "Terminal","notes" to "Notes")) {
                     AssistChip(onClick={
                         val target=Panel(id,name,op)
-                        if (op=="terminal") confirm("View terminal on ${shortName(h.name)}",write=false) { panel=target }
-                        else panel=target
+                        if (op=="terminal") confirm("View terminal on ${shortName(h.name)}",write=false) { panels=listOf(target) }
+                        else panels=listOf(target)
                     },label={Text(label)},enabled=h.online)
                 }
             }
@@ -696,7 +726,7 @@ class MainActivity : ComponentActivity() {
             },confirmButton={TextButton(onClick=close) { Text("Close") }})
     }
 
-    @Composable private fun TextDialog(
+    @Composable internal fun TextDialog(
         title: String,label: String,placeholder: String="",confirm: String,initial: String="",
         keyboard: KeyboardType=KeyboardType.Text,allowEmpty: Boolean=false,onDismiss: ()->Unit,onConfirm: (String)->Unit,
     ) {
@@ -817,11 +847,10 @@ class MainActivity : ComponentActivity() {
     // ---------------------------------------------------------------- Project panels
 
     @Composable private fun PanelScreen(h: Host,panel: Panel) {
-        val op=if (panel.number!=0) "pr" else panel.op
+        val op=panel.op
         var data by remember(panel) { mutableStateOf<JSONObject?>(null) }
         var error by remember(panel) { mutableStateOf("") }
         var revision by remember { mutableIntStateOf(0) }
-        var noting by remember { mutableStateOf(false) }
         fun body(action: String,text: String="")=JSONObject().put("op",action).put("project",panel.project)
             .put("number",panel.number).put("target",data?.optString("target")).put("text",text)
         fun write(action: String,text: String,title: String,done: ()->Unit={}) {
@@ -842,11 +871,10 @@ class MainActivity : ComponentActivity() {
                 delay(2000)
             }
         }
-        val title=when (op) { "diff" -> "Changes"; "prs" -> "Pull requests"; "pr" -> "Pull request #${panel.number}"; "terminal" -> "Terminal"; else -> "Notes" }
+        val title=if (op=="diff") "Changes" else "Terminal"
         Screen(title,panel.name,onBack={back()},actions={
             if (op!="terminal") IconButton(onClick={data=null;error="";revision++}) { Icon(Icons.Filled.Refresh,"Reload") }
-        },bottom={ if (op=="terminal") TerminalInput(h,data) { action,text -> write(action,text,"Terminal input") } },
-            fab={ if (op=="notes") ExtendedFloatingActionButton(onClick={noting=true},icon={Icon(Icons.Filled.Add,null)},text={Text("Note")}) }) { padding ->
+        },bottom={ if (op=="terminal") TerminalInput(h,data) { action,text -> write(action,text,"Terminal input") } }) { padding ->
             val entries=data?.items("items").orEmpty()
             when {
                 error.isNotEmpty() -> EmptyState("Couldn't load",error,Modifier.padding(padding)) {
@@ -855,39 +883,26 @@ class MainActivity : ComponentActivity() {
                 !h.online && data==null -> Box(Modifier.padding(padding)) { Offline(h) }
                 data==null -> Box(Modifier.padding(padding).fillMaxWidth().padding(32.dp),contentAlignment=Alignment.Center) { CircularProgressIndicator() }
                 op=="terminal" -> Terminal(entries.firstOrNull(),padding)
-                entries.isEmpty() -> EmptyState(when (op) { "diff" -> "No changes"; "prs" -> "No open pull requests"; else -> "No notes yet" },"",
-                    Modifier.padding(padding))
+                entries.isEmpty() -> EmptyState("No changes","",Modifier.padding(padding))
                 else -> LazyColumn(contentPadding=padding.plus(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
-                    items(entries.size) { i -> Entry(op,entries[i],i,entries.size,panel) }
+                    items(entries.size) { i -> Entry(entries[i],entries.size) }
                 }
             }
         }
-        if (noting) NoteDialog({noting=false}) { text -> write("note",text,"Save note") { noting=false } }
     }
 
-    @Composable private fun Entry(op: String,entry: JSONObject,index: Int,count: Int,panel: Panel) {
+    @Composable private fun Entry(entry: JSONObject,count: Int) {
         val s=MaterialTheme.colorScheme
         val title=entry.getString("title")
         val text=entry.optString("body")
-        val patch=op=="diff" || (op=="pr" && index==1)
-        var open by rememberSaveable(title) { mutableStateOf(!patch || count<=3) }
-        Card(modifier=Modifier.fillMaxWidth(),onClick={
-            if (entry.has("number")) this.panel=panel.copy(number=entry.getInt("number")) else open=!open
-        },colors=CardDefaults.cardColors(containerColor=s.surfaceContainerLow)) {
+        var open by rememberSaveable(title) { mutableStateOf(count<=3) }
+        Card(modifier=Modifier.fillMaxWidth(),onClick={open=!open},colors=CardDefaults.cardColors(containerColor=s.surfaceContainerLow)) {
             Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
-                    Text(title,style=if (patch) MaterialTheme.typography.bodyMedium.copy(fontFamily=FontFamily.Monospace)
-                        else MaterialTheme.typography.titleSmall,modifier=Modifier.weight(1f))
-                    if (entry.has("number")) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight,null)
-                    else if (text.isNotBlank()) Icon(if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,null)
+                    Text(title,style=MaterialTheme.typography.bodyMedium.copy(fontFamily=FontFamily.Monospace),modifier=Modifier.weight(1f))
+                    if (text.isNotBlank()) Icon(if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,null)
                 }
-                if (open && text.isNotBlank()) when {
-                    patch -> CodeBlock(text,annotated=remember(text) {
-                        diff(text,Color(0xFF2E9E5B),s.error,s.tertiary)
-                    })
-                    op=="prs" -> Text(text,style=MaterialTheme.typography.bodyMedium,color=s.onSurfaceVariant)
-                    else -> Markdown(text)
-                }
+                if (open && text.isNotBlank()) CodeBlock(text,annotated=remember(text) { diff(text,Color(0xFF2E9E5B),s.error,s.tertiary) })
             }
         }
     }
@@ -933,24 +948,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Composable private fun NoteDialog(onDismiss: ()->Unit,onSave: (String)->Unit) {
-        var title by rememberSaveable { mutableStateOf("") }
-        var details by rememberSaveable { mutableStateOf("") }
-        AlertDialog(onDismissRequest=onDismiss,title={Text("New note")},
-            text={
-                Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(title,{title=it.replace('\n',' ')},label={Text("Title")},singleLine=true,modifier=Modifier.fillMaxWidth(),
-                        keyboardOptions=KeyboardOptions(capitalization=KeyboardCapitalization.Sentences,imeAction=ImeAction.Next))
-                    OutlinedTextField(details,{details=it},label={Text("Details (optional)")},minLines=3,maxLines=8,modifier=Modifier.fillMaxWidth(),
-                        keyboardOptions=KeyboardOptions(capitalization=KeyboardCapitalization.Sentences))
-                }
-            },
-            confirmButton={TextButton(onClick={onSave(title.trim()+"\n"+details.trim())},enabled=title.isNotBlank() && !working) { Text("Save") }},
-            dismissButton={TextButton(onClick=onDismiss) { Text("Cancel") }})
-    }
 }
 
-private fun PaddingValues.plus(all: androidx.compose.ui.unit.Dp) = object : PaddingValues {
+internal fun PaddingValues.plus(all: androidx.compose.ui.unit.Dp) = object : PaddingValues {
     override fun calculateLeftPadding(layoutDirection: androidx.compose.ui.unit.LayoutDirection) =
         this@plus.calculateLeftPadding(layoutDirection)+all
     override fun calculateRightPadding(layoutDirection: androidx.compose.ui.unit.LayoutDirection) =

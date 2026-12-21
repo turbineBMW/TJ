@@ -115,20 +115,14 @@ impl Workspace {
                 cx.notify();
             }
             "new" => {
-                let agent = match b["agent"].as_str() {
-                    Some("Claude") => Some(AgentKind::Claude),
-                    Some("Codex") => Some(AgentKind::Codex),
-                    Some("Antigravity") => Some(AgentKind::Antigravity),
-                    None | Some("Default") => None,
-                    _ => anyhow::bail!("Unknown agent"),
-                };
-                let thread = self.state.new_thread(project).context("Unknown project")?;
-                if let Some(agent) = agent {
-                    self.state.thread_mut(&thread).context("Missing new thread")?.agent = agent;
-                }
-                self.save();
+                let thread = self.mobile_new_thread(project, b["agent"].as_str())?;
                 cx.notify();
                 return Ok(json!({"thread":thread}));
+            }
+            op if super::mobile_notes::NOTEBOOK_OPS.contains(&op) => {
+                let reply = self.mobile_notebook(op, b, window, cx);
+                cx.notify();
+                return reply;
             }
             "rename" => {
                 ensure!(self.state.thread(id).is_some() && !text.is_empty(), "Missing thread or title");

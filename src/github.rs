@@ -514,6 +514,13 @@ pub fn pull_requests(token: &str, remote: &Remote, filter: PrFilter) -> anyhow::
     Ok(list.iter().map(parse_pull_request).collect())
 }
 
+/// One pull request of the repository, without its diff or comments.
+pub fn pull_request_summary(token: &str, remote: &Remote, number: u64) -> anyhow::Result<PullRequest> {
+    let (slug, n) = (remote.slug(), number.to_string());
+    let out = run_gh(Some(token), &["pr", "view", &n, "-R", &slug, "--json", LIST_FIELDS], None)?;
+    Ok(parse_pull_request(&serde_json::from_str(&out)?))
+}
+
 /// One pull request by its web address, on whichever repository it is. `gh`'s active account
 /// is tried first, then each other account, so a private repository one of them can see works.
 pub fn pull_request_at(url: &str) -> anyhow::Result<PullRequest> {
@@ -1577,6 +1584,11 @@ pub fn workflow_runs(token: &str, remote: &Remote, filter: RunFilter) -> anyhow:
         path.push_str(&format!("&status={status}"));
     }
     Ok(parse_runs(&api(token, "GET", &path, None)?))
+}
+
+/// One run, by its id.
+pub fn workflow_run(token: &str, remote: &Remote, run: u64) -> anyhow::Result<WorkflowRun> {
+    Ok(parse_run(&api(token, "GET", &format!("repos/{}/actions/runs/{run}", remote.slug()), None)?))
 }
 
 pub fn parse_runs(v: &Value) -> Vec<WorkflowRun> {
