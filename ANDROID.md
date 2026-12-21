@@ -22,11 +22,21 @@ Build the desktop and host binary.
 scripts/cargo-wayland build --locked --release
 ```
 
-Install the updated executable and user unit.
+Install the updated executable.
 
 ```bash
 install -Dm755 target/release/tj ~/.local/bin/tj
 ```
+
+Launching plain `tj` from `~/.local/bin` starts the host service if it isn't running, then opens the window from it. The first time, it installs the user unit in `~/.config/systemd/user/tj-host.service`, keeping one that is already there. It won't start a host while a standalone TJ window is open, so close that first. If the service doesn't come up within five seconds, `tj` stops it and runs standalone. Development builds, `TJ_HOME` test homes and any launch with options, such as `tj --standalone`, stay standalone.
+
+To have the host running after login without opening TJ, for example so the phone can reach it, enable the unit as well.
+
+```bash
+systemctl --user enable tj-host.service
+```
+
+To install the unit from the checkout instead, for example after it changes, run these.
 
 ```bash
 install -Dm644 data/tj-host.service ~/.config/systemd/user/tj-host.service
@@ -36,17 +46,13 @@ install -Dm644 data/tj-host.service ~/.config/systemd/user/tj-host.service
 systemctl --user daemon-reload
 ```
 
-```bash
-systemctl --user enable --now tj-host.service
-```
-
 If you installed an earlier version of the unit, which started at boot with `default.target`, move it to the desktop session as well. This doesn't restart a running host.
 
 ```bash
 systemctl --user reenable tj-host.service
 ```
 
-Launch plain `tj` to request a window from the host. The launcher forwards the Wayland display name. Other desktop command-line options can start a separate instance, so avoid those while hosting. Close the window or run `tj detach` to return to headless operation. Quitting or restarting the service stops agents and shells.
+Plain `tj` requests a window from the host, forwarding the Wayland display name. Other desktop command-line options start a separate instance, so avoid those while hosting. Close the window or run `tj detach` to return to headless operation. Quitting or restarting the service stops agents and shells.
 
 Check existing Serve routes and choose a free HTTPS port. The example uses 8443. Only expose this route through [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve). Keep Funnel disabled for it. Restrict access to your own devices in the tailnet policy.
 
@@ -60,11 +66,11 @@ tailscale serve --bg --https=8443 http://127.0.0.1:48732
 
 ### Pair a phone
 
-1. On Android, open **Pair a computer** and enter the full Serve hostname with its port, such as `laptop.example.ts.net:8443`. The leading `https://` is optional. A short MagicDNS name alone won't match the HTTPS certificate.
-2. In desktop TJ open **Settings → General → Pair Android phone → Start pairing**. Check the address matches. This displays a six-digit code for 30 seconds.
-3. Enter the six digits on Android, tap **Pair** and confirm using biometrics or the phone's PIN. This is a separate step from entering the TJ code. Each code works once and locks after five incorrect attempts. **New code** invalidates the previous code.
+1. In desktop TJ open **Settings → General → Pair Android phone → Start pairing**. Check the address matches. This shows a six-digit code and a QR code for 30 seconds.
+2. On Android, open **Pair a computer** and tap **Scan QR code**, or scan it with the phone's camera app. Google Play services provides the scanner, so TJ doesn't ask for camera access. Confirm using biometrics or the phone's PIN. A code scanned with the camera app only fills in the form; check the address and tap **Pair**.
+3. To pair without the QR code, enter the full Serve hostname with its port, such as `laptop.example.ts.net:8443`, and the six digits. The leading `https://` is optional. A short MagicDNS name alone won't match the HTTPS certificate. Each code works once and locks after five incorrect attempts. **New code** invalidates the previous code and its QR code.
 
-The CLI can also start a 30-second pairing window on the running host.
+The CLI can also start a 30-second pairing window on the running host. It prints the QR code in the terminal when Tailscale Serve points at TJ.
 
 ```bash
 ~/.local/bin/tj pair
@@ -90,8 +96,10 @@ systemctl --user disable --now tj-host.service
 
 ## What this build covers
 
-- The inbox combines the latest event per thread with a computer filter. Open a computer for its projects, notes, diffs, PRs and terminal. Add an existing folder by absolute path or with a leading tilde. Start a thread with the project default or choose Claude, Codex or Antigravity. Send, interrupt, rename, archive, restore and change model or effort. Review one pending request at a time. MCP forms currently support decline only.
-- The app polls snapshots approximately every 1.8 seconds in conversations, 5 seconds in lists and 10 seconds in live monitoring, plus request time. Android schedules a periodic check at a minimum 15-minute interval. Two consecutive failed active checks trigger an alert. An idle check can alert immediately if the last contact is over two minutes old. Unreachable includes connectivity problems on the phone. Doze, force-stop and disabled notifications can delay or prevent alerts. Short events between polls can be missed.
+- The inbox combines the latest event per thread with a computer filter. Open a computer for its projects, notes, diffs, PRs and terminal. Add an existing folder by absolute path or with a leading tilde. Start a thread with the project default or choose Claude, Codex or Antigravity. Send, interrupt, rename, archive, restore and pick a model or effort from the host's list. Review one pending request at a time. MCP forms currently support decline only.
+- While open, the app polls the computer on screen every 2 seconds in a conversation with a running turn or open request and every 6 seconds in an idle one. Lists poll every 5 seconds while anything runs or waits and every 12 seconds otherwise. Other computers poll every 30 seconds while you look at one. Requests reuse one HTTPS connection, and the phone sends tags of what it has cached so the host leaves out unchanged projects and conversations. Live monitoring checks every 10 seconds while something runs and every 30 seconds otherwise, and rests while the app is open. Android schedules a periodic check at a minimum 15-minute interval when a network is available. Two consecutive failed active checks trigger an alert. An idle check can alert immediately if the last contact is over two minutes old. Unreachable includes connectivity problems on the phone. Doze, force-stop and disabled notifications can delay or prevent alerts. Short events between polls can be missed.
+- Commands ask for a biometric or the device PIN. After one confirmation, further commands run without asking for five minutes while the app stays in the foreground. Leaving the app ends that window. Pairing and forgetting a computer always ask.
+- The inbox lists waiting requests, then finished and stopped turns you haven't opened on the phone.
 - Android Keystore protects the AES-GCM key for pairing credentials, project lists and the eight most recently fetched threads per computer. Each thread snapshot has up to 100 recent rows with a 96 KB text budget. The app does not queue offline commands. After a timeout, refresh and check the state before resending.
 - Diff and open PR inspection are read-only. The terminal shows text snapshots of the focused or first open terminal and sends input to that terminal after checking its identity. It can also open a new shell. Full terminal rendering, resizing, rich review and publishing actions, attachments, council, handoffs, advanced notes, account and settings controls remain follow-up work.
 
@@ -99,7 +107,7 @@ systemctl --user disable --now tj-host.service
 
 Pair by sending HTTPS POST to `/v1/pair` with a JSON object containing `code` as a six-character decimal string, preserving leading zeros. A 403 response means pairing is closed or the code is invalid. Store the returned `key` securely. Use HTTPS POST to `/v1` with JSON and an Authorization header containing Bearer followed by the pairing key. The loopback listener defaults to port 48732. The API version is in the URL. HTTP 401 means invalid or revoked credentials. HTTP 503 means the service is busy. A successful transport response contains either an error string under `error` or a server generation under `epoch` and an object under `data`.
 
-First send `{"op":"snapshot"}`. The data contains projects with nested threads, their IDs, titles, agent, archived and busy flags and nullable event objects with kind and key. Add a thread ID in `thread` to obtain `detail` with rows, model, cost, pending and request. Use the same computer for every subsequent ID. Refresh after reconnection. For every write include the current epoch and a fresh UUID in `id`. Reusing the command ID fails. After 10,000 writes the generation rotates. A new host process rejects the old generation.
+First send `{"op":"snapshot"}`. The data contains projects with nested threads, their IDs, titles, agent, archived and busy flags and nullable event objects with kind and key. Add a thread ID in `thread` to obtain `detail` with rows, model, cost, pending, request, the `models` catalog with each model's `value`, `name` and `efforts`, and the current `choice` and `effort`. The data also carries `tag` and `detail_tag`. Send them back as `have` and `have_detail` and the host omits `projects` or `detail` when they haven't changed, setting `same` or `detail_same` instead. Use the same computer for every subsequent ID. Refresh after reconnection. For every write include the current epoch and a fresh UUID in `id`. Reusing the command ID fails. After 10,000 writes the generation rotates. A new host process rejects the old generation.
 
 | Operation | Additional JSON fields |
 | --- | --- |

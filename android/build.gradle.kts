@@ -8,8 +8,8 @@ android {
     defaultConfig {
         minSdk = 31
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 4
+        versionName = "0.4"
     }
     buildTypes {
         create("personal") {
@@ -24,5 +24,8 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     implementation("androidx.activity:activity-compose:1.11.0")
     implementation("androidx.compose.material3:material3:1.4.0")
+    implementation("androidx.compose.material:material-icons-core:1.7.8")
     implementation("androidx.work:work-runtime:2.10.0")
+    // Google's QR scanner UI from Play services: no camera permission or camera code in the app.
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 }

@@ -166,7 +166,7 @@ fn main() {
             }
             return;
         }
-        None if remote::desktop(false) => return,
+        None if remote::desktop(false) || remote::autostart() => return,
         _ => None,
     };
     let args = Args::parse();

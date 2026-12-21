@@ -52,18 +52,27 @@ data class Host(
             val bytes = body.toString().toByteArray()
             conn.setFixedLengthStreamingMode(bytes.size)
             conn.outputStream.use { it.write(bytes) }
-            when (conn.responseCode) {
+            val code = conn.responseCode
+            // Read every response to the end and close it without disconnect(), so the pooled
+            // TLS connection is reused. A fresh handshake on every poll costs far more battery
+            // and radio time than the request itself.
+            val text = (if (code < 400) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }
+            when (code) {
                 401 -> error("Device key rejected. Pair again.")
                 403 -> error("Code incorrect, used or expired. Start pairing again on TJ.")
                 502, 503 -> error("Tailscale reached the computer, but the TJ host is unavailable.")
                 404 -> error("TJ API not found")
                 200 -> Unit
-                else -> error("HTTP ${conn.responseCode}")
+                else -> error("HTTP $code")
             }
-            val result = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            val result = JSONObject(text.orEmpty())
             if (result.has("error")) error(result.getString("error"))
             return result
-        } finally { conn.disconnect() }
+        } catch (e: java.io.IOException) {
+            // A broken pooled connection must not be handed to the next request.
+            conn.disconnect()
+            throw e
+        }
     }
 }
 
@@ -107,15 +116,34 @@ private object Vault {
 object Hosts {
     val all = MutableStateFlow<Map<String, Host>>(emptyMap())
     val monitoring = MutableStateFlow(false)
+    /** Event keys the user has opened on this phone. Finished turns they have seen leave the inbox. */
+    val seen = MutableStateFlow<Set<String>>(emptySet())
+    /** Unsent messages per computer and thread, kept while the app process lives. */
+    val drafts = androidx.compose.runtime.mutableStateMapOf<String, String>()
+    /** The app is on screen and polls by itself, so live monitoring can rest. */
+    @Volatile var foreground = false
     private val locks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+    private val saved = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private fun lock(name: String) = locks.computeIfAbsent(name) { Mutex() }
     private lateinit var context: android.app.Application
+    private val prefs by lazy { context.getSharedPreferences("tj", Context.MODE_PRIVATE) }
 
     @Synchronized fun init(c: Context) {
         if (::context.isInitialized) return
         context = c.applicationContext as android.app.Application
         Alerts.init(context)
         all.value = Vault.load(context)
+        seen.value = prefs.getStringSet("seen", emptySet()).orEmpty()
+    }
+
+    /** Remembers that the user looked at a thread's latest event and clears its notification. */
+    fun markSeen(h: Host, thread: String) {
+        val key = h.threads.find { it.getString("id") == thread }?.optJSONObject("event")?.optString("key") ?: return
+        if (key in seen.value) return
+        val live = all.value.values.flatMap { it.threads }.mapNotNull { it.optJSONObject("event")?.optString("key") }.toSet()
+        seen.update { (it intersect live) + key }
+        prefs.edit().putStringSet("seen", seen.value).apply()
+        context.getSystemService(android.app.NotificationManager::class.java).cancel(h.name + ":" + thread, 3)
     }
 
     suspend fun remove(name: String) = withContext(Dispatchers.IO) {
@@ -145,26 +173,45 @@ object Hosts {
     }
 
     private fun fetch(h: Host, thread: String) {
-        val result = h.request(JSONObject().put("op","snapshot").put("thread",thread))
-        val data = result.getJSONObject("data")
-        val history = h.history.toMutableMap()
-        data.optJSONObject("detail")?.let {
-            history.remove(thread)
-            history[thread] = it.put("epoch",result.getString("epoch"))
-            while (history.size>8) history.remove(history.keys.first())
+        val cached = h.history[thread]
+        // Send the tags of what is cached; the host leaves out the parts that haven't changed.
+        val body = JSONObject().put("op","snapshot").put("thread",thread).put("have",h.data.optString("tag"))
+        if (thread.isNotEmpty() && cached != null) body.put("have_detail",cached.optString("tag"))
+        val result = h.request(body)
+        val epoch = result.getString("epoch")
+        val reply = result.getJSONObject("data")
+        val data = if (reply.optBoolean("same")) h.data else reply.also { it.remove("detail") }
+        var history = h.history
+        val detail = when {
+            thread.isEmpty() -> null
+            reply.optBoolean("detail_same") -> cached?.takeIf { it.optString("epoch") != epoch }?.let { JSONObject(it.toString()) }
+            else -> reply.optJSONObject("detail")?.put("tag",reply.optString("detail_tag"))
         }
-        data.remove("detail")
-        val next = h.copy(data=data,epoch=result.getString("epoch"),status="Connected",failures=0,
-            last=System.currentTimeMillis(),history=history,outage=false)
-        if (h.data.toString()!=data.toString() || h.history.keys!=history.keys ||
-            h.history[thread]?.toString()!=history[thread]?.toString() || next.last-h.last>60000 ||
-            h.outage || next.last/60000!=h.last/60000) Vault.save(context,next)
+        if (detail != null) {
+            detail.put("epoch",epoch)
+            history = LinkedHashMap(h.history).apply {
+                remove(thread)
+                put(thread,detail)
+                while (size>8) remove(keys.first())
+            }
+        }
+        val now = System.currentTimeMillis()
+        val changed = data !== h.data || history !== h.history || epoch != h.epoch || !h.online || h.outage
+        // Unchanged polls don't touch the UI state, so the screen doesn't recompose every few seconds.
+        if (!changed && now - h.last < 30000) return
+        val next = h.copy(data=data,epoch=epoch,status="Connected",failures=0,last=now,history=history,outage=false)
+        if (changed || now - (saved[h.name] ?: 0L) > 300000) {
+            Vault.save(context,next)
+            saved[h.name] = now
+        }
         all.update { it + (h.name to next) }
-        Alerts.changed(context,h,next)
+        if (changed) Alerts.changed(context,h,next)
     }
 
-    suspend fun poll(selected: String="", thread: String="", periodic: Boolean=false) = coroutineScope {
-        all.value.keys.map { name -> launch(Dispatchers.IO) {
+    /** Polls [names] (every computer by default) at once, skipping any that is already busy. */
+    suspend fun poll(selected: String="", thread: String="", periodic: Boolean=false,
+                     names: Collection<String> = all.value.keys) = coroutineScope {
+        names.map { name -> launch(Dispatchers.IO) {
             val mutex = lock(name)
             if (!mutex.tryLock()) return@launch
             try {
@@ -188,6 +235,10 @@ object Hosts {
         } }.joinAll()
     }
 
+    /** Whether anything on [hosts] is running or waiting, so polls should come quickly. */
+    fun lively(hosts: Collection<Host> = all.value.values) =
+        hosts.any { h -> h.threads.any { it.optBoolean("busy") || it.optJSONObject("event")?.optString("kind") in waiting } }
+
     suspend fun command(h: Host, thread: String, body: JSONObject) = withContext(Dispatchers.IO) {
         lock(h.name).withLock {
             val current = all.value[h.name]
@@ -198,5 +249,12 @@ object Hosts {
             fetch(current,target)
             target
         }
+    }
+
+    /** Runs a project panel request (diff, PRs, notes, terminal) on the computer. */
+    suspend fun panel(h: Host, body: JSONObject): JSONObject = withContext(Dispatchers.IO) {
+        val current = all.value[h.name]
+        check(current != null && current.online && current.key == h.key) { "Refresh the computer first" }
+        current.request(body.put("epoch",current.epoch).put("id",UUID.randomUUID().toString())).getJSONObject("data")
     }
 }

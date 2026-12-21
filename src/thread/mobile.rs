@@ -34,7 +34,16 @@ impl ThreadView {
             }
         }
         rows.reverse();
-        json!({"rows":rows,"model":self.model_label(),"cost":self.cost(),"pending":self.mobile_pending(),"request":self.mobile_request().map(|(_,a)|&a.request)})
+        // The phone offers these as menus instead of asking for a typed model id or effort level.
+        let models = self
+            .menus
+            .models
+            .iter()
+            .map(|m| json!({"value":m.value,"name":m.name,"efforts":m.efforts}))
+            .collect::<Vec<_>>();
+        json!({"rows":rows,"model":self.model_label(),"cost":self.cost(),"pending":self.mobile_pending(),
+            "request":self.mobile_request().map(|(_,a)|&a.request),"models":models,
+            "choice":self.model_choice,"effort":self.effort})
     }
     pub(crate) fn mobile_action(&mut self, op: &str, text: &str, b: &Value, cx: &mut Context<Self>) -> Result<()> {
         match op {
