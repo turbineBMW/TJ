@@ -201,6 +201,68 @@ pub struct Launch {
     pub notes: bool,
 }
 
+/// Which optional external agent executables are installed on this machine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InstalledTools {
+    /// `codex-acp` on `PATH`: required for interactive Codex threads and ACP model/usage queries.
+    pub codex_acp: bool,
+    /// `codex` CLI on `PATH` or `CODEX_PATH`: enough for Council, helpers, and `codex login`.
+    pub codex_cli: bool,
+    /// `agy` on `PATH`: enables Antigravity threads, Council, and helpers.
+    pub agy: bool,
+}
+
+impl InstalledTools {
+    pub(crate) fn detect() -> Self {
+        Self {
+            codex_acp: crate::agent::acp::on_path("codex-acp"),
+            codex_cli: crate::agent::acp::codex_cli_available(),
+            agy: crate::agent::acp::on_path("agy"),
+        }
+    }
+
+    /// Agents that can run full interactive threads in TJ.
+    pub(crate) fn thread_agents(self) -> Vec<AgentKind> {
+        let mut agents = vec![AgentKind::Claude];
+        if self.codex_acp {
+            agents.push(AgentKind::Codex);
+        }
+        if self.agy {
+            agents.push(AgentKind::Antigravity);
+        }
+        agents
+    }
+
+    /// Agents that can run as Council members (`codex exec` needs only `codex` CLI).
+    pub(crate) fn council_agents(self) -> Vec<AgentKind> {
+        let mut agents = vec![AgentKind::Claude];
+        if self.codex_acp || self.codex_cli {
+            agents.push(AgentKind::Codex);
+        }
+        if self.agy {
+            agents.push(AgentKind::Antigravity);
+        }
+        agents
+    }
+
+    /// Non-Claude tools shown on Settings -> Accounts under "OTHER AI TOOLS".
+    pub(crate) fn account_tools(self) -> Vec<AgentKind> {
+        let mut agents = Vec::new();
+        if self.codex_acp || self.codex_cli {
+            agents.push(AgentKind::Codex);
+        }
+        if self.agy {
+            agents.push(AgentKind::Antigravity);
+        }
+        agents
+    }
+
+    /// Whether `codex` CLI is installed without `codex-acp` (Council & helpers work; threads need the adapter).
+    pub(crate) fn codex_adapter_missing(self) -> bool {
+        self.codex_cli && !self.codex_acp
+    }
+}
+
 pub struct Workspace {
     paths: Paths,
     home: PathBuf,
@@ -250,6 +312,11 @@ pub struct Workspace {
     agy_models: Option<Vec<crate::agent::ModelChoice>>,
     agy_models_loading: bool,
     codex_models_requested: bool,
+    /// Models loaded from the `codex` CLI's local cache (or a default entry when no cache exists).
+    codex_cli_models: Option<Vec<crate::agent::ModelChoice>>,
+    installed_tools: InstalledTools,
+    /// Probing installed tools on disk. Swapped out in tests.
+    detect_tools: fn() -> InstalledTools,
     models_loading: std::collections::HashSet<String>,
     /// Per account and project folder: the slash commands `claude` accepts there (loaded once,
     /// in the background; a project's own commands and skills are part of it).
@@ -392,6 +459,9 @@ impl Workspace {
             agy_models: None,
             agy_models_loading: false,
             codex_models_requested: false,
+            codex_cli_models: None,
+            installed_tools: InstalledTools::detect(),
+            detect_tools: InstalledTools::detect,
             models_loading: Default::default(),
             commands: Default::default(),
             commands_loading: Default::default(),
@@ -883,7 +953,13 @@ impl Workspace {
     }
 
     fn load_codex_models(&mut self, cwd: &Path, cx: &mut Context<Self>) {
-        if self.no_summaries || self.codex_models_requested || !crate::agent::acp::on_path("codex-acp") {
+        if self.no_summaries {
+            return;
+        }
+        if self.installed_tools.codex_cli {
+            self.load_codex_cli_models(cx);
+        }
+        if self.codex_models_requested || !self.installed_tools.codex_acp {
             return;
         }
         self.codex_models_requested = true;
@@ -918,6 +994,30 @@ impl Workspace {
         .detach();
     }
 
+    fn load_codex_cli_models(&mut self, cx: &mut Context<Self>) {
+        let mut models = crate::helper::codex_cli_models(&self.home);
+        if models.is_empty() && !self.installed_tools.codex_acp {
+            models.push(crate::helper::codex_cli_default_model());
+        }
+        let next = (!models.is_empty()).then_some(models);
+        if self.codex_cli_models != next {
+            self.codex_cli_models = next;
+            cx.notify();
+        }
+    }
+
+    fn codex_helper_models(&self) -> Option<&[crate::agent::ModelChoice]> {
+        if !(self.installed_tools.codex_acp || self.installed_tools.codex_cli) {
+            return None;
+        }
+        if let Some(models) =
+            self.state.agent_models.get(&AgentKind::Codex).filter(|m| m.iter().any(|c| c.value != "default"))
+        {
+            return Some(models.as_slice());
+        }
+        self.codex_cli_models.as_deref()
+    }
+
     /// Populate the Models settings tab from installed agents.
     fn load_helper_models(&mut self, cx: &mut Context<Self>) {
         let cwd = self.active_project().map(|p| p.path.clone()).unwrap_or_else(std::env::temp_dir);
@@ -929,7 +1029,7 @@ impl Workspace {
         if self.no_summaries || self.agy_models.is_some() || self.agy_models_loading {
             return;
         }
-        if !crate::agent::acp::on_path("agy") {
+        if !self.installed_tools.agy {
             self.agy_models = Some(Vec::new());
             return;
         }
@@ -956,7 +1056,7 @@ impl Workspace {
             &self.accounts.default,
             &models,
             self.agy_models.as_deref(),
-            self.state.agent_models.get(&AgentKind::Codex).map(Vec::as_slice),
+            self.codex_helper_models(),
         )
     }
 
@@ -1023,7 +1123,7 @@ impl Workspace {
             let Some((project, _)) = self.state.thread(id) else { continue };
             let agent = thread.read(cx).agent_kind;
             let menus = MenuContext {
-                agents: available_agents(),
+                agents: self.available_agents(),
                 project_agent: project.agent.unwrap_or_default(),
                 accounts: accounts.clone(),
                 project_name: project.name.clone(),
@@ -2378,13 +2478,30 @@ impl Workspace {
     /// Open a terminal tab in the thread's project with `command` on its command line, not run:
     /// the user reads it, edits it if need be, and presses Enter.
     fn run_in_terminal(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project_id) = self.active_project().map(|p| p.id.clone()) else { return };
-        let Some(panes) = self.project_panes(&project_id, None, window, cx) else { return };
-        let Some(term) = panes.update(cx, |p, cx| p.new_project_terminal(window, cx)) else { return };
+        let _ = self.stage_terminal_command(command, window, cx);
+    }
+
+    /// Like [`run_in_terminal`], reporting a hint when no project or terminal is available.
+    pub(crate) fn stage_terminal_command(
+        &mut self,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(project_id) = self.active_project().map(|p| p.id.clone()) else {
+            return Err(format!("Open a project first, or run in a terminal: {command}"));
+        };
+        let Some(panes) = self.project_panes(&project_id, None, window, cx) else {
+            return Err(format!("Could not open a terminal. Run: {command}"));
+        };
+        let Some(term) = panes.update(cx, |p, cx| p.new_project_terminal(window, cx)) else {
+            return Err(format!("Could not open a terminal. Run: {command}"));
+        };
         crate::terminal::TerminalView::insert_command(&term, command.to_string(), cx);
         let focus = term.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
+        Ok(())
     }
 
     /// Change a setting, save it, and re-apply the theme if following it was switched.
@@ -2428,13 +2545,41 @@ impl Workspace {
         &self.accounts
     }
 
-    pub(crate) fn available_agents(&self) -> Vec<AgentKind> {
-        available_agents()
+    pub(crate) fn installed_tools(&self) -> InstalledTools {
+        self.installed_tools
     }
 
-    /// Re-inspect all configured Claude accounts on disk, updating the live guard.
+    pub(crate) fn available_agents(&self) -> Vec<AgentKind> {
+        self.installed_tools.thread_agents()
+    }
+
+    /// Re-check which external agent executables are installed on `PATH` without restarting TJ.
+    pub(crate) fn refresh_tools(&mut self, cx: &mut Context<Self>) {
+        let prev = self.installed_tools;
+        let next = (self.detect_tools)();
+        self.installed_tools = next;
+        if !next.codex_cli {
+            self.codex_cli_models = None;
+        }
+        if next != prev {
+            if !prev.codex_acp && next.codex_acp {
+                self.codex_models_requested = false;
+            }
+            if !prev.agy && next.agy && self.agy_models.as_ref().is_some_and(Vec::is_empty) {
+                self.agy_models = None;
+            }
+            self.refresh_menus(cx);
+            self.load_helper_models(cx);
+            cx.notify();
+        } else if next.codex_cli && !self.no_summaries {
+            self.load_codex_cli_models(cx);
+        }
+    }
+
+    /// Re-inspect all configured Claude accounts on disk and installed AI tools, updating the live guard.
     /// Stops any running Claude processes immediately if a conflict or drift is detected.
     pub(crate) fn recheck_accounts(&mut self, cx: &mut Context<Self>) {
+        self.refresh_tools(cx);
         let was_blocked = cx.try_global::<crate::accounts::AccountGuard>().is_some_and(|g| g.claude.is_blocked());
         if crate::accounts::auto_pin_clean_identities(&mut self.accounts, &self.home) {
             let _ = self.accounts.save(&self.paths);
@@ -2477,7 +2622,7 @@ impl Workspace {
                 section: "Claude".into(),
             })
             .collect();
-        for agent in available_agents().into_iter().filter(|&a| a != AgentKind::Claude) {
+        for agent in self.available_agents().into_iter().filter(|&a| a != AgentKind::Claude) {
             options.push(ProjectDefaultOption {
                 value: crate::settings::ProjectDefault { agent, account: None },
                 label: agent.label().to_string(),
@@ -2495,7 +2640,7 @@ impl Workspace {
                 let id = self.accounts.resolve(account.as_deref(), None).id.clone();
                 crate::settings::ProjectDefault { agent: AgentKind::Claude, account: Some(id) }
             }
-            Some(other) if available_agents().contains(&other.agent) => {
+            Some(other) if self.available_agents().contains(&other.agent) => {
                 crate::settings::ProjectDefault { agent: other.agent, account: None }
             }
             _ => crate::settings::ProjectDefault {
@@ -4531,24 +4676,6 @@ fn initials(name: &str) -> String {
         many => many.iter().take(2).filter_map(|w| w.chars().next()).collect(),
     };
     letters.to_uppercase()
-}
-
-/// Claude and the installed ACP agents. Looked up
-/// once; installing one later needs a restart.
-fn available_agents() -> Vec<AgentKind> {
-    static AGENTS: std::sync::OnceLock<Vec<AgentKind>> = std::sync::OnceLock::new();
-    AGENTS
-        .get_or_init(|| {
-            let mut agents = vec![AgentKind::Claude];
-            if crate::agent::acp::on_path("codex-acp") {
-                agents.push(AgentKind::Codex);
-            }
-            if crate::agent::acp::on_path("agy") {
-                agents.push(AgentKind::Antigravity);
-            }
-            agents
-        })
-        .clone()
 }
 
 pub(crate) fn shell_quote(text: &str) -> String {
@@ -7864,6 +7991,77 @@ mod tests {
         cx.simulate_keystrokes("ctrl-alt-n");
         cx.update(|window, cx| window.render_frame(cx));
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "ctrl-alt-n works after click-switching");
+    }
+
+    #[gpui_kit::test]
+    fn accounts_flags_missing_codex_adapter_and_recheck_detects_install_live(cx: &mut TestAppContext) {
+        use super::AgentKind;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ACP_READY: AtomicBool = AtomicBool::new(false);
+        fn fake_tools() -> super::InstalledTools {
+            super::InstalledTools { codex_acp: ACP_READY.load(Ordering::SeqCst), codex_cli: true, agy: false }
+        }
+        ACP_READY.store(false, Ordering::SeqCst);
+
+        let (window, workspace, _, _) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let user_home = workspace.read_with(cx, |w, _| w.home().to_path_buf());
+        std::fs::create_dir_all(user_home.join(".codex")).unwrap();
+        std::fs::write(
+            user_home.join(".codex/models_cache.json"),
+            serde_json::json!({
+                "models": [
+                    {"slug": "gpt-cli-top", "display_name": "GPT CLI Top", "visibility": "list", "priority": 1},
+                    {"slug": "gpt-cli-hidden", "display_name": "Hidden", "visibility": "hide", "priority": 0}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        workspace.update_in(cx, |w, window, cx| {
+            w.detect_tools = fake_tools;
+            w.refresh_tools(cx);
+            w.load_codex_cli_models(cx);
+            w.open_settings_tab(crate::settings_view::SettingsTab::Accounts, window, cx);
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+
+        // Before codex-acp is installed: Accounts shows the missing-adapter row, threads don't offer Codex,
+        // and Settings -> Models still offers Codex from models_cache.json.
+        assert!(
+            cx.debug_bounds("settings-tool-codex-missing-adapter").is_some(),
+            "Accounts tab must show missing-adapter warning when codex CLI is installed without codex-acp"
+        );
+        workspace.read_with(cx, |w, cx| {
+            assert!(!w.available_agents().contains(&AgentKind::Codex));
+            assert!(!w.active_thread().unwrap().read(cx).menus.agents.contains(&AgentKind::Codex));
+            let codex_models: Vec<_> = w
+                .helper_options()
+                .into_iter()
+                .filter(|o| o.choice.agent == AgentKind::Codex)
+                .map(|o| o.choice.model)
+                .collect();
+            assert_eq!(codex_models, ["gpt-cli-top"]);
+        });
+
+        // Simulate installing codex-acp and clicking Recheck (no TJ restart).
+        ACP_READY.store(true, Ordering::SeqCst);
+        cx.update(|window, cx| {
+            window.click(SharedString::from("accounts-recheck"), cx);
+            window.render_frame(cx);
+        });
+        assert!(
+            cx.debug_bounds("settings-tool-codex-missing-adapter").is_none(),
+            "missing-adapter row disappears once codex-acp is detected by Recheck"
+        );
+        workspace.read_with(cx, |w, cx| {
+            assert!(w.available_agents().contains(&AgentKind::Codex));
+            assert!(
+                w.active_thread().unwrap().read(cx).menus.agents.contains(&AgentKind::Codex),
+                "open threads immediately get Codex in their agent menu after Recheck"
+            );
+        });
     }
 }
 

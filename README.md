@@ -234,7 +234,7 @@ cargo test -- --ignored live_antigravity   # runs the real agy once on a cheap m
 
 ## Codex threads
 
-TJ looks for `codex-acp` on its PATH at startup. If you have the Codex CLI but no [Codex ACP adapter](https://github.com/agentclientprotocol/codex-acp), install it with `npm install -g @agentclientprotocol/codex-acp` and fully restart TJ.
+TJ looks for `codex-acp` on its PATH for Codex threads. If you have the Codex CLI (`codex`) without the [Codex ACP adapter](https://github.com/agentclientprotocol/codex-acp), **Settings → Accounts** flags the missing adapter and offers to install it (`npm install -g @agentclientprotocol/codex-acp`), while Council and background helper jobs still work through `codex exec`. After installing `codex-acp`, click **Recheck** in **Settings → Accounts** (or reopen Settings or Council) to detect it without restarting TJ.
 
 TJ sends the **80/20 summaries** setting to Codex when starting or resuming a session. Structured questions use the same panel as Claude’s. Codex can keep working while the panel is open.
 

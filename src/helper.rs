@@ -606,6 +606,66 @@ pub fn parse_agy_models(text: &str) -> Vec<ModelChoice> {
         .collect()
 }
 
+/// The models cached by the `codex` CLI in `$CODEX_HOME/models_cache.json` (default
+/// `~/.codex/models_cache.json`), so Council and Settings -> Models can list Codex models even
+/// without `codex-acp`.
+pub fn codex_cli_models(home: &Path) -> Vec<ModelChoice> {
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && home == crate::store::home_dir())
+        .unwrap_or_else(|| home.join(".codex"));
+    let Ok(text) = std::fs::read_to_string(codex_home.join("models_cache.json")) else {
+        return Vec::new();
+    };
+    parse_codex_models_cache(&text)
+}
+
+/// Parse Codex CLI's `models_cache.json`, keeping listed models ordered by `priority`.
+pub fn parse_codex_models_cache(text: &str) -> Vec<ModelChoice> {
+    let Ok(root) = serde_json::from_str::<Value>(text) else { return Vec::new() };
+    let Some(models) = root["models"].as_array() else { return Vec::new() };
+    let mut entries: Vec<(i64, usize, ModelChoice)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (ix, item) in models.iter().enumerate() {
+        if item["visibility"].as_str().is_some_and(|v| v != "list") {
+            continue;
+        }
+        let Some(slug) = item["slug"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(slug.to_owned()) {
+            continue;
+        }
+        let name = item["display_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(slug).to_owned();
+        let description = item["description"].as_str().map(str::trim).unwrap_or_default().to_owned();
+        let efforts = item["supported_reasoning_levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|lvl| lvl["effort"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+            .collect();
+        let priority = item["priority"].as_i64().unwrap_or(i64::MAX);
+        entries.push((
+            priority,
+            ix,
+            ModelChoice { value: slug.to_owned(), name, description, resolved: None, efforts },
+        ));
+    }
+    entries.sort_by_key(|(priority, ix, _)| (*priority, *ix));
+    entries.into_iter().map(|(_, _, choice)| choice).collect()
+}
+
+/// Fallback Codex helper choice when `codex` CLI is installed without a cached model list.
+pub fn codex_cli_default_model() -> ModelChoice {
+    ModelChoice {
+        value: "default".into(),
+        name: "Default".into(),
+        description: "Codex CLI's default model.".into(),
+        resolved: None,
+        efforts: Vec::new(),
+    }
+}
+
 /// One entry in a job's model menu.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuOption {
@@ -617,9 +677,9 @@ pub struct MenuOption {
 }
 
 /// Every choice a job's menu offers: each Claude model on the thread's own account, then on
-/// each account, then Antigravity's models. `claude_models` lists each account's models (by
-/// id; the fallback list for one not listed yet); "default" is left out, as it's no model in
-/// particular.
+/// each account, then Codex's and Antigravity's models. `claude_models` lists each account's
+/// models (by id; the fallback list for one not listed yet); "default" is left out when named
+/// models are present, as it's no model in particular.
 pub fn options(
     accounts: &[(String, String)],
     default_account: &str,
@@ -629,7 +689,10 @@ pub fn options(
 ) -> Vec<MenuOption> {
     let mut out = Vec::new();
     let mut add = |section: &str, agent: AgentKind, account: Option<String>, models: &[ModelChoice]| {
-        for model in models.iter().filter(|m| m.value != "default") {
+        let named: Vec<&ModelChoice> = models.iter().filter(|m| m.value != "default").collect();
+        let chosen: Vec<&ModelChoice> =
+            if named.is_empty() && agent == AgentKind::Codex { models.iter().collect() } else { named };
+        for model in chosen {
             out.push(MenuOption {
                 section: section.to_string(),
                 choice: Choice { agent, account: account.clone(), model: model.value.clone() },
@@ -680,6 +743,52 @@ mod tests {
         assert_eq!(schema["properties"]["tasks"]["items"]["additionalProperties"], false);
         let menu = options(&[], "", &|_| vec![], None, Some(&[model("gpt-a", "A")]));
         assert_eq!(resolve(&menu[0].choice, None, &AccountDirs::default()), Target::Codex { model: "gpt-a".into() });
+        let fallback = options(&[], "", &|_| vec![], None, Some(&[codex_cli_default_model()]));
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].choice, Choice { agent: AgentKind::Codex, account: None, model: "default".into() });
+        assert_eq!(describe(&fallback[0].choice, &fallback, &[]), "Default · Codex");
+    }
+
+    #[test]
+    fn codex_cli_models_reads_listed_models_in_priority_order() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".codex")).unwrap();
+        std::fs::write(
+            dir.path().join(".codex/models_cache.json"),
+            json!({
+                "models": [
+                    {
+                        "slug": "gpt-second",
+                        "display_name": "GPT Second",
+                        "description": "Second choice",
+                        "visibility": "list",
+                        "priority": 5,
+                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
+                    },
+                    {
+                        "slug": "gpt-hidden",
+                        "display_name": "GPT Hidden",
+                        "visibility": "hide",
+                        "priority": 0
+                    },
+                    {
+                        "slug": "gpt-first",
+                        "display_name": "GPT First",
+                        "description": "Top choice",
+                        "visibility": "list",
+                        "priority": 1,
+                        "supported_reasoning_levels": [{"effort": "medium"}]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let models = codex_cli_models(dir.path());
+        assert_eq!(models.iter().map(|m| m.value.as_str()).collect::<Vec<_>>(), ["gpt-first", "gpt-second"]);
+        assert_eq!(models[0].name, "GPT First");
+        assert_eq!(models[0].efforts, ["medium"]);
+        assert_eq!(models[1].efforts, ["low", "high"]);
     }
 
     #[test]

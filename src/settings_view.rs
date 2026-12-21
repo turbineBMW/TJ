@@ -63,6 +63,8 @@ pub fn bindings() -> Vec<KeyBinding> {
     ]
 }
 
+const CODEX_ACP_INSTALL_CMD: &str = "npm install -g @agentclientprotocol/codex-acp";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
@@ -380,7 +382,7 @@ impl SettingsView {
                 let w = workspace.read(cx);
                 let mut rows: Vec<RowKind> = (0..w.accounts().accounts.len()).map(RowKind::ClaudeAccount).collect();
                 rows.push(RowKind::AddClaudeAccount);
-                for agent in w.available_agents().into_iter().filter(|&a| a != AgentKind::Claude) {
+                for agent in w.installed_tools().account_tools() {
                     rows.push(RowKind::ToolAccount(agent));
                 }
                 rows
@@ -472,7 +474,15 @@ impl SettingsView {
                 }
             }
             Some(RowKind::AddClaudeAccount) => self.open_account_editor(None, window, cx),
-            Some(RowKind::ToolAccount(agent)) => self.sign_in_tool(agent, window, cx),
+            Some(RowKind::ToolAccount(agent)) => {
+                let missing_codex_adapter = agent == AgentKind::Codex
+                    && self.workspace.upgrade().is_some_and(|w| w.read(cx).installed_tools().codex_adapter_missing());
+                if missing_codex_adapter {
+                    self.install_codex_adapter(window, cx);
+                } else {
+                    self.sign_in_tool(agent, window, cx);
+                }
+            }
             Some(RowKind::FollowTheme) => self.change(cx, |s| s.follow_omarchy_theme = !s.follow_omarchy_theme),
             Some(RowKind::TransparentSidebar) => self.change(cx, |s| s.transparent_sidebar = !s.transparent_sidebar),
             Some(RowKind::UiFont) => self.open_fonts(FontKind::Ui, window, cx),
@@ -902,15 +912,32 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn install_codex_adapter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else { return };
+        match workspace.update(cx, |w, cx| w.stage_terminal_command(CODEX_ACP_INSTALL_CMD, window, cx)) {
+            Ok(()) => {
+                self.note = Some(
+                    "Placed the codex-acp install command in the terminal. Run it (plus `mise reshim` if using mise), then click Recheck."
+                        .into(),
+                );
+            }
+            Err(msg) => self.note = Some(msg.into()),
+        }
+        cx.notify();
+    }
+
     fn recheck_accounts(&mut self, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else { return };
         workspace.update(cx, |w, cx| w.recheck_accounts(cx));
         let blocked = cx.try_global::<AccountGuard>().is_some_and(|g| g.claude.is_blocked());
+        let codex_missing = workspace.read(cx).installed_tools().codex_adapter_missing();
         self.note = Some(
             if blocked {
                 "Account conflict or mismatch still present; Claude remains paused."
+            } else if codex_missing {
+                "Claude accounts verified. Codex CLI found, but codex-acp is still not on PATH."
             } else {
-                "All Claude accounts verified."
+                "Accounts and installed tools verified."
             }
             .into(),
         );
@@ -1146,14 +1173,11 @@ impl SettingsView {
 
     fn accounts(&self, picked: Option<RowKind>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(workspace) = self.workspace.upgrade() else { return Vec::new() };
-        let (accounts, home, other_agents) = {
+        let (accounts, home, tools) = {
             let w = workspace.read(cx);
-            (
-                w.accounts().clone(),
-                w.home().to_path_buf(),
-                w.available_agents().into_iter().filter(|&a| a != AgentKind::Claude).collect::<Vec<_>>(),
-            )
+            (w.accounts().clone(), w.home().to_path_buf(), w.installed_tools())
         };
+        let other_agents = tools.account_tools();
         let audit = cx
             .try_global::<AccountGuard>()
             .map(|g| g.claude.clone())
@@ -1205,7 +1229,7 @@ impl SettingsView {
                         .ghost()
                         .icon(IconName::RefreshCw)
                         .label("Recheck")
-                        .tooltip("Re-read login status from disk (R)")
+                        .tooltip("Re-read logins and installed tools (R)")
                         .on_click(cx.listener(|this, _, _, cx| this.recheck_accounts(cx))),
                 )
                 .into_any_element(),
@@ -1402,23 +1426,95 @@ impl SettingsView {
             );
             for agent in other_agents {
                 let row_kind = RowKind::ToolAccount(agent);
-                let control = Button::new(SharedString::from(format!("tool-signin-{}", agent.label())))
-                    .xsmall()
-                    .outline()
-                    .label("Sign in…")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.pick(row_kind, cx);
-                        this.sign_in_tool(agent, window, cx);
-                    }))
-                    .into_any_element();
-                children.push(self.row(
-                    row_kind,
-                    picked,
-                    agent.label(),
-                    Some("Uses its own CLI sign-in (single account).".into()),
-                    control,
-                    cx,
-                ));
+                if agent == AgentKind::Codex && tools.codex_adapter_missing() {
+                    let controls = h_flex()
+                        .gap_1()
+                        .flex_none()
+                        .child(
+                            Button::new("tool-install-codex-acp")
+                                .xsmall()
+                                .outline()
+                                .label("Install adapter…")
+                                .tooltip(CODEX_ACP_INSTALL_CMD)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.pick(row_kind, cx);
+                                    this.install_codex_adapter(window, cx);
+                                })),
+                        )
+                        .child(Button::new("tool-signin-Codex").xsmall().outline().label("Sign in…").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.pick(row_kind, cx);
+                                this.sign_in_tool(agent, window, cx);
+                            }),
+                        ));
+                    children.push(
+                        h_flex()
+                            .id("settings-tool-codex-missing-adapter")
+                            .debug_selector(|| "settings-tool-codex-missing-adapter".into())
+                            .test_support()
+                            .gap_3()
+                            .justify_between()
+                            .items_start()
+                            .px_2()
+                            .py_2()
+                            .rounded_md()
+                            .when(picked == Some(row_kind), |el| el.bg(accent))
+                            .on_click(cx.listener(move |this, _, _, cx| this.pick(row_kind, cx)))
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(agent.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(warning.opacity(0.14))
+                                                    .text_xs()
+                                                    .text_color(warning)
+                                                    .child("Adapter missing"),
+                                            ),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(muted).child(
+                                            "Codex CLI found (council & helpers work), but codex-acp is not on PATH. \
+                                             Install @agentclientprotocol/codex-acp for Codex threads, then click Recheck.",
+                                        ),
+                                    ),
+                            )
+                            .child(controls)
+                            .into_any_element(),
+                    );
+                } else {
+                    let control = Button::new(SharedString::from(format!("tool-signin-{}", agent.label())))
+                        .xsmall()
+                        .outline()
+                        .label("Sign in…")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick(row_kind, cx);
+                            this.sign_in_tool(agent, window, cx);
+                        }))
+                        .into_any_element();
+                    children.push(self.row(
+                        row_kind,
+                        picked,
+                        agent.label(),
+                        Some("Uses its own CLI sign-in (single account).".into()),
+                        control,
+                        cx,
+                    ));
+                }
             }
         }
 
@@ -1871,7 +1967,7 @@ impl Render for SettingsView {
             _ if font_list.is_some() => "Type to filter · ↑↓ pick · Enter uses it · Esc goes back",
             _ if account_form.is_some() => "Tab switches field · Enter saves · Esc cancels",
             SettingsTab::Accounts => {
-                "↑↓ pick · Enter edits or adds · Backspace removes · R rechecks logins · Ctrl+PgUp/PgDn tabs · Esc closes"
+                "↑↓ pick · Enter edits or adds · Backspace removes · R rechecks logins & tools · Ctrl+PgUp/PgDn tabs · Esc closes"
             }
             SettingsTab::Keybindings => {
                 "↑↓ pick · Enter records a key · Backspace removes it · R resets · Ctrl+PgUp/PgDn tabs · Esc closes"
