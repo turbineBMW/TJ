@@ -126,14 +126,36 @@ pub fn on_path(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| executable_on_path(name, &path).is_some())
 }
 
-fn executable_on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+/// Whether the `codex` CLI is available via `CODEX_PATH` or `PATH`.
+pub fn codex_cli_available() -> bool {
+    codex_cli_available_with(std::env::var_os("PATH").as_deref(), std::env::var_os("CODEX_PATH").as_deref())
+}
 
+fn codex_cli_available_with(path: Option<&std::ffi::OsStr>, codex_path: Option<&std::ffi::OsStr>) -> bool {
+    match codex_path.filter(|p| !p.is_empty()) {
+        Some(cli) => {
+            let p = Path::new(cli);
+            if p.components().count() > 1 {
+                is_executable_file(p)
+            } else {
+                path.is_some_and(|path| cli.to_str().is_some_and(|name| executable_on_path(name, path).is_some()))
+            }
+        }
+        None => path.is_some_and(|path| executable_on_path("codex", path).is_some()),
+    }
+}
+
+fn executable_on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
     // The adapter runs in the project directory. Never resolve a relative entry there.
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
-        .find(|file| file.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0))
+        .find(|file| is_executable_file(file))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// The Antigravity mode a permission mode runs as. There is no "nothing asks" mode, so Full access
@@ -2224,6 +2246,25 @@ mod tests {
         assert_eq!(codex.command(path, Some("/custom/codex".as_ref())).get_envs().count(), 0);
         assert_eq!(AcpOptions::antigravity(dir.clone()).command(path, None).get_envs().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_cli_detection_checks_path_and_codex_path_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().as_os_str();
+        assert!(!codex_cli_available_with(Some(path), None));
+        let cli = dir.path().join("codex");
+        std::fs::write(&cli, "").unwrap();
+        assert!(!codex_cli_available_with(Some(path), None), "non-executable file is ignored");
+        std::fs::remove_file(&cli).unwrap();
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &cli).unwrap();
+        assert!(codex_cli_available_with(Some(path), None));
+
+        let custom = dir.path().join("custom-codex");
+        assert!(!codex_cli_available_with(None, Some(custom.as_os_str())));
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &custom).unwrap();
+        assert!(codex_cli_available_with(None, Some(custom.as_os_str())));
+        assert!(codex_cli_available_with(Some(path), Some("custom-codex".as_ref())));
     }
 
     #[test]

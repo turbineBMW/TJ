@@ -127,6 +127,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_tools(cx);
         self.load_helper_models(cx);
         let Some((project, _)) = self.state.thread(id) else { return };
         let root = project.path.clone();
@@ -258,11 +259,22 @@ impl Workspace {
     }
 
     fn council_options(&self) -> Vec<MenuOption> {
+        let agents = self.installed_tools.council_agents();
         self.helper_options()
             .into_iter()
             .filter(|o| {
-                (o.choice.agent != AgentKind::Claude || o.choice.account.is_some())
-                    && available_agents().contains(&o.choice.agent)
+                (o.choice.agent != AgentKind::Claude || o.choice.account.is_some()) && agents.contains(&o.choice.agent)
+            })
+            .collect()
+    }
+
+    /// Models that can open a new builder thread (requires interactive thread support, e.g. `codex-acp`).
+    fn council_builder_options(&self) -> Vec<MenuOption> {
+        let agents = self.installed_tools.thread_agents();
+        self.helper_options()
+            .into_iter()
+            .filter(|o| {
+                (o.choice.agent != AgentKind::Claude || o.choice.account.is_some()) && agents.contains(&o.choice.agent)
             })
             .collect()
     }
@@ -284,6 +296,7 @@ fn sections(options: Vec<MenuOption>) -> Vec<(String, Vec<MenuOption>)> {
 fn label(o: &MenuOption) -> String {
     match o.section.strip_prefix("Claude · ") {
         Some(account) => format!("{} · {account}", o.name),
+        None if o.name.eq_ignore_ascii_case("default") => format!("{} · {}", o.section, o.name),
         None => o.name.clone(),
     }
 }
@@ -701,7 +714,10 @@ impl Council {
                 anyhow::bail!("{reason}");
             }
             let id = if let Some(choice) = &self.builder {
-                anyhow::ensure!(w.council_options().iter().any(|o| o.choice == *choice), "Choose an available model.");
+                anyhow::ensure!(
+                    w.council_builder_options().iter().any(|o| o.choice == *choice),
+                    "Choose an available model."
+                );
                 let id = w.state.new_thread(&project_id).unwrap();
                 let meta = w.state.thread_mut(&id).unwrap();
                 meta.agent = choice.agent;
@@ -1199,7 +1215,7 @@ impl Council {
             };
             format!("This thread · {agent} · {}", t.model_label())
         });
-        let options = w.council_options();
+        let options = w.council_builder_options();
         let grid = self.render_grid(
             "builder",
             options,
@@ -1665,6 +1681,52 @@ mod tests {
             assert!(sent.contains("wait for my answer before editing"));
             assert!(sent.contains("Review scope: Uncommitted"));
             assert!(!sent.contains("provider failed"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn council_offers_codex_cli_without_adapter_for_members_but_not_new_thread_builder(cx: &mut TestAppContext) {
+        use crate::{agent::AgentKind, council::Kind};
+        fn cli_only() -> super::InstalledTools {
+            super::InstalledTools { codex_acp: false, codex_cli: true, agy: false }
+        }
+        let (window, workspace, _, _root) = super::super::tests::open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let view = workspace.update_in(cx, |w, window, cx| {
+            w.detect_tools = cli_only;
+            w.refresh_tools(cx);
+            w.load_codex_cli_models(cx);
+            let id = w.active.clone().unwrap();
+            w.open_council(&id, Kind::Plan, "add metrics", window, cx);
+            w.councils[&(id, Kind::Plan)].clone()
+        });
+        let codex_choice = workspace.read_with(cx, |w, _| {
+            assert!(
+                !w.council_builder_options().iter().any(|o| o.choice.agent == AgentKind::Codex),
+                "builder threads require codex-acp"
+            );
+            let option = w
+                .council_options()
+                .into_iter()
+                .find(|o| o.choice.agent == AgentKind::Codex)
+                .expect("Codex CLI alone is offered as a council member");
+            assert_eq!(option.choice.model, "default");
+            assert_eq!(super::label(&option), "Codex · Default");
+            option.choice
+        });
+        view.update(cx, |v, cx| {
+            v.members = vec![codex_choice.clone()];
+            v.ask = |_, target, _, _, _, _| {
+                assert_eq!(*target, helper::Target::Codex { model: "default".into() });
+                Ok("codex cli plan".into())
+            };
+            v.run(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.replies.len(), 1);
+            assert_eq!(v.replies[0].label, "Codex · Default");
+            assert_eq!(v.replies[0].text, "codex cli plan");
         });
     }
 }
