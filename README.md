@@ -98,6 +98,10 @@ Next ideas are in [ROADMAP.md](ROADMAP.md); see [ROADMAP.md](ROADMAP.md).
 
 `install.sh` installs any missing system packages with pacman (Vulkan loader, xkbcommon, xcb, git), builds a release binary and puts TJ in the app launcher. TJ runs agents through the `claude` command (Claude Code), which you install and log in to yourself; the script says so if it's missing. If `tj-host.service` is running, it's restarted onto the new version: TJ's windows close and running turns stop, and opening TJ again brings your threads back. The window's app ID is `dev.turbinebmw.TJ`, matching the launcher entry, so the running window shows TJ's icon. The icon ships as PNGs from 16 to 512 px plus an SVG wrapping the 512 px art, so launchers that prefer SVG (Omarchy's does) draw it sharp instead of scaling up a small PNG.
 
+### Touchscreens on Wayland
+
+Stock GPUI ignores touch on Wayland. `scripts/gpui-touch.patch` passes touches to GPUI's own gesture recognizer: tap to click, drag to scroll with momentum, and long press. Only builds made with `scripts/cargo-wayland` have it, which includes the installer's. Drop the patch once GPUI ships its own touch support ([zed#64079](https://github.com/zed-industries/zed/pull/64079)).
+
 ### Wayland animation pacing and presentation
 
 The installer uses `scripts/cargo-wayland build --locked --release`. When a timed animation is the only reason to draw, Wayland can sleep until the next frame is due. Input and content changes still request frames immediately.
@@ -106,7 +110,7 @@ Working indicators switch together every second (1 fps). A running session share
 
 Color changes trigger a full frame. Wayland can use Vulkan incremental presentation for retained sprite animations when supported. Set `TJ_FULL_DAMAGE=1` before starting TJ to disable those hints while keeping the frame timer.
 
-Use `scripts/cargo-wayland run` or `scripts/cargo-wayland test` to exercise the installed build path. Plain Cargo uses stock dependencies. The wrapper verifies the locked archives and patches private copies of gpui-pre, gpui-pre-linux, gpui-pre-wgpu and wgpu-hal under `target/`. It leaves Cargo's registry untouched. Review `scripts/gpui-*.patch`, `scripts/wgpu-hal.patch` and `scripts/present_damage.rs` on upgrades. A checksum change selects stock dependencies.
+Use `scripts/cargo-wayland run` or `scripts/cargo-wayland test` to exercise the installed build path. Plain Cargo uses stock dependencies. The wrapper verifies the locked archives and patches private copies of gpui-pre, gpui-pre-linux, gpui-pre-wgpu and wgpu-hal under `target/`. It leaves Cargo's registry untouched. Review `scripts/gpui-*.patch`, `scripts/wgpu-hal.patch` and `scripts/present_damage.rs` on upgrades. A checksum change stops the build until the patches are reviewed.
 
 ## Run
 
