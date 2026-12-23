@@ -83,7 +83,8 @@ pub enum PermissionMode {
     Auto,
     /// Read-only planning.
     Plan,
-    /// Nothing asks.
+    /// Nothing asks: the agent runs in its freest mode, and the thread approves what it still
+    /// asks permission for. Questions, plans and requests for input still reach the user.
     FullAccess,
 }
 
@@ -136,7 +137,7 @@ impl ModeChoice {
                     {"id":"read-only","name":"Read only"},
                     {"id":"workspace-write","name":"Workspace write"},
                     {"id":"agent","name":"Auto review"},
-                    {"id":"full-access","name":"Full access"}
+                    {"id":"agent-full-access","name":"Full access"}
                 ]}),
                 agent.label(),
             ),
@@ -183,6 +184,14 @@ pub struct PermissionRequest {
     pub reason: Option<String>,
     /// The agent says this call must not get a standing "approve for session" grant.
     pub no_standing_grant: bool,
+}
+
+impl PermissionRequest {
+    /// Whether it wants something only the user can give (an answer, a go-ahead for a plan, a
+    /// filled-in form) rather than leave to run a tool.
+    pub fn asks_the_user(&self) -> bool {
+        matches!(self.tool_name.as_str(), "AskUserQuestion" | "ExitPlanMode" | ELICITATION_TOOL)
+    }
 }
 
 /// The user's answer to a [`PermissionRequest`].

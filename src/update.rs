@@ -54,8 +54,9 @@ if [ "$branch" != "main" ]; then
 fi
 echo "+ git pull --ff-only $remote main"
 git pull --ff-only "$remote" main
-echo "+ ./install.sh"
-./install.sh
+# This runs in a window of the host, which offers the restart itself.
+echo "+ ./install.sh --no-restart"
+./install.sh --no-restart
 "#;
 
 /// The full git commit SHA this binary was built from, if built inside a git checkout.

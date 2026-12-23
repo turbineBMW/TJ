@@ -159,7 +159,7 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// The Antigravity mode a permission mode runs as. There is no "nothing asks" mode, so Full access
-/// runs as Auto and TJ approves whatever is still asked.
+/// runs as Auto and the thread approves whatever is still asked.
 pub fn mode_id(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Ask => "default",
@@ -213,7 +213,7 @@ fn mode_from_id(id: &str) -> Option<PermissionMode> {
         "read-only" | "default" => Some(PermissionMode::Ask),
         "workspace-write" | "accept-edits" => Some(PermissionMode::AcceptEdits),
         "agent" | "auto" => Some(PermissionMode::Auto),
-        "full-access" => Some(PermissionMode::FullAccess),
+        "agent-full-access" => Some(PermissionMode::FullAccess),
         "plan" => Some(PermissionMode::Plan),
         _ => None,
     }
@@ -256,7 +256,6 @@ struct State {
     queued: Vec<Op>,
     /// Questions the user hasn't answered: TJ's id -> the agent's request id and options.
     asked: HashMap<String, Asked>,
-    full_access: bool,
     /// The mode TJ last set, so the agent's own changes can be told apart.
     mode: Option<&'static str>,
     /// Which settings the agent offers through `session/set_config_option`.
@@ -340,10 +339,7 @@ impl AcpSession {
             child: Mutex::new(child),
             next_id: AtomicU64::new(1),
             pending: Mutex::default(),
-            state: Mutex::new(State {
-                full_access: options.agent != AgentKind::Codex && options.permission_mode == PermissionMode::FullAccess,
-                ..Default::default()
-            }),
+            state: Mutex::new(State { ..Default::default() }),
             tx,
             usage: (options.agent == AgentKind::Antigravity).then(|| (options.binary.clone(), options.cwd.clone())),
             usage_busy: AtomicBool::new(false),
@@ -572,7 +568,6 @@ impl Inner {
                 self.notify("session/cancel", json!({ "sessionId": session }))
             }
             Op::Mode(mode) => {
-                state.full_access = self.agent != AgentKind::Codex && mode == PermissionMode::FullAccess;
                 state.mode = Some(self.wire_mode(mode));
                 self.request(
                     "session/set_mode",
@@ -693,7 +688,7 @@ impl Inner {
                 PermissionMode::Ask | PermissionMode::Plan => "read-only",
                 PermissionMode::AcceptEdits => "workspace-write",
                 PermissionMode::Auto => "agent",
-                PermissionMode::FullAccess => "full-access",
+                PermissionMode::FullAccess => "agent-full-access",
             }
         } else {
             mode_id(mode)
@@ -708,7 +703,6 @@ impl Inner {
             return;
         }
         state.mode = Some(self.wire_mode(mode));
-        state.full_access = false;
         self.emit(AgentEvent::Started { version: None, permission_mode: Some(mode), commands: Vec::new() });
     }
 
@@ -752,13 +746,6 @@ impl Inner {
     fn ask(&self, rpc_id: Value, params: &Value, parser: &mut Parser) {
         let options: Vec<Value> = params["options"].as_array().cloned().unwrap_or_default();
         let call = &params["toolCall"];
-        let mut state = self.state.lock().unwrap();
-        if state.full_access
-            && let Some(option) = pick(&options, &["allow_once", "allow_always"])
-        {
-            let _ = self.reply(&rpc_id, json!({ "outcome": { "outcome": "selected", "optionId": option } }));
-            return;
-        }
         // The call's card shows first, so the question has something to point at.
         for event in parser.update(call) {
             self.emit(event);
@@ -775,12 +762,11 @@ impl Inner {
             reason: None,
             no_standing_grant: pick(&options, &["allow_always"]).is_none(),
         };
-        state.asked.insert(id, Asked { rpc_id, kind: AskedKind::Permission(options) });
+        self.state.lock().unwrap().asked.insert(id, Asked { rpc_id, kind: AskedKind::Permission(options) });
         self.emit(AgentEvent::PermissionRequested(request));
     }
 
     /// The agent (or an MCP server behind it) asks the user for input (`elicitation/create`).
-    /// Never auto-approved by Full access: the agent is asking the user directly.
     fn elicit(&self, rpc_id: Value, params: &Value) {
         let id = format!("acp-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let tool_use_id = params["toolCallId"].as_str().map(str::to_owned);
@@ -2065,7 +2051,7 @@ mod tests {
             .collect();
         assert_eq!(messages[1]["method"], "session/resume");
         assert_eq!(messages[1]["params"]["sessionId"], "saved");
-        assert_eq!(messages[2]["params"]["modeId"], "full-access");
+        assert_eq!(messages[2]["params"]["modeId"], "agent-full-access");
         assert_eq!(messages[3]["params"]["configId"], "model");
         assert_eq!(messages[3]["params"]["value"], "gpt-a");
         assert_eq!(messages[4]["params"]["configId"], "reasoning_effort");
@@ -2343,6 +2329,19 @@ mod tests {
         assert!(modes[2].description.contains("safe commands"));
         // What's shown before a session starts is the same list.
         assert_eq!(antigravity_modes(), modes);
+    }
+
+    /// As codex-acp 2.16.1 lists them. An id TJ doesn't know would drop its mode from the menu.
+    #[test]
+    fn every_codex_mode_is_offered() {
+        let modes = json!({"availableModes": [{"id":"read-only"}, {"id":"workspace-write"}, {"id":"agent"},
+            {"id":"agent-full-access"}]});
+        let offered: Vec<_> = mode_choices(&modes, "Codex").into_iter().map(|m| m.mode).collect();
+        let expected =
+            [PermissionMode::Ask, PermissionMode::AcceptEdits, PermissionMode::Auto, PermissionMode::FullAccess];
+        assert_eq!(offered, expected);
+        let before: Vec<_> = ModeChoice::defaults(AgentKind::Codex).into_iter().map(|m| m.mode).collect();
+        assert_eq!(before, expected);
     }
 
     #[test]

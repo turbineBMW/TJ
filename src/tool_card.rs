@@ -229,6 +229,13 @@ fn verdict(review: &Value, output: &str) -> Option<String> {
     })
 }
 
+/// Why a Guardian Review decided as it did.
+fn rationale<'a>(review: &'a Value, output: &'a str) -> Option<&'a str> {
+    // Saved threads from before structured review updates only have it in the text.
+    let text = review["rationale"].as_str().or_else(|| Some(output.split_once("\nRationale: ")?.1))?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
 /// The header's one line: Bash's own description of its command, a path relative to the
 /// project, and the line range for Read. Falls back to `summary`.
 pub fn header_summary(name: &str, input: &Value, summary: &str, project: &Path) -> String {
@@ -680,8 +687,12 @@ where
     } else {
         tool_body(&card, &look, mono.clone(), theme.font_family.clone())
     };
+    let why = (card.name == "Guardian Review")
+        .then(|| rationale(&card.input["review"], card.output.unwrap_or_default()))
+        .flatten()
+        .map(clean);
     // The border's corners are round, so the parts that touch them are too.
-    let header_ends = card.now.is_none() && body.is_none();
+    let header_ends = card.now.is_none() && why.is_none() && body.is_none();
 
     v_flex()
         .rounded_md()
@@ -701,6 +712,21 @@ where
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(format!("↳ {now}")),
+            )
+        })
+        // A review's reasoning is what there is to read, so it shows without opening the card.
+        .when_some(why, |el, why| {
+            el.child(
+                div()
+                    .id(SharedString::from(format!("tool-why-{}", card.ix)))
+                    .test_support()
+                    .px_3()
+                    .pb_1p5()
+                    .bg(look.header_bg)
+                    .when(body.is_none(), |el| el.rounded_b(INNER_RADIUS))
+                    .text_sm()
+                    .text_color(look.subtle)
+                    .child(why),
             )
         })
         .when_some(body, |el, body| {
@@ -799,7 +825,9 @@ fn tool_body(card: &Card, look: &Look, mono: SharedString, sans: SharedString) -
                 parts.push(output_block(cwd.into(), look.dim));
             }
             if let Some(out) = output {
-                parts.push(output_block(out, look.text));
+                // The rationale already shows above.
+                let facts = out.split_once("\nRationale: ").map_or(out.as_str(), |(facts, _)| facts);
+                parts.push(output_block(facts.to_owned(), look.text));
             } else {
                 parts
                     .push(output_block(arguments(&input["action"]).unwrap_or_else(|| card.summary.clone()), look.text));
@@ -1188,6 +1216,10 @@ mod tests {
         assert_eq!(header_summary("Grep", &json!({"pattern":""}), "", project), "Query unavailable");
         assert_eq!(super::verdict(&json!({}), "Status: Denied\nAction: exec git push"), Some("Denied".into()));
         assert_eq!(super::verdict(&json!({}), "Action: echo Approved"), None);
+        assert_eq!(super::rationale(&json!({"rationale":"Read only."}), ""), Some("Read only."));
+        let saved = "Status: Approved\nRisk: low\nRationale: Two\nlines.";
+        assert_eq!(super::rationale(&json!({}), saved), Some("Two\nlines."));
+        assert_eq!(super::rationale(&json!({"rationale":" "}), saved), None);
     }
 
     #[test]
