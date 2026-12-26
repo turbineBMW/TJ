@@ -43,6 +43,9 @@
 //! The single `state.json` of earlier versions is merged into this layout at start and then
 //! renamed to `state.json.migrated-<unix time>`; it is never deleted.
 //!
+//! Token use by day (`usage-history/<host name>.json`, [`crate::usage_history`]) comes from this
+//! machine's session logs, so it's this machine's own too.
+//!
 //! Transcripts (`threads/`) and notes (`notes/<project id>.json`, reloaded when they change:
 //! [`crate::notes::NotesStore`]) are already one file per id. A notes file's `.lock` beside it
 //! is this machine's, as are TJ's `*.tmp` files mid-write: a Syncthing `.stignore` can leave
@@ -109,6 +112,10 @@ impl Paths {
     /// The accounts' last usage and the models' context windows.
     pub fn usage_file(&self) -> PathBuf {
         self.data_dir.join("usage.json")
+    }
+    /// This machine's token use by day, read from its agents' session logs.
+    pub fn usage_history_file(&self) -> PathBuf {
+        self.data_dir.join("usage-history").join(format!("{}.json", machine_name()))
     }
     pub fn transcript(&self, thread_id: &str) -> PathBuf {
         self.data_dir.join("threads").join(format!("{thread_id}.jsonl"))
@@ -303,6 +310,10 @@ pub struct ThreadMeta {
     pub session_id: Option<String>,
     #[serde(default)]
     pub session_account: Option<String>,
+    /// The message in `session_id` to go on from, in a session of its own (a rewind or a fork).
+    /// Gone once that session exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<String>,
     /// The thread's own account, overriding the project's (a temporary switch).
     #[serde(default)]
     pub account: Option<String>,
@@ -439,6 +450,8 @@ pub enum TabState {
     GitHub,
     /// The project's notes.
     Notes,
+    /// Every project's and account's token use by day.
+    Usage,
     /// A kind of tab this build doesn't know, saved by an older or newer one; left out when the
     /// layout is restored, so one stray tab can't make the whole state file unreadable.
     #[serde(other)]
@@ -553,6 +566,9 @@ pub struct State {
     /// Shell commands are local to this machine, never imported from synced project files.
     #[serde(skip)]
     pub commands: BTreeMap<String, crate::delivery::Commands>,
+    /// The pull requests threads watch, by thread. Local too, so only one machine acts on them.
+    #[serde(skip)]
+    pub watches: BTreeMap<String, crate::watch::Watch>,
     /// Projects whose folder isn't on this machine (another machine's, or on a drive not
     /// mounted): kept with their threads, their files left as they are, but not in the sidebar
     /// until the folder turns up ([`State::show_found`]).
@@ -612,6 +628,8 @@ struct LocalFile {
     councils: BTreeMap<String, Vec<crate::helper::Choice>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     commands: BTreeMap<String, crate::delivery::Commands>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    watches: BTreeMap<String, crate::watch::Watch>,
     /// Each project's tabs, by project id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     areas: BTreeMap<String, AreaLayout>,
@@ -914,6 +932,7 @@ impl State {
                 agent_models: legacy.agent_models,
                 councils: legacy.councils,
                 commands: BTreeMap::new(),
+                watches: BTreeMap::new(),
                 areas: BTreeMap::new(),
             };
         }
@@ -945,6 +964,7 @@ impl State {
         self.agent_models = local.agent_models;
         self.councils = local.councils;
         self.commands = local.commands;
+        self.watches = local.watches;
     }
 
     /// Hide the projects whose folder isn't on this machine. Done at start, not while TJ runs:
@@ -1148,6 +1168,7 @@ impl State {
             agent_models: self.agent_models.clone(),
             councils: self.councils.clone(),
             commands: self.commands.clone(),
+            watches: self.watches.clone(),
             areas: all().filter_map(|p| Some((p.id.clone(), p.area_layout()?))).collect(),
         }
     }
@@ -1227,6 +1248,7 @@ impl State {
                 updated_at: now,
                 session_id: None,
                 session_account: None,
+                resume_at: None,
                 account: None,
                 mode: None,
                 model: None,
@@ -1342,6 +1364,26 @@ pub enum Record {
     SummaryTime {
         at: i64,
     },
+    /// The agent went to work: on the next record's message, or by itself. `id` names the turn's
+    /// file snapshots (see [`crate::rewind`]).
+    TurnStart {
+        id: String,
+    },
+    /// The agent stopped working. `point` is where its session stood then, if it can be told.
+    TurnEnd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<crate::rewind::Point>,
+    },
+    /// The conversation went back to before message `prompt` (counted from 0); what was said
+    /// from there on stays in the file but isn't part of it anymore. Also begins a fork.
+    Rewound {
+        prompt: usize,
+        /// The agent's session couldn't go back, so a new one is told about the conversation.
+        told: bool,
+        /// What the thread has cost, the part left out included.
+        cost_usd: f64,
+        note: String,
+    },
 }
 
 /// Appends records to a transcript file.
@@ -1366,10 +1408,12 @@ impl TranscriptWriter {
     }
 }
 
-/// Read a transcript; lines that don't parse (a newer TJ, or a torn last line) are skipped.
+/// Read a transcript, without what was rewound; lines that don't parse (a newer TJ, or a torn
+/// last line) are skipped.
 pub fn read_transcript(path: &Path) -> Vec<Record> {
     let Ok(file) = fs::File::open(path) else { return Vec::new() };
-    BufReader::new(file).lines().map_while(Result::ok).filter_map(|line| serde_json::from_str(&line).ok()).collect()
+    let lines = BufReader::new(file).lines().map_while(Result::ok);
+    crate::rewind::effective(lines.filter_map(|line| serde_json::from_str(&line).ok()).collect())
 }
 
 #[cfg(test)]
@@ -1539,6 +1583,7 @@ mod tests {
             updated_at,
             session_id: None,
             session_account: None,
+            resume_at: None,
             account: None,
             mode: None,
             model: None,

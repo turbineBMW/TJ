@@ -187,6 +187,11 @@ impl SummaryCard {
         self.at
     }
 
+    /// The text of each item, first to last.
+    pub fn views(&self) -> impl Iterator<Item = &Entity<TextViewState>> {
+        self.items.iter().map(|(_, view)| view)
+    }
+
     /// Show these items, reusing the text views already made (the card is filled while the
     /// reply streams in).
     pub fn sync(&mut self, items: Vec<Item>, cx: &mut App) {

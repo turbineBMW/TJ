@@ -513,7 +513,7 @@ impl Inner {
         state.config = catalog.config.clone();
         state.default_model = catalog.current_model.clone();
         state.model = catalog.current_model.clone();
-        state.default_effort = catalog.current_effort.clone();
+        state.default_effort = catalog.current_effort;
         let mut ops = Vec::new();
         if needs_mode && self.agent != AgentKind::Codex {
             ops.push(Op::Mode(options.permission_mode));

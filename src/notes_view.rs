@@ -492,7 +492,7 @@ impl NotesView {
         let Some((id, book)) = self.picked_orphan(cx) else { return };
         let this = cx.entity().downgrade();
         let count = book.notes.len();
-        let name = book.project_name.clone();
+        let name = book.project_name;
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (this, id) = (this.clone(), id.clone());
             alert
@@ -967,11 +967,8 @@ impl NotesView {
                         div()
                             .text_sm()
                             .child(
-                                TextView::markdown(
-                                    SharedString::from(format!("note-body-{number}")),
-                                    note.body.clone(),
-                                )
-                                .selectable(true),
+                                TextView::markdown(SharedString::from(format!("note-body-{number}")), note.body)
+                                    .selectable(true),
                             )
                             .into_any_element()
                     }),
@@ -1164,7 +1161,7 @@ impl NotesView {
                                 .label("Delete…")
                                 .tooltip("Delete")
                                 .on_click(cx.listener({
-                                    let id = row_id.clone();
+                                    let id = row_id;
                                     move |this, _, window, cx| {
                                         this.cleanup_selected = Some(id.clone());
                                         this.confirm_delete_orphan(window, cx)

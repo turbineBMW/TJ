@@ -1759,7 +1759,7 @@ impl GitHubView {
         };
         let (number, sha) = (detail.pr.number, detail.head_sha.clone());
         if let Some(to) = compose.reply_to {
-            let text = draft.body.clone();
+            let text = draft.body;
             self.run(
                 "Replying…",
                 move || github::reply(&token, &remote, number, to, &text),
@@ -3266,7 +3266,7 @@ impl GitHubView {
         let open = matches!(detail.pr.state, PrState::Open | PrState::Draft);
         // Last, so it comes after any comment on the same line.
         let review_anchor = if open { self.review_anchor(detail, cx) } else { None };
-        if let Some(anchor) = review_anchor.clone() {
+        if let Some(anchor) = review_anchor {
             notes.push((anchor, Note::Review));
         }
         let annotations: Vec<DiffAnnotation> = notes.iter().map(|(a, _)| a.clone()).collect();
@@ -3669,7 +3669,7 @@ impl GitHubView {
                     return;
                 }
                 let (wheel, press) = (unpin.clone(), unpin.clone());
-                let (b1, b2) = (input_bounds.clone(), input_bounds.clone());
+                let (b1, b2) = (input_bounds.clone(), input_bounds);
                 window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture && b1.get().contains(&event.position) {
                         wheel.update(cx, |v, cx| {

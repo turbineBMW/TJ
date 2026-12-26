@@ -224,6 +224,31 @@ pub fn desktop(detach: bool) -> bool {
     socket.send_to(display.as_bytes(), dir.join("desktop.sock")).is_ok()
 }
 
+/// Whether this process is the host service.
+pub fn is_host() -> bool {
+    PAIRING.lock().unwrap().is_some()
+}
+
+/// Start the host service again with `binary`, then open its window. systemd runs this as a unit
+/// of its own: anything the host starts itself ends with it, and a new TJ started before the
+/// host is gone would only ask the old one for a window.
+fn host_restart(binary: &std::path::Path, display: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("systemd-run");
+    command.args(["--user", "--collect", "--quiet"]);
+    if !display.is_empty() {
+        command.arg(format!("--setenv=WAYLAND_DISPLAY={display}"));
+    }
+    command.args(["sh", "-c", "systemctl --user restart tj-host.service && exec \"$0\""]).arg(binary);
+    command
+}
+
+/// Have systemd restart the host this process is, and show its window again.
+pub fn restart_host(binary: &std::path::Path) -> Result<()> {
+    let status = host_restart(binary, &std::env::var("WAYLAND_DISPLAY").unwrap_or_default()).status()?;
+    ensure!(status.success(), "systemd-run failed ({status})");
+    Ok(())
+}
+
 /// Plain `tj` from the installed binary: start the host service when it isn't running, then ask
 /// it for a window, so the session stays reachable from the phone after the window closes.
 /// Installs the user unit the first time. Returns false to run standalone instead: for other
@@ -617,6 +642,15 @@ mod tests {
         for helper in ["host", "notes-mcp", "pair", "revoke", "detach"] {
             assert!(!super::standalone_args(format!("tj\0{helper}\0").as_bytes()), "{helper}");
         }
+    }
+    #[test]
+    fn the_host_is_restarted_from_outside_its_service() {
+        let command = super::host_restart(std::path::Path::new("/home/u/my bin/tj"), "wayland-1");
+        let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(command.get_program(), "systemd-run");
+        assert_eq!(args[3..6], ["--setenv=WAYLAND_DISPLAY=wayland-1", "sh", "-c"]);
+        assert!(args[6].starts_with("systemctl --user restart tj-host.service"));
+        assert_eq!(args[7], "/home/u/my bin/tj", "its path is an argument, not part of the script");
     }
     #[test]
     fn this_process_is_not_another_standalone_window() {

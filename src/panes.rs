@@ -21,6 +21,7 @@ use crate::notes_view::NotesView;
 use crate::store::{AreaLayout, SplitDirection, SplitLayout, TabState};
 use crate::terminal::{SelectionForAgent, TerminalExited, TerminalView};
 use crate::thread::{Status, ThreadView};
+use crate::usage_view::UsageView;
 
 pub const CONTEXT: &str = "Panes";
 const MIN_RATIO: f32 = 0.15;
@@ -149,6 +150,8 @@ pub enum View {
     Review(Entity<ReviewView>),
     GitHub(Entity<GitHubView>),
     Notes(Entity<NotesView>),
+    /// Every project's usage; the same view in each project's tabs.
+    Usage(Entity<UsageView>),
 }
 
 impl View {
@@ -159,6 +162,7 @@ impl View {
             View::Review(review) => review.entity_id(),
             View::GitHub(github) => github.entity_id(),
             View::Notes(notes) => notes.entity_id(),
+            View::Usage(usage) => usage.entity_id(),
         }
     }
 
@@ -171,6 +175,7 @@ impl View {
             View::Review(_) => TabState::Review,
             View::GitHub(_) => TabState::GitHub,
             View::Notes(_) => TabState::Notes,
+            View::Usage(_) => TabState::Usage,
         }
     }
 
@@ -421,6 +426,7 @@ struct Placed {
     review: bool,
     github: bool,
     notes: bool,
+    usage: bool,
 }
 
 /// Something the workspace acts on.
@@ -569,6 +575,9 @@ impl Panes {
                     TabState::Review => once(&mut placed.review).then(|| View::Review(self.review.clone())),
                     TabState::GitHub => once(&mut placed.github).then(|| View::GitHub(self.github.clone())),
                     TabState::Notes => once(&mut placed.notes).then(|| View::Notes(self.notes.clone())),
+                    TabState::Usage => {
+                        once(&mut placed.usage).then(|| crate::usage_view::shared(cx)).flatten().map(View::Usage)
+                    }
                     TabState::Unknown => None,
                 }?;
                 Some(self.leaf(view))
@@ -700,6 +709,9 @@ impl Panes {
                 Some(View::Notes(_)) => {
                     Some(Icon::new(IconName::StickyNote).small().text_color(muted).into_any_element())
                 }
+                Some(View::Usage(_)) => {
+                    Some(Icon::new(IconName::ChartColumn).small().text_color(muted).into_any_element())
+                }
                 None => None,
             };
             let (activate, close) = (this.clone(), this.clone());
@@ -825,6 +837,7 @@ impl Panes {
             }
             Some(View::GitHub(github)) => github.update(cx, |g, cx| g.shown(window, cx)),
             Some(View::Notes(notes)) => notes.update(cx, |n, cx| n.shown(window, cx)),
+            Some(View::Usage(usage)) => usage.update(cx, |u, cx| u.shown(window, cx)),
             Some(View::Review(review)) => review.update(cx, |r, cx| r.focus(window, cx)),
             None => self.focus.focus(window, cx),
         }
@@ -894,6 +907,18 @@ impl Panes {
         match self.find(|v| matches!(v, View::Notes(_))) {
             Some(at) => self.activate_at(at, window, cx),
             None => self.push_tab(View::Notes(self.notes.clone()), window, cx),
+        }
+    }
+
+    /// Show the usage history, opening it in a new tab if needed.
+    pub fn show_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.find(|v| matches!(v, View::Usage(_))) {
+            Some(at) => self.activate_at(at, window, cx),
+            None => {
+                if let Some(usage) = crate::usage_view::shared(cx) {
+                    self.push_tab(View::Usage(usage), window, cx);
+                }
+            }
         }
     }
 
@@ -1234,7 +1259,6 @@ impl Panes {
                     .size_full()
                     .relative()
                     .on_drag_move(cx.listener({
-                        let path = path.clone();
                         move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
                             if event.drag(cx).path != path {
                                 return;
@@ -1323,6 +1347,7 @@ impl Panes {
             View::Review(review) => review.clone().into_any_element(),
             View::GitHub(github) => github.clone().into_any_element(),
             View::Notes(notes) => notes.clone().into_any_element(),
+            View::Usage(usage) => usage.clone().into_any_element(),
         };
         // A terminal's own background fills its whole pane, grip bar and all, so no strip of
         // the content's background shows round it. Other views paint the content's background.
@@ -1462,6 +1487,7 @@ fn view_label(view: &View, cx: &App) -> (String, Option<Hsla>) {
         View::Review(review) => (review.read(cx).title(cx), None),
         View::GitHub(github) => (github.read(cx).title(cx), None),
         View::Notes(notes) => (notes.read(cx).title(cx), None),
+        View::Usage(usage) => (usage.read(cx).title(), None),
     }
 }
 

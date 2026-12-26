@@ -292,6 +292,9 @@ pub enum AgentEvent {
         session_id: String,
         model: Option<String>,
     },
+    /// The message the agent just finished saying, by its id in the session. It's where the
+    /// session can be taken back to; not kept in transcripts.
+    MessageId(String),
     /// The model that answered (it changes when the model is switched mid-session).
     ModelInUse(String),
     /// The models this session offers, for the thread's model menu (agents that list them
@@ -423,6 +426,11 @@ pub enum AgentEvent {
     },
     /// Something went wrong that the user should see; the session may continue.
     Error(String),
+    /// The answer to a side question ([`AgentSession::ask_on_the_side`]), or why there's none.
+    SideAnswer {
+        id: String,
+        answer: Result<String, String>,
+    },
     /// The process ended. `stderr` holds its last lines.
     Exited {
         code: Option<i32>,
@@ -534,6 +542,11 @@ pub trait AgentSession {
     fn set_model(&self, model: Option<&str>) -> anyhow::Result<()>;
     /// Change effort for the rest of the session; `None` goes back to the model's default.
     fn set_effort(&self, effort: Option<&str>) -> anyhow::Result<()>;
+    /// Ask something about the conversation without adding to it, even during a turn. Returns the
+    /// id its [`AgentEvent::SideAnswer`] will have.
+    fn ask_on_the_side(&self, _question: &str) -> anyhow::Result<String> {
+        anyhow::bail!("Side questions work with Claude only.")
+    }
     /// Ask again for the account's usage limits; they arrive as [`AgentEvent::Usage`].
     fn request_usage(&self) -> anyhow::Result<()> {
         Ok(())
@@ -566,6 +579,7 @@ pub enum ScriptedCall {
     SetPermissionMode(PermissionMode),
     SetModel(Option<String>),
     SetEffort(Option<String>),
+    Side(String),
 }
 
 impl ScriptedAgent {
@@ -627,5 +641,10 @@ impl AgentSession for ScriptedAgent {
     }
     fn set_effort(&self, effort: Option<&str>) -> anyhow::Result<()> {
         self.record(ScriptedCall::SetEffort(effort.map(str::to_owned)))
+    }
+    fn ask_on_the_side(&self, question: &str) -> anyhow::Result<String> {
+        self.record(ScriptedCall::Side(question.to_string()))?;
+        let asked = self.log.lock().unwrap().iter().filter(|c| matches!(c, ScriptedCall::Side(_))).count();
+        Ok(format!("side-{asked}"))
     }
 }

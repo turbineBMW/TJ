@@ -521,6 +521,23 @@ pub fn pull_request_summary(token: &str, remote: &Remote, number: u64) -> anyhow
     Ok(parse_pull_request(&serde_json::from_str(&out)?))
 }
 
+/// The open pull request for `branch` of the repository itself.
+pub fn pull_request_of(token: &str, remote: &Remote, branch: &str) -> anyhow::Result<Option<u64>> {
+    let slug = remote.slug();
+    let args = ["pr", "list", "-R", &slug, "--head", branch, "--state", "open", "-L", "1", "--json", "number"];
+    let found: Value = serde_json::from_str(&run_gh(Some(token), &args, None)?)?;
+    Ok(found[0]["number"].as_u64())
+}
+
+const WATCH_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,state,isCrossRepository,reviewDecision,statusCheckRollup,additions,deletions,changedFiles,comments,labels,updatedAt,url,mergeable,reviews,headRefOid";
+
+/// What a watched pull request says now, and its line comments, as GitHub gives them.
+pub fn watched_pull_request(token: &str, remote: &Remote, number: u64) -> anyhow::Result<(Value, Value)> {
+    let (slug, n) = (remote.slug(), number.to_string());
+    let out = run_gh(Some(token), &["pr", "view", &n, "-R", &slug, "--json", WATCH_FIELDS], None)?;
+    Ok((serde_json::from_str(&out)?, api_pages(token, &format!("repos/{slug}/pulls/{number}/comments"))?))
+}
+
 /// One pull request by its web address, on whichever repository it is. `gh`'s active account
 /// is tried first, then each other account, so a private repository one of them can see works.
 pub fn pull_request_at(url: &str) -> anyhow::Result<PullRequest> {
@@ -1839,7 +1856,7 @@ mod tests {
         let all = RepoInfo { allow_squash: true, allow_merge: true, allow_rebase: true, ..Default::default() };
         assert_eq!(MergeMethod::initial(None, &all), MergeMethod::Squash, "nothing picked yet: the first allowed");
         assert_eq!(MergeMethod::initial(Some(MergeMethod::Merge), &all), MergeMethod::Merge);
-        let no_merge = RepoInfo { allow_merge: false, ..all.clone() };
+        let no_merge = RepoInfo { allow_merge: false, ..all };
         assert_eq!(MergeMethod::initial(Some(MergeMethod::Merge), &no_merge), MergeMethod::Squash);
         let rebase_only = RepoInfo { allow_rebase: true, ..Default::default() };
         assert_eq!(MergeMethod::initial(Some(MergeMethod::Merge), &rebase_only), MergeMethod::Rebase);

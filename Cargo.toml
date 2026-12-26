@@ -10,13 +10,15 @@ axum = "0.8.9"
 tokio = { version = "1", features = ["rt","net","sync","time"] }
 sha2 = "0.10"
 base64 = "0.22"
-# Already built for gpui (same features); TJ uses it for local dates in the thread history.
-chrono = "0.4"
+# Already built for gpui; TJ uses it for local dates in the thread and usage histories.
+chrono = { version = "0.4", features = ["serde"] }
 gpui-kit = { version = "0.11.0", features = ["tree-sitter-languages"] }
 # Already built for gpui (same features); TJ uses it to scale down large attached images.
 image = "0.25"
 # Already built for gpui (same features); TJ uses it to turn GitHub soft breaks into hard breaks.
 markdown = { version = "1", features = ["serde"] }
+# Already built for gpui; TJ uses it to skim session logs for the lines with token counts.
+memchr = "2"
 # Both already built for alacritty_terminal and image: the PTY wrapper's poll types, and
 # zlib for compressed kitty images.
 miniz_oxide = "0.8"

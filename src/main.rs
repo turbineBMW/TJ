@@ -41,9 +41,13 @@ mod power_profile;
 mod project_image;
 mod prs_view;
 mod remote;
+mod rewind;
 mod sample;
+mod search;
+mod search_view;
 mod settings;
 mod settings_view;
+mod side_question;
 mod spawn_trace;
 mod store;
 mod summary;
@@ -54,8 +58,12 @@ mod tool_card;
 mod tracked;
 mod update;
 mod usage;
+mod usage_history;
+mod usage_view;
+mod watch;
 mod working;
 mod workspace;
+mod worktree;
 
 use std::path::PathBuf;
 
@@ -85,6 +93,8 @@ struct Args {
     github: bool,
     /// Open the project's notes.
     notes: bool,
+    /// Open the usage history.
+    usage: bool,
 }
 
 impl Args {
@@ -101,6 +111,7 @@ impl Args {
             review: args.iter().any(|a| a == "--review"),
             github: args.iter().any(|a| a == "--github"),
             notes: args.iter().any(|a| a == "--notes"),
+            usage: args.iter().any(|a| a == "--usage"),
         }
     }
 
@@ -132,6 +143,7 @@ impl Args {
             review: self.review,
             github: self.github,
             notes: self.notes,
+            usage: self.usage,
         }
     }
 }

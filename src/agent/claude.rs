@@ -77,6 +77,9 @@ pub struct SessionOptions {
     pub permission_mode: PermissionMode,
     /// Continue an earlier conversation.
     pub resume: Option<String>,
+    /// Go on from this message of `resume` instead of its end, in a new session; the one resumed
+    /// stays as it is.
+    pub resume_at: Option<String>,
     /// Also ask for an 80/20 summary at the end of finished work (`summary::INSTRUCTIONS`).
     pub eighty_twenty: bool,
     /// Give the session TJ's notes server (`tj notes-mcp`), run by this binary, and tell
@@ -142,6 +145,9 @@ impl SessionOptions {
         }
         if let Some(session) = &self.resume {
             args.extend(["--resume".into(), session.clone()]);
+            if let Some(message) = &self.resume_at {
+                args.extend(["--resume-session-at".into(), message.clone(), "--fork-session".into()]);
+            }
         }
         args
     }
@@ -257,14 +263,16 @@ impl ClaudeSession {
     }
 
     /// Send a control request. Its id starts with `tj-` and the `subtype` names it.
-    fn control(&self, subtype: &str, mut fields: Value) -> anyhow::Result<()> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    fn control(&self, subtype: &str, fields: Value) -> anyhow::Result<()> {
+        self.request(subtype, fields).map(drop)
+    }
+
+    /// The same, for a caller that needs the id its response will carry.
+    fn request(&self, subtype: &str, mut fields: Value) -> anyhow::Result<String> {
+        let id = format!("tj-{subtype}-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         fields["subtype"] = json!(subtype);
-        self.write(&json!({
-            "type": "control_request",
-            "request_id": format!("tj-{subtype}-{id}"),
-            "request": fields,
-        }))
+        self.write(&json!({ "type": "control_request", "request_id": id, "request": fields }))?;
+        Ok(id)
     }
 }
 
@@ -328,6 +336,10 @@ impl AgentSession for ClaudeSession {
     /// Effort is a flag-tier setting; `null` returns to the model's default effort.
     fn set_effort(&self, effort: Option<&str>) -> anyhow::Result<()> {
         self.control("apply_flag_settings", json!({ "settings": { "effortLevel": effort } }))
+    }
+
+    fn ask_on_the_side(&self, question: &str) -> anyhow::Result<String> {
+        self.request("side_question", json!({ "question": question }))
     }
 
     fn request_usage(&self) -> anyhow::Result<()> {
@@ -745,7 +757,18 @@ impl Parser {
             return Vec::new();
         }
         match serde_json::from_str::<Value>(line) {
-            Ok(message) => self.parse(&message),
+            Ok(message) => {
+                let mut events = self.parse(&message);
+                // The main conversation's own messages, not a subagent's or a local command's.
+                if message["type"] == "assistant"
+                    && message["parent_tool_use_id"].is_null()
+                    && !matches!(events.as_slice(), [AgentEvent::CommandOutput { .. }])
+                    && let Some(id) = message["uuid"].as_str()
+                {
+                    events.push(AgentEvent::MessageId(id.to_owned()));
+                }
+                events
+            }
             Err(_) => Vec::new(),
         }
     }
@@ -1018,6 +1041,13 @@ impl Parser {
             Some("control_response") => {
                 let response = &m["response"];
                 let request_id = str_at(response, "request_id").unwrap_or_default();
+                if request_id.starts_with("tj-side_question-") {
+                    let answer = match str_at(&response["response"], "response") {
+                        Some(answer) if !answer.trim().is_empty() => Ok(answer),
+                        _ => Err(str_at(response, "error").unwrap_or_else(|| "Claude gave no answer.".into())),
+                    };
+                    return vec![AgentEvent::SideAnswer { id: request_id, answer }];
+                }
                 if response["subtype"] == "error" {
                     let error = str_at(response, "error").unwrap_or_default();
                     return vec![AgentEvent::Error(format!("{request_id}: {error}"))];
@@ -2108,6 +2138,82 @@ echo done >> calls
     }
 
     #[test]
+    fn a_side_answer_or_its_failure_keeps_its_id() {
+        let mut parser = Parser::default();
+        // As 2.1.353 answers.
+        let answer = r#"{"type":"control_response","response":{"subtype":"success","request_id":"tj-side_question-4","response":{"response":"Two words.","synthetic":false}}}"#;
+        let id = "tj-side_question-4".to_string();
+        assert_eq!(
+            parser.parse_line(answer),
+            [AgentEvent::SideAnswer { id: id.clone(), answer: Ok("Two words.".into()) }]
+        );
+        let error = r#"{"type":"control_response","response":{"subtype":"error","request_id":"tj-side_question-4","error":"Unknown request"}}"#;
+        assert_eq!(parser.parse_line(error), [AgentEvent::SideAnswer { id, answer: Err("Unknown request".into()) }]);
+    }
+
+    /// Runs `claude` on Haiku: a side question during a turn, and one to a resumed session.
+    #[test]
+    #[ignore]
+    fn live_side_questions_are_answered_during_a_turn_and_after_a_resume() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = SessionOptions {
+            cwd: dir.path().into(),
+            model: Some("haiku".into()),
+            permission_mode: PermissionMode::FullAccess,
+            ..Default::default()
+        };
+        let wait = |events: &smol::channel::Receiver<AgentEvent>, done: &dyn Fn(&AgentEvent) -> bool| {
+            let mut seen = Vec::new();
+            smol::block_on(smol::future::or(
+                async {
+                    while let Ok(event) = events.recv().await {
+                        seen.push(event);
+                        if done(seen.last().unwrap()) {
+                            return;
+                        }
+                    }
+                },
+                async {
+                    smol::Timer::after(Duration::from_secs(50)).await;
+                },
+            ));
+            assert!(seen.last().is_some_and(done), "{seen:?}");
+            seen
+        };
+        let side = |e: &AgentEvent| matches!(e, AgentEvent::SideAnswer { .. });
+        let (session, events) = ClaudeSession::spawn(&options).unwrap();
+        session
+            .send_prompt("The code word is walrus. Run `sleep 12` with the Bash tool, then reply with only: done")
+            .unwrap();
+        wait(&events, &|e| matches!(e, AgentEvent::ToolStarted { .. }));
+        session.ask_on_the_side("What is the code word? One word.").unwrap();
+        let seen = wait(&events, &side);
+        assert!(!seen.iter().any(|e| matches!(e, AgentEvent::TurnFinished { .. })), "answered during the turn");
+        assert!(
+            matches!(seen.last(), Some(AgentEvent::SideAnswer { answer: Ok(a), .. }) if a.to_lowercase().contains("walrus"))
+        );
+        wait(&events, &|e| matches!(e, AgentEvent::TurnFinished { .. }));
+        let log = std::fs::read_dir(crate::store::home_dir().join(".claude/projects")).unwrap();
+        let name = dir.path().file_name().unwrap().to_string_lossy().trim_start_matches('.').to_string();
+        let folder = log.flatten().find(|e| e.file_name().to_string_lossy().ends_with(&name)).unwrap().path();
+        let file = std::fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .find(|f| f.path().extension().is_some_and(|x| x == "jsonl"))
+            .unwrap();
+        options.resume = Some(file.path().file_stem().unwrap().to_string_lossy().into_owned());
+        drop(session);
+        let (session, events) = ClaudeSession::spawn(&options).unwrap();
+        session.ask_on_the_side("What is the code word? One word.").unwrap();
+        let seen = wait(&events, &side);
+        assert!(
+            matches!(seen.last(), Some(AgentEvent::SideAnswer { answer: Ok(a), .. }) if a.to_lowercase().contains("walrus")),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
     fn a_queued_message_is_reported_when_taken_in_or_let_go() {
         let mut parser = Parser::default();
         // As 2.1.332 echoes a message from stdin (with --replay-user-messages) when the model reads it.
@@ -2316,6 +2422,57 @@ echo done >> calls
             }
         }
         assert!(reply.to_lowercase().contains("red"), "{reply}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rewind: a session goes on from an earlier message, even one stopped half way.
+    #[test]
+    #[ignore = "runs the real claude CLI (uses a little Haiku)"]
+    fn live_a_session_goes_on_from_an_earlier_message() {
+        let dir = std::env::temp_dir().join(format!("tj-live-rewind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut options = SessionOptions { cwd: dir.clone(), model: Some("haiku".into()), ..Default::default() };
+        let (first, events) = ClaudeSession::spawn(&options).unwrap();
+        // The turn's last message: where TJ takes the session back to.
+        let turn = |events: &smol::channel::Receiver<AgentEvent>| {
+            let (mut session, mut message, mut reply) = (None, None, String::new());
+            loop {
+                match events.recv_blocking().expect("claude exited") {
+                    AgentEvent::SessionInfo { session_id, .. } => session = Some(session_id),
+                    AgentEvent::MessageId(id) => message = Some(id),
+                    AgentEvent::TextDelta(text) => reply.push_str(&text),
+                    AgentEvent::TurnFinished { .. } => return (session, message, reply),
+                    _ => {}
+                }
+            }
+        };
+        first.send_prompt("The word is tangerine. Reply with just OK.").unwrap();
+        let (session, point, _) = turn(&events);
+        first.send_prompt("The word is now walnut instead. Reply with just OK.").unwrap();
+        turn(&events);
+        // Stopped during a tool call, so its last message is a call without a result.
+        first.send_prompt("Run `sleep 30` with the Bash tool, in the foreground.").unwrap();
+        loop {
+            match events.recv_blocking().unwrap() {
+                AgentEvent::PermissionRequested(_) | AgentEvent::ToolStarted { .. } => break,
+                _ => {}
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        first.interrupt().unwrap();
+        let (_, stopped, _) = turn(&events);
+        drop(first);
+
+        options.resume = session.clone();
+        assert!(session.is_some());
+        for (at, word) in [(point, "tangerine"), (stopped, "walnut")] {
+            options.resume_at = Some(at.expect("a message id"));
+            let (again, events) = ClaudeSession::spawn(&options).unwrap();
+            again.send_prompt("What is the word? Reply with just the word, using no tools.").unwrap();
+            let (forked, _, reply) = turn(&events);
+            assert!(reply.to_lowercase().contains(word), "{reply}");
+            assert_ne!(forked, session, "the session it came from is left as it was");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

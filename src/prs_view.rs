@@ -412,7 +412,7 @@ impl PrsView {
 
     fn copy_link(&mut self, cx: &mut Context<Self>) {
         if let Some(pr) = self.current(cx) {
-            cx.write_to_clipboard(ClipboardItem::new_string(pr.url.clone()));
+            cx.write_to_clipboard(ClipboardItem::new_string(pr.url));
             self.flash = Some((true, "Link copied".into()));
             cx.notify();
         }

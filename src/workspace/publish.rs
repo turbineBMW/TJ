@@ -28,12 +28,31 @@ pub(super) enum Page {
 }
 
 impl Workspace {
-    fn commands(&self, id: &str) -> Commands {
-        self.state
-            .commands
-            .get(id)
+    /// The project's commands. A linked worktree without its own uses its main checkout's, and the
+    /// worktree commands are always the repository's.
+    pub(super) fn commands(&self, id: &str) -> Commands {
+        let own = self.state.commands.get(id);
+        let main = self.main_checkout_id(id).and_then(|main| self.state.commands.get(&main));
+        let mut commands = own
+            .or(main)
             .cloned()
-            .unwrap_or_else(|| self.state.project(id).map(|p| Commands::suggested(&p.path)).unwrap_or_default())
+            .unwrap_or_else(|| self.state.project(id).map(|p| Commands::suggested(&p.path)).unwrap_or_default());
+        if let Some(main) = main {
+            commands.worktree_create = main.worktree_create.clone();
+            commands.worktree_remove = main.worktree_remove.clone();
+        }
+        commands
+    }
+
+    pub(super) fn save_project_commands(&mut self, id: &str, commands: Commands) {
+        if let Some(main) = self.main_checkout_id(id).filter(|main| main != id) {
+            let mut shared = self.commands(&main);
+            shared.worktree_create = commands.worktree_create.clone();
+            shared.worktree_remove = commands.worktree_remove.clone();
+            self.state.commands.insert(main, shared);
+        }
+        self.state.commands.insert(id.to_string(), commands);
+        self.save();
     }
 
     pub(super) fn project_job(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
@@ -59,6 +78,7 @@ impl Workspace {
         let root = project.path.clone();
         let login = project.github_account.clone();
         let commands = self.commands(id);
+        let suggested = crate::worktree::suggested(&self.main_checkout_path(id));
         let overview = self.active_thread().map(|t| t.read(cx).overview.clone()).unwrap_or_default();
         let (agent, dir) = self.review_account(cx);
         let target =
@@ -80,6 +100,12 @@ impl Workspace {
                 })
             });
             let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 7));
+            let shown = |saved: &Option<String>, found: &str| saved.clone().unwrap_or_else(|| found.to_string());
+            let create = shown(&commands.worktree_create, &suggested.0);
+            let remove = shown(&commands.worktree_remove, &suggested.1);
+            let worktree = [create, remove].map(|command| {
+                cx.new(|cx| InputState::new(window, cx).placeholder("Blank uses plain Git").default_value(command))
+            });
             if page == Page::Commands {
                 body.update(cx, |b, cx| b.set_value(commands.checks.clone(), window, cx));
             }
@@ -95,6 +121,8 @@ impl Workspace {
                 first,
                 second,
                 body,
+                worktree,
+                suggested,
                 snapshot: None,
                 selected: BTreeSet::new(),
                 cursor: 0,
@@ -123,7 +151,7 @@ impl Workspace {
             let busy = state.locked();
             dialog
                 .w((window.viewport_size().width * 0.9).min(px(680.)))
-                .title(title.clone())
+                .title(title)
                 .overlay_closable(false)
                 .keyboard(!busy)
                 .close_button(!busy)
@@ -153,6 +181,9 @@ struct PublishView {
     first: Entity<InputState>,
     second: Entity<InputState>,
     body: Entity<TextareaState>,
+    /// The commands that make and remove a worktree, and what was suggested for them.
+    worktree: [Entity<InputState>; 2],
+    suggested: (String, String),
     snapshot: Option<Snapshot>,
     selected: BTreeSet<usize>,
     cursor: usize,
@@ -363,12 +394,34 @@ impl PublishView {
         });
     }
 
+    /// The worktree command as typed; `None` while it's still only the suggestion, so that keeps
+    /// following the repository.
+    fn worktree_command(&self, ix: usize, cx: &App) -> Option<String> {
+        let typed = self.worktree[ix].read(cx).value().trim().to_string();
+        let (saved, suggested) = if ix == 0 {
+            (&self.commands.worktree_create, &self.suggested.0)
+        } else {
+            (&self.commands.worktree_remove, &self.suggested.1)
+        };
+        (saved.is_some() || typed != *suggested).then_some(typed)
+    }
+
     fn save_commands(&mut self, job: Option<Job>, window: &mut Window, cx: &mut Context<Self>) {
         let commands = Commands {
             run: self.first.read(cx).value().trim().into(),
             setup: self.second.read(cx).value().trim().into(),
             checks: self.body.read(cx).value().trim().into(),
+            worktree_create: self.worktree_command(0, cx),
+            worktree_remove: self.worktree_command(1, cx),
         };
+        let checked = [&commands.worktree_create, &commands.worktree_remove]
+            .into_iter()
+            .try_for_each(|c| crate::worktree::check_command(c.as_deref().unwrap_or_default()));
+        if let Err(err) = checked {
+            self.error = Some(err.to_string());
+            cx.notify();
+            return;
+        }
         if let Some(job) = job
             && commands.script(job).is_none()
         {
@@ -377,8 +430,7 @@ impl PublishView {
             return;
         }
         let _ = self.owner.update(cx, |w, cx| {
-            w.state.commands.insert(self.id.clone(), commands);
-            w.save();
+            w.save_project_commands(&self.id, commands);
             window.close_dialog(cx);
             if let Some(job) = job {
                 if w.active_project_id().as_ref() != Some(&self.id) {
@@ -501,6 +553,8 @@ impl PublishView {
             "1" => self.first.update(cx, |i, cx| i.focus(window, cx)),
             "2" if self.page != Page::Commit => self.second.update(cx, |i, cx| i.focus(window, cx)),
             "3" => self.body.update(cx, |i, cx| i.focus(window, cx)),
+            "4" if self.page == Page::Commands => self.worktree[0].update(cx, |i, cx| i.focus(window, cx)),
+            "5" if self.page == Page::Commands => self.worktree[1].update(cx, |i, cx| i.focus(window, cx)),
             "enter" => self.primary(window, cx),
             "r" if self.page == Page::Commands => self.save_commands(Some(Job::Run), window, cx),
             "b" if self.page == Page::Commands => self.save_commands(Some(Job::Checks), window, cx),
@@ -548,10 +602,16 @@ impl Render for PublishView {
                     .child(label("Saved on this machine. Commands run in Bash from the project folder."))
                     .child(label("Run · Alt+1"))
                     .child(Input::new(&self.first))
-                    .child(label("Setup · Alt+2 · Run manually for a new checkout"))
+                    .child(label("Setup · Alt+2 · Also runs in a worktree TJ makes with plain Git"))
                     .child(Input::new(&self.second))
                     .child(label("Checks · Alt+3 · One command per line, stopping at the first failure"))
                     .child(Textarea::new(&self.body))
+                    .child(label(
+                        "Create worktree · Alt+4 · {branch}, {name} (- for /), {base} and {path} are filled in",
+                    ))
+                    .child(Input::new(&self.worktree[0]))
+                    .child(label("Remove worktree · Alt+5 · Runs in the main checkout, without a terminal"))
+                    .child(Input::new(&self.worktree[1]))
                     .child(
                         h_flex().gap_2().children(
                             [(Job::Run, "Run · Alt+R"), (Job::Setup, "Setup · Alt+S"), (Job::Checks, "Checks · Alt+B")]
