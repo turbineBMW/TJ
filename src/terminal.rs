@@ -37,11 +37,21 @@ pub fn init(cx: &mut App) {
 const LINE_HEIGHT: f32 = 1.3;
 
 #[derive(Clone)]
-struct Listener(smol::channel::Sender<TermEvent>);
+struct Listener {
+    events: smol::channel::Sender<TermEvent>,
+    /// The shell prints nothing. alacritty can still say Wakeup when a resize reaches its
+    /// thread, which only costs a repaint, but gpui's test scheduler rejects other threads.
+    #[cfg(test)]
+    silent: bool,
+}
 
 impl EventListener for Listener {
     fn send_event(&self, event: TermEvent) {
-        let _ = self.0.try_send(event);
+        #[cfg(test)]
+        if self.silent && matches!(event, TermEvent::Wakeup) {
+            return;
+        }
+        let _ = self.events.try_send(event);
     }
 }
 
@@ -201,7 +211,11 @@ impl TerminalView {
         let size = GridSize { cols: 80, rows: 24 };
         let cell = cell_size(window, cx);
         let (tx, rx) = smol::channel::unbounded();
-        let listener = Listener(tx);
+        let listener = Listener {
+            events: tx,
+            #[cfg(test)]
+            silent: format!("{shell:?}").contains("\"sleep\""),
+        };
 
         // Blinking unless an app asks for a steady cursor (DECSCUSR); `CSI 0 q` returns here.
         let config = Config {
@@ -1386,7 +1400,7 @@ impl Render for TerminalView {
                 push_span(&mut line.underlines, cols.clone(), (cell_fg, cell.flags.contains(Flags::UNDERCURL)));
             }
             if cell.flags.contains(Flags::STRIKEOUT) {
-                push_span(&mut line.strikethroughs, cols.clone(), cell_fg);
+                push_span(&mut line.strikethroughs, cols, cell_fg);
             }
 
             let ch = if cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c };
@@ -1493,7 +1507,7 @@ impl Render for TerminalView {
             },
             // Moves and releases anywhere in the window: a drag may leave the terminal.
             move |_, _, window, _| {
-                let (moved, released) = (painted.clone(), painted.clone());
+                let (moved, released) = (painted.clone(), painted);
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
                         moved.update(cx, |t, cx| t.on_window_mouse_move(event, cx));

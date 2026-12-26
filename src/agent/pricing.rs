@@ -238,32 +238,59 @@ const BUILT_IN: &[(&str, f64, f64, f64)] = &[
 
 const HAIKU_5_5_LONG_PROMPT: u64 = 100_000;
 
+/// Tokens by how they're charged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    /// Prompt tokens that weren't cached.
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    /// Written to the cache for five minutes (Codex: 30 minutes, at the same price).
+    pub cache_write: u64,
+    /// Written to the cache for an hour.
+    pub cache_write_hour: u64,
+}
+
+impl Tokens {
+    pub fn prompt(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write + self.cache_write_hour
+    }
+
+    pub fn total(&self) -> u64 {
+        self.prompt() + self.output
+    }
+}
+
+/// What `tokens` cost on `model` in requests whose prompts were `prompt` tokens long. `None` for a
+/// model whose prices aren't known.
+pub fn token_cost(model: &str, tokens: &Tokens, prompt: u64, fast: bool) -> Option<f64> {
+    let price = price(model)?;
+    let rates = price.long.filter(|(over, _)| prompt > *over).map_or(price.rates, |(_, rates)| rates);
+    let dollars = rates.input * tokens.input as f64
+        + rates.output * tokens.output as f64
+        + rates.cache_read * tokens.cache_read as f64
+        + rates.input * 1.25 * tokens.cache_write as f64
+        + rates.input * 2.0 * tokens.cache_write_hour as f64;
+    // Fast mode is twice the price on every model that has it.
+    Some(dollars * if fast { 2.0 } else { 1.0 } / 1_000_000.0)
+}
+
 /// What one response cost, from its `usage` as the Messages API reports it. `None` for a model
 /// whose prices aren't known.
 pub fn cost(model: &str, usage: &Value) -> Option<f64> {
-    let price = price(model)?;
-    let tokens = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let (input, output, cache_read) =
-        (tokens("input_tokens"), tokens("output_tokens"), tokens("cache_read_input_tokens"));
-    let cache_write = tokens("cache_creation_input_tokens");
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let written = count("cache_creation_input_tokens");
     // Claude Code caches for an hour; the split says so when it's there.
-    let hour = usage["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0).min(cache_write);
-    let five_minutes = cache_write - hour;
-    let mut scale = 1.0;
-    // Fast mode is twice the price on every model that has it.
-    if usage.get("speed").and_then(Value::as_str) == Some("fast") {
-        scale *= 2.0;
-    }
-    let prompt = input + cache_read + cache_write;
-    let rates = price.long.filter(|(over, _)| prompt > *over).map_or(price.rates, |(_, rates)| rates);
-    let rates =
-        Rates { input: rates.input * scale, output: rates.output * scale, cache_read: rates.cache_read * scale };
-    let dollars = rates.input * input as f64
-        + rates.output * output as f64
-        + rates.cache_read * cache_read as f64
-        + rates.input * 1.25 * five_minutes as f64
-        + rates.input * 2.0 * hour as f64;
-    Some(dollars / 1_000_000.0)
+    let hour = usage["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0).min(written);
+    let tokens = Tokens {
+        input: count("input_tokens"),
+        output: count("output_tokens"),
+        cache_read: count("cache_read_input_tokens"),
+        cache_write: written - hour,
+        cache_write_hour: hour,
+    };
+    let fast = usage.get("speed").and_then(Value::as_str) == Some("fast");
+    token_cost(model, &tokens, tokens.prompt(), fast)
 }
 
 #[cfg(test)]

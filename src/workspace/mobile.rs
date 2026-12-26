@@ -178,7 +178,7 @@ mod tests {
         assert!(full.get("same").is_none() && full.get("detail_same").is_none());
 
         let have = json!({"have":full["tag"],"have_detail":full["detail_tag"]});
-        let short = snapshot(projects.clone(), detail.clone(), &have, false);
+        let short = snapshot(projects.clone(), detail, &have, false);
         assert!(short.get("projects").is_none() && short.get("detail").is_none());
         assert_eq!(short["same"], true);
         assert_eq!(short["detail_same"], true);

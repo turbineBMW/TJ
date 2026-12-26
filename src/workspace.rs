@@ -39,6 +39,9 @@ use gpui_kit::assets::IconName;
 
 pub(crate) mod council_view;
 mod publish;
+mod rewind;
+mod watching;
+mod worktrees;
 use publish::Page as ProjectPage;
 
 /// How wide the sidebar is. The status column on the other side matches it.
@@ -100,7 +103,10 @@ gpui_kit::actions!(
         PreviousCheckout,
         AddProject,
         NewThread,
+        NewWorktree,
+        RemoveWorktree,
         OpenSwitcher,
+        SearchThreads,
         OpenSettings,
         OpenGitHub,
         ProjectCommands,
@@ -109,6 +115,7 @@ gpui_kit::actions!(
         CommitChanges,
         CreatePullRequest,
         OpenNotes,
+        OpenUsage,
         OpenMarkdown,
         OpenActivity,
         FocusAgent
@@ -199,6 +206,8 @@ pub struct Launch {
     pub github: bool,
     /// Open the project's notes at launch (test hook).
     pub notes: bool,
+    /// Open the usage history at launch (test hook).
+    pub usage: bool,
 }
 
 /// A model list TJ reads from an agent's CLI.
@@ -366,6 +375,8 @@ pub struct Workspace {
     sidebar_scroll: ScrollHandle,
     /// The window has the keyboard, so a thread on screen is being looked at.
     window_active: bool,
+    /// Looks at the watched pull requests, while there are any.
+    _watching: Option<Task<()>>,
     mobile_events: HashMap<String, (AttentionKind, String)>,
     /// Whether the platform window is currently set to transparent (tracks `Settings::draws_transparent`, so power-saver turns it opaque).
     window_transparent: bool,
@@ -444,6 +455,8 @@ impl Workspace {
             }
         }
 
+        let catch_up = !launch.no_summaries && launch.scripted.is_none();
+        crate::usage_view::init(paths.clone(), home.clone(), catch_up, cx);
         let notes = cx.new(|cx| NotesStore::new(&paths.data_dir, cx));
         // The sidebar's note counts follow the files.
         let notes_observer = cx.observe(&notes, |_, _, cx| cx.notify());
@@ -502,6 +515,7 @@ impl Workspace {
             hover_close_task: None,
             sidebar_menu: None,
             sidebar_scroll: ScrollHandle::new(),
+            _watching: None,
             mobile_events: HashMap::new(),
             window_active: window.is_window_active(),
             window_transparent: cx
@@ -589,6 +603,9 @@ impl Workspace {
         if launch.notes {
             this.open_notes(window, cx);
         }
+        if launch.usage {
+            this.open_usage(window, cx);
+        }
 
         this.find_icons(cx);
         this.watch_git_repos(cx);
@@ -604,6 +621,7 @@ impl Workspace {
             }
         }));
         this.watch_attention(window, cx);
+        this.start_watching(window, cx);
         this.watch_projects(window, cx);
         if !this.no_summaries {
             this.start_update_check(cx);
@@ -833,6 +851,7 @@ impl Workspace {
             title: meta.title.clone(),
             named: meta.named,
             session_id,
+            resume_at: meta.resume_at.clone(),
             account_id: account.id.clone(),
             account_name: account.name.clone(),
             transcript: self.scripted.is_none().then(|| self.paths.transcript(&meta.id)),
@@ -952,10 +971,14 @@ impl Workspace {
                         ThreadAction::RunInTerminal(command) => this.run_in_terminal(command, window, cx),
                         ThreadAction::Council(kind, prompt) => this.open_council(&id, *kind, prompt, window, cx),
                         ThreadAction::Resume => this.open_resume(&id, window, cx),
+                        ThreadAction::Watch(target) => this.watch(&id, target.clone(), window, cx),
+                        ThreadAction::Rewind(message) => this.open_rewind(&id, *message, window, cx),
+                        ThreadAction::TurnChanges(message) => this.show_turn_changes(&id, *message, window, cx),
                     }
                 },
             ));
             self.threads.insert(thread_id.to_string(), thread);
+            self.show_watch(thread_id, cx);
             self.refresh_menus(cx);
         }
         self.threads.get(thread_id).cloned()
@@ -1394,6 +1417,7 @@ impl Workspace {
         meta.title = title;
         meta.session_account = session_id.as_ref().map(|_| account_id.clone());
         meta.session_id = session_id;
+        meta.resume_at = t.resume_at.clone();
         meta.account = (account_id != project_account).then_some(account_id);
         meta.mode = (mode != project_mode).then_some(mode);
         meta.model = model.filter(|m| Some(m) != project_model.as_ref());
@@ -1660,6 +1684,7 @@ impl Workspace {
         let Some(meta) = self.state.thread_mut(thread_id) else { return };
         meta.archived = archived;
         if archived {
+            self.state.watches.remove(thread_id);
             self.close_thread_tab(thread_id, cx);
             if self.active.as_deref() == Some(thread_id) {
                 self.active = None;
@@ -1702,6 +1727,9 @@ impl Workspace {
         // Dropping the view ends its Claude process.
         self.forget_councils(thread_id, cx);
         self.threads.remove(thread_id);
+        if let Some(dir) = self.state.thread(thread_id).map(|(p, _)| p.path.clone()) {
+            self.forget_snapshots(dir, vec![thread_id.to_owned()], cx);
+        }
         self.state.remove_thread(thread_id);
         self.paths.delete_thread_files(thread_id);
         self.save();
@@ -1741,6 +1769,8 @@ impl Workspace {
         for meta in &project.threads {
             self.paths.delete_thread_files(&meta.id);
         }
+        let threads = project.threads.iter().map(|t| t.id.clone()).collect();
+        self.forget_snapshots(project.path.clone(), threads, cx);
         self.close_project(&project, window, cx);
         self.save();
         cx.notify();
@@ -1965,7 +1995,12 @@ impl Workspace {
         let default = self.effective_new_project_default(cx);
         let account = (default.agent == AgentKind::Claude)
             .then(|| self.accounts.resolve(default.account.as_deref(), None).id.clone());
-        self.state.add_project_with_default(path, Some(default.agent), account).id.clone()
+        let known = self.state.projects.len();
+        let id = self.state.add_project_with_default(path, Some(default.agent), account).id.clone();
+        if self.state.projects.len() > known {
+            self.inherit_checkout_settings(&id);
+        }
+        id
     }
 
     /// Add a folder as a project and start a thread in it.
@@ -2392,7 +2427,7 @@ impl Workspace {
                     && t.request_live_usage()
             });
             if reused {
-                let key = usage_key.clone();
+                let key = usage_key;
                 cx.spawn(async move |_, cx| {
                     cx.background_executor().timer(LIVE_USAGE_TIMEOUT).await;
                     cx.update(|cx| crate::usage::Usage::finish_refresh(cx, &key));
@@ -3069,8 +3104,14 @@ impl Workspace {
     pub(crate) fn restart_after_update(&mut self, cx: &mut Context<Self>) {
         self.save_layouts(cx);
         if let Some(binary) = crate::update::restart_binary(&self.home) {
-            match std::process::Command::new(&binary).spawn() {
-                Ok(_) => cx.quit(),
+            // The host is stopped by systemd, which then starts the new one.
+            let started = if crate::remote::is_host() {
+                crate::remote::restart_host(&binary)
+            } else {
+                std::process::Command::new(&binary).spawn().map(|_| cx.quit()).map_err(Into::into)
+            };
+            match started {
+                Ok(()) => {}
                 Err(err) => {
                     self.problem = Some(format!("Could not restart TJ ({}): {err}", binary.display()).into());
                     cx.notify();
@@ -3352,6 +3393,11 @@ impl Workspace {
             c.set_auto_summarize(Some((summarizer, vec![file.context.clone()])), cx);
         });
         let view = cx.new(|cx| ReviewView::with_navigator(changes, self.no_summaries, cx));
+        Self::open_diff_dialog(view, format!("Pull request #{}", file.number).into(), window, cx);
+    }
+
+    /// A dialog as big as the window allows, with a diff in it.
+    fn open_diff_dialog(view: Entity<ReviewView>, title: SharedString, window: &mut Window, cx: &mut Context<Self>) {
         let shown = view.clone();
         window.open_dialog(cx, move |dialog, window, cx| {
             use gpui_kit::component::ActiveTheme as _;
@@ -3362,7 +3408,7 @@ impl Workspace {
                 .w((size.width * 0.9).min(px(1600.)))
                 .margin_top(gap)
                 .h(size.height - gap * 2.)
-                .title(format!("Pull request #{}", file.number))
+                .title(title.clone())
                 .child(div().size_full().rounded_md().overflow_hidden().child(shown.clone()))
         });
         view.update(cx, |v, cx| v.focus(window, cx));
@@ -3446,6 +3492,15 @@ impl Workspace {
         self.open_project_notes(&project_id, window, cx);
     }
 
+    /// Show the usage history, in the tabs of the project on show.
+    fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_id) = self.active_project().map(|p| p.id.clone()) else { return };
+        if let Some(panes) = self.project_panes(&project_id, None, window, cx) {
+            panes.update(cx, |p, cx| p.show_usage(window, cx));
+        }
+        cx.notify();
+    }
+
     fn open_project_notes(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(panes) = self.project_panes(project_id, None, window, cx) {
             panes.update(cx, |p, cx| p.show_notes(window, cx));
@@ -3478,6 +3533,16 @@ impl Workspace {
                 pr
             })
             .collect();
+        let github = event
+            .urls
+            .iter()
+            .any(|url| crate::tracked::parse_url(url).is_some_and(|l| l.forge == crate::tracked::Forge::GitHub));
+        if github && !self.state.watches.contains_key(thread_id) {
+            let hint = "Type /watch to have this thread fix what fails or gets commented on in the pull request.";
+            if let Some(thread) = self.threads.get(thread_id).cloned() {
+                thread.update(cx, |t, cx| t.tell(hint.into(), cx));
+            }
+        }
         self.notes.update(cx, |n, cx| {
             n.edit(
                 &id,
@@ -3860,7 +3925,7 @@ impl Workspace {
             .when(unseen.is_some(), |el| el.font_weight(FontWeight::SEMIBOLD))
             .child(text.to_owned());
         let menu = {
-            let (workspace, id, archived) = (workspace.clone(), meta.id.clone(), meta.archived);
+            let (workspace, id, archived) = (workspace, meta.id.clone(), meta.archived);
             move |menu: gpui_kit::component::menu::PopupMenu, window: &mut Window, menu_cx: &mut Context<_>| {
                 let menu_entity = menu_cx.entity();
                 workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&menu_entity, window, cx));
@@ -4171,6 +4236,7 @@ impl Workspace {
                     let menu = menu.item(PopupMenuItem::new("Project commands…").on_click(move |_, window, cx| {
                         owner.update(cx, |w, cx| w.open_project_dialog(&project, ProjectPage::Commands, window, cx))
                     }));
+                    let menu = workspace.read(menu_cx).worktree_items(menu, &selected, &workspace);
                     let (owner, project) = (workspace.clone(), selected.clone());
                     let menu = menu.item(PopupMenuItem::new("Create PR…").on_click(move |_, window, cx| {
                         owner.update(cx, |w, cx| {
@@ -4580,6 +4646,15 @@ impl Workspace {
                 )
                 .child(
                     chip(
+                        "header-usage",
+                        IconName::ChartColumn,
+                        crate::keybindings::tooltip("Usage history, for every project and account", "open_usage", cx)
+                            .into(),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.open_usage(window, cx))),
+                )
+                .child(
+                    chip(
                         "header-split-right",
                         IconName::Columns2,
                         crate::keybindings::tooltip("Split right", "split_right", cx).into(),
@@ -4718,7 +4793,7 @@ fn git_watch_dirs(root: &Path) -> Vec<PathBuf> {
     let Some((git_dir, common_dir)) = resolve_git_dirs(root) else { return Vec::new() };
     let mut dirs = Vec::new();
     for candidate in [
-        git_dir.clone(),
+        git_dir,
         common_dir.clone(),
         common_dir.join("refs/heads"),
         common_dir.join("refs/remotes"),
@@ -4958,7 +5033,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PreviousCheckout, window, cx| this.step_checkout(-1, window, cx)))
             .on_action(cx.listener(|this, _: &AddProject, window, cx| this.add_project_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| this.new_thread_here(window, cx)))
+            .on_action(cx.listener(|this, _: &NewWorktree, window, cx| this.new_worktree_here(window, cx)))
+            .on_action(cx.listener(|this, _: &RemoveWorktree, window, cx| this.remove_worktree_here(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| this.open_switcher(window, cx)))
+            .on_action(cx.listener(|this, _: &SearchThreads, window, cx| this.open_search(window, cx)))
             .on_action(cx.listener(|this, _: &ProjectCommands, window, cx| {
                 this.project_dialog(ProjectPage::Commands, window, cx)
             }))
@@ -4975,6 +5053,7 @@ impl Render for Workspace {
                 this.project_dialog(ProjectPage::PullRequest, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenGitHub, window, cx| this.open_github(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenUsage, window, cx| this.open_usage(window, cx)))
             .on_action(cx.listener(|this, _: &OpenNotes, window, cx| this.open_notes(window, cx)))
             .on_action(cx.listener(|this, _: &OpenMarkdown, window, cx| {
                 if let Some(thread) = this.active_thread() {
@@ -5941,7 +6020,7 @@ mod tests {
         workspace.update_in(cx, |w, window, cx| w.set_archived(&second, true, window, cx));
         let saved = State::load(&paths).unwrap();
         assert!(saved.projects[0].threads.iter().any(|t| t.id == second && t.archived));
-        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(first.clone()), "its tab closed");
+        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(first), "its tab closed");
 
         cx.update(|window, cx| {
             window.render_frame(cx);
@@ -6101,7 +6180,7 @@ mod tests {
         workspace.update_in(cx, |w, window, cx| w.pick_up_project_files(window, cx));
         let ids: Vec<String> =
             workspace.read_with(cx, |w, _| w.state.projects[0].threads.iter().map(|t| t.id.clone()).collect());
-        assert_eq!(ids, vec!["from-another-machine".to_string(), first.clone()]);
+        assert_eq!(ids, vec!["from-another-machine".to_string(), first]);
         assert!(workspace.read_with(cx, |w, _| !w.threads.contains_key(&second)), "its view is closed");
         assert_ne!(workspace.read_with(cx, |w, _| w.active.clone()), Some(second));
         cx.update(|window, cx| window.render_frame(cx));
@@ -8306,6 +8385,7 @@ mod tests {
 
 mod mobile;
 mod mobile_notes;
+mod search;
 
 /// Whether a phone's notebook operation only reads, so it needs no epoch or command ID.
 pub(crate) fn mobile_notebook_read(op: &str) -> bool {

@@ -7293,6 +7293,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "markdown",
+ "memchr",
  "miniz_oxide 0.8.9",
  "notify",
  "polling",

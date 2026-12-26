@@ -279,7 +279,7 @@ impl Palette {
         // and draws the text in its own colour on top, so this is as strong as it can be.
         set("selection.background", alpha(&accent, 0x4c));
         set("muted.background", chrome.clone());
-        set("muted.foreground", muted.clone());
+        set("muted.foreground", muted);
         set("accent.background", tint(&bg, 0.08));
         set("accent.foreground", fg.clone());
         set("primary.background", accent.clone());
@@ -303,18 +303,18 @@ impl Palette {
         set("tab.foreground", tab_fg);
         set("tab.active.background", shown_tab);
         set("tab.active.foreground", fg.clone());
-        set("title_bar.border", border.clone());
-        set("popover.background", if self.light { raised } else { field.clone() });
+        set("title_bar.border", border);
+        set("popover.background", if self.light { raised } else { field });
         set("popover.foreground", fg.clone());
         set("list.background", bg.clone());
         set("list.even.background", bg.clone());
-        set("list.head.background", chrome.clone());
+        set("list.head.background", chrome);
         set("list.hover.background", tint(&bg, 0.06));
-        set("list.active.background", mix(&bg, &accent, 0.18).unwrap_or(selection.clone()));
+        set("list.active.background", mix(&bg, &accent, 0.18).unwrap_or(selection));
         set("list.active.border", accent.clone());
         set("link", accent.clone());
         set("link.hover", mix(&accent, &fg, 0.2).unwrap_or(accent.clone()));
-        set("link.active", accent.clone());
+        set("link.active", accent);
         set("scrollbar.background", "#00000000".into());
         set("scrollbar.thumb.background", alpha(&fg, 0x40));
         set("scrollbar.thumb.hover.background", alpha(&fg, 0x66));

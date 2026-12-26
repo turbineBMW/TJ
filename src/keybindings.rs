@@ -86,8 +86,18 @@ pub static COMMANDS: &[Command] = &[
     ),
     command!("add_project", "Add project", Projects, WS, ["ctrl-shift-p"], workspace::AddProject),
     command!("new_thread", "New thread in this project", Projects, WS, ["ctrl-shift-o"], workspace::NewThread),
+    command!("new_worktree", "New thread in a new worktree", Projects, WS, ["ctrl-alt-w"], workspace::NewWorktree),
+    command!("remove_worktree", "Remove this worktree", Projects, WS, ["ctrl-alt-x"], workspace::RemoveWorktree),
     command!("focus_agent", "Focus the agent's prompt box", Projects, WS, ["ctrl-shift-l"], workspace::FocusAgent),
     command!("find", "Find a project, branch or worktree", Projects, WS, ["ctrl-space"], workspace::OpenSwitcher),
+    command!(
+        "search_threads",
+        "Search what was said in threads",
+        Projects,
+        WS,
+        ["ctrl-shift-f"],
+        workspace::SearchThreads
+    ),
     command!("open_github", "Open the project's GitHub tab", Projects, WS, ["ctrl-shift-g"], workspace::OpenGitHub),
     command!("project_commands", "Edit project commands", Projects, WS, ["ctrl-alt-u"], workspace::ProjectCommands),
     command!("run_project", "Run project", Projects, WS, ["ctrl-alt-r"], workspace::RunProject),
@@ -116,6 +126,24 @@ pub static COMMANDS: &[Command] = &[
     command!("previous_message", "Go to your previous message", Projects, THREAD, ["alt-up"], thread::PreviousMessage),
     command!("next_message", "Go to your next message", Projects, THREAD, ["alt-down"], thread::NextMessage),
     command!("last_message", "Go to your last message", Projects, THREAD, ["alt-end"], thread::LastMessage),
+    command!("rewind", "Go back to a message, or fork from it", Projects, THREAD, ["ctrl-alt-m"], thread::Rewind),
+    command!(
+        "turn_changes",
+        "Show what changed while a message was answered",
+        Projects,
+        THREAD,
+        ["ctrl-alt-t"],
+        thread::TurnChanges
+    ),
+    command!("find_next", "Find in this thread, then go to the next match", Projects, THREAD, ["f3"], thread::FindNext),
+    command!(
+        "find_previous",
+        "Find in this thread, then go to the previous match",
+        Projects,
+        THREAD,
+        ["shift-f3"],
+        thread::FindPrevious
+    ),
     command!(
         "send_to_agent",
         "Send the terminal's selection to the agent",
@@ -125,6 +153,7 @@ pub static COMMANDS: &[Command] = &[
         crate::terminal::SendToAgent
     ),
     command!("settings", "Open settings", Window, WS, ["ctrl-,"], workspace::OpenSettings),
+    command!("open_usage", "Open the usage history", Window, WS, ["ctrl-shift-h"], workspace::OpenUsage),
     command!("toggle_sidebar", "Show or hide the sidebar", Window, WS, ["ctrl-shift-s"], workspace::ToggleSidebar),
     command!(
         "toggle_status",

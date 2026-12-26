@@ -13,7 +13,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     message_scroller::{MessageScroller, MessageScrollerState},
     text::{TextView, TextViewState},
 };
@@ -30,11 +30,13 @@ use crate::agent::{
 use crate::attention::{AttentionKind, one_line};
 use crate::md_link;
 use crate::overview::{self, Overview};
+use crate::side_question::SideQuestion;
 use crate::store::{Record, TranscriptWriter};
 use crate::summary::{self, SummaryCard};
 use crate::tool_card::{self, ToolStatus};
 
 mod elicitation;
+pub(crate) mod find;
 mod questions;
 use elicitation::ElicitationCard;
 use questions::QuestionCard;
@@ -54,10 +56,14 @@ gpui_kit::actions!(
         PreviousMessage,
         NextMessage,
         LastMessage,
+        FindNext,
+        FindPrevious,
         ApprovePermission,
         DeclinePermission,
         CancelPermission,
         SendWaitingNow,
+        Rewind,
+        TurnChanges,
     ]
 );
 
@@ -91,6 +97,12 @@ const MESSAGE_LABEL: usize = 30;
 /// The list of the user's messages the navigator opens: its width, and how long each line may be.
 const MESSAGE_MENU_WIDTH: f32 = 520.0;
 const MESSAGE_MENU_LINE: usize = 72;
+
+/// Whether a tool call is the agent keeping the overview, which is no part of the conversation.
+pub(crate) fn is_overview_call(name: &str, input: &Value) -> bool {
+    matches!(name, "overview_update" | "mcp__tj__overview_update" | "tj/overview_update" | "tj.overview_update")
+        || (input["server"] == "tj" && input["tool"] == "overview_update")
+}
 
 /// A message on one line of at most `max` characters; one with only images says so.
 fn message_line(text: &str, max: usize) -> String {
@@ -249,7 +261,16 @@ pub enum ThreadAction {
     RunInTerminal(String),
     /// Pick another of the project's sessions to show (`/resume`).
     Resume,
+    /// Have the agent deal with what comes up on a pull request (`/watch`).
+    Watch(crate::watch::Target),
+    /// Go back to one of the user's messages, or fork from it (`/rewind`), starting at this one.
+    Rewind(Option<usize>),
+    /// Show what changed while the agent answered this message.
+    TurnChanges(usize),
 }
+
+/// Side questions kept per thread; the oldest go first.
+const SIDE_QUESTIONS_KEPT: usize = 30;
 
 impl EventEmitter<ThreadAction> for ThreadView {}
 
@@ -378,6 +399,8 @@ pub struct ThreadSetup {
     /// The user named the thread; the overview keeps its own title to itself.
     pub named: bool,
     pub session_id: Option<String>,
+    /// The message in that session to go on from (see [`crate::store::ThreadMeta::resume_at`]).
+    pub resume_at: Option<String>,
     pub account_id: String,
     pub account_name: String,
     /// The model (`--model` value) and effort chosen for this thread; defaults when `None`.
@@ -385,6 +408,22 @@ pub struct ThreadSetup {
     pub effort: Option<String>,
     /// Where to append the transcript; nothing is saved when `None` (demos, tests).
     pub transcript: Option<PathBuf>,
+}
+
+/// What a prompt box holds, to carry to another thread.
+#[derive(Default)]
+pub struct Draft {
+    text: String,
+    attachments: Vec<Attachment>,
+    quotes: Vec<Quote>,
+}
+
+impl Draft {
+    /// Put a message ahead of what the box holds.
+    pub fn put_first(&mut self, text: &str, attachments: Vec<Attachment>) {
+        self.text = if self.text.trim().is_empty() { text.to_owned() } else { format!("{text}\n\n{}", self.text) };
+        self.attachments.splice(0..0, attachments);
+    }
 }
 
 /// How the thread starts its agent when the first prompt is sent.
@@ -664,7 +703,7 @@ impl AssistantRow {
 }
 
 /// An image waiting in the prompt box for the next message.
-struct Attachment {
+pub struct Attachment {
     image: crate::agent::PromptImage,
     preview: Arc<gpui_kit::Image>,
 }
@@ -826,6 +865,8 @@ pub struct ThreadView {
     /// The user's message (counted from 0) that First, Previous, Next or Last message went to;
     /// kept until the transcript is scrolled by hand, as the last ones can't reach the top.
     message_pin: Option<usize>,
+    /// The pull request the thread watches: its number, and how it stands.
+    pub watching: Option<(SharedString, SharedString)>,
     /// Where the transcript was painted, so a scroll or click in it ends `message_pin`.
     transcript_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// A 3 or 4 word label for each of the user's messages (counted from 0) that has one.
@@ -833,6 +874,8 @@ pub struct ThreadView {
     /// Labels are being written; `label_again` asks for another batch when they're in.
     labeling: bool,
     label_again: bool,
+    /// The find bar, while it's open.
+    find: Option<find::Find>,
     pub(crate) council: Option<Entity<crate::workspace::council_view::Council>>,
     prompt: Entity<TextareaState>,
     /// Where attached images are saved, next to the transcript (none for demos and tests).
@@ -841,6 +884,8 @@ pub struct ThreadView {
     attachments: Vec<Attachment>,
     /// Tool calls the next message asks about.
     quotes: Vec<Quote>,
+    /// What `/btw` asked and was told, while TJ runs.
+    side_questions: Vec<SideQuestion>,
     mention: Option<MentionPicker>,
     command_picker: Option<CommandPicker>,
     /// The messages sent here, for Up and Down in the prompt box.
@@ -873,6 +918,14 @@ pub struct ThreadView {
     pub status: Status,
     pub mode: PermissionMode,
     pub session_id: Option<String>,
+    /// The message in that session to go on from (see [`crate::store::ThreadMeta::resume_at`]).
+    pub(crate) resume_at: Option<String>,
+    /// Files are going back to an earlier message: nothing is sent meanwhile.
+    pub(crate) held: bool,
+    /// The turn under way, by the name of its file snapshots.
+    turn: Option<String>,
+    /// The agent's latest message in its session, by its id there.
+    last_message: Option<String>,
     pub model: Option<String>,
     /// What the finished turns cost.
     pub cost_usd: f64,
@@ -966,15 +1019,18 @@ impl ThreadView {
             scroller,
             transcript_view,
             message_pin: None,
+            watching: None,
             transcript_bounds: Rc::new(Cell::new(Bounds::default())),
             labels: HashMap::new(),
             labeling: false,
             label_again: false,
+            find: None,
             council: None,
             prompt,
             files_dir: setup.transcript.as_deref().map(crate::composer::files_dir),
             attachments: Vec::new(),
             quotes: Vec::new(),
+            side_questions: Vec::new(),
             mention: None,
             command_picker: None,
             history: Default::default(),
@@ -995,6 +1051,10 @@ impl ThreadView {
             status: Status::Idle,
             mode,
             session_id: None,
+            resume_at: None,
+            turn: None,
+            last_message: None,
+            held: false,
             model: None,
             cost_usd: 0.0,
             cost_estimate: 0.0,
@@ -1007,6 +1067,7 @@ impl ThreadView {
             .find_map(|r| match r {
                 Record::AgentSwitch { from, to } => Some((*to == agent_kind).then_some(*from)),
                 Record::AccountSwitch { .. } => Some(None),
+                Record::Rewound { told, .. } => Some(told.then_some(agent_kind)),
                 _ => None,
             })
             .flatten();
@@ -1032,6 +1093,7 @@ impl ThreadView {
         }
         // The saved session id wins over one seen in the transcript (an account switch clears it).
         this.session_id = setup.session_id;
+        this.resume_at = setup.resume_at.filter(|_| this.session_id.is_some());
         // Messages sent before labels existed get theirs once.
         this.label_messages(cx);
         // Switched accounts but never sent a message: prepare that handoff again.
@@ -1074,6 +1136,16 @@ impl ThreadView {
                     self.labels.insert(message, label);
                 }
                 Record::SummaryTime { at } => self.stamp_summary(at),
+                Record::TurnStart { .. } => {}
+                // A turn without a message of its own ends where the one before it did.
+                Record::TurnEnd { point } => self.last_message = point.and_then(|p| p.message),
+                Record::Rewound { cost_usd, note, .. } => {
+                    self.cost_usd = cost_usd;
+                    self.cost_estimate = 0.0;
+                    self.context_tokens = None;
+                    self.unsent_switch = None;
+                    self.notice(NoticeKind::Info, note, cx);
+                }
             }
         }
         // Whatever was waiting or running belonged to a process that is gone.
@@ -1140,6 +1212,8 @@ impl ThreadView {
     fn agent_boundary(&mut self, from: AgentKind, to: AgentKind, cx: &mut Context<Self>) {
         self.unsent_switch = None;
         self.session_id = None;
+        self.resume_at = None;
+        self.last_message = None;
         self.model = None;
         self.listed_models = None;
         self.listed_modes = None;
@@ -1153,7 +1227,15 @@ impl ThreadView {
         self.overview_calls.clear();
         self.interrupted = false;
         self.making_way = false;
-        self.notice(NoticeKind::Info, format!("Handed off from {} to {}.", from.label(), to.label()), cx);
+        let text = if from == to {
+            format!(
+                "The agent's earlier session can't go on here. Your next message starts a new {} session, with this conversation as context.",
+                to.label()
+            )
+        } else {
+            format!("Handed off from {} to {}.", from.label(), to.label())
+        };
+        self.notice(NoticeKind::Info, text, cx);
     }
 
     pub fn continue_with(&mut self, to: AgentKind, setup: ThreadSetup, backend: Backend, cx: &mut Context<Self>) {
@@ -1187,6 +1269,7 @@ impl ThreadView {
         if self.account_id == id {
             return;
         }
+        self.cut_turn_short(cx);
         let from = std::mem::replace(&mut self.account_name, name.to_string());
         self.handoff_from = None;
         self.account_id = id.to_string();
@@ -1197,6 +1280,8 @@ impl ThreadView {
             self.agent = None;
             self._pump = None;
             self.session_id = None;
+            self.resume_at = None;
+            self.last_message = None;
             self.status = Status::Idle;
             self.write(Record::AccountSwitch { from: from.clone(), to: name.to_string() });
             let summarizing = self.start_handoff(&from, name, cx);
@@ -1417,6 +1502,18 @@ impl ThreadView {
         cx.notify();
     }
 
+    pub fn take_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Draft {
+        let text = self.prompt_text(cx);
+        self.set_prompt("", window, cx);
+        Draft { text, attachments: std::mem::take(&mut self.attachments), quotes: std::mem::take(&mut self.quotes) }
+    }
+
+    pub fn put_draft(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        self.attachments = draft.attachments;
+        self.quotes = draft.quotes;
+        self.set_prompt(&draft.text, window, cx);
+    }
+
     pub fn prompt_text(&self, cx: &App) -> String {
         self.prompt.read(cx).value().to_string()
     }
@@ -1497,6 +1594,11 @@ impl ThreadView {
         self.rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::User(..))).map(|(ix, _)| ix).collect()
     }
 
+    /// Which of the user's messages is in row `ix`.
+    fn message_number(&self, ix: usize) -> usize {
+        self.rows[..ix].iter().filter(|r| matches!(r, Row::User(..))).count()
+    }
+
     /// Which of the user's messages is being read, and where Previous and Next go.
     fn message_nav(&self, cx: &App) -> MessageNav {
         MessageNav::new(&self.message_rows(), self.scroller.read(cx).logical_scroll_top(), self.message_pin)
@@ -1536,11 +1638,19 @@ impl ThreadView {
 
     /// Non-empty when this thread runs a real backend whose AI tool is blocked by the account guard.
     fn live_block_reason(&self, cx: &mut App) -> Option<String> {
+        if self.held {
+            return Some("Files are being put back. Send it again in a moment.".into());
+        }
         match &self.backend {
             Some(Backend::Claude(_)) => crate::accounts::sync_blocked_reason(cx, AgentKind::Claude),
             Some(Backend::Acp(options)) => crate::accounts::sync_blocked_reason(cx, options.agent),
             _ => None,
         }
+    }
+
+    /// Whether a message sent now would be turned away.
+    pub fn refuses(&self, cx: &mut App) -> bool {
+        self.live_block_reason(cx).is_some()
     }
 
     /// Cached block reason for rendering the composer without re-reading disk on every frame.
@@ -1558,6 +1668,7 @@ impl ThreadView {
         if !matches!(self.backend, Some(Backend::Claude(_))) || self.agent.is_none() {
             return;
         }
+        self.cut_turn_short(cx);
         self.agent = None;
         self._pump = None;
         crate::usage::Usage::finish_refresh(cx, &self.usage_key());
@@ -1606,12 +1717,37 @@ impl ThreadView {
             cx.notify();
             return;
         }
-        // TJ's own commands never reach the agent; anything quoted or attached stays for later.
-        if typed.eq_ignore_ascii_case("/resume") {
+        if let Some(question) = crate::side_question::parse(&typed) {
             self.mention = None;
             self.command_picker = None;
             self.prompt.update(cx, |p, cx| p.set_value("", window, cx));
-            cx.emit(ThreadAction::Resume);
+            if !question.is_empty() {
+                self.ask_on_the_side(question, cx);
+            }
+            // The dialog reads the thread, so it opens once this update is over.
+            let thread = cx.entity();
+            window.defer(cx, move |window, cx| crate::side_question::open(&thread, window, cx));
+            cx.notify();
+            return;
+        }
+        // TJ's own commands never reach the agent; anything quoted or attached stays for later.
+        let watch = crate::watch::parse(&typed);
+        if let Some(Err(usage)) = watch {
+            self.tell(usage, cx);
+            return;
+        }
+        let own = if let Some(Ok(target)) = watch {
+            Some(ThreadAction::Watch(target))
+        } else if typed.eq_ignore_ascii_case("/resume") {
+            Some(ThreadAction::Resume)
+        } else {
+            typed.eq_ignore_ascii_case("/rewind").then_some(ThreadAction::Rewind(None))
+        };
+        if let Some(action) = own {
+            self.mention = None;
+            self.command_picker = None;
+            self.prompt.update(cx, |p, cx| p.set_value("", window, cx));
+            cx.emit(action);
             cx.notify();
             return;
         }
@@ -1651,8 +1787,59 @@ impl ThreadView {
         self.dispatch(text, attachments.into_iter().map(|a| a.image).collect(), cx);
     }
 
+    /// The agent goes to work: keep the project's files as they are now, to go back to and to
+    /// show what the turn changed. The snapshot is taken on the side; the agent has yet to read
+    /// the message, so its first edit comes later.
+    fn begin_turn(&mut self, cx: &mut Context<Self>) {
+        if self.replaying || self.turn.is_some() || self.log.is_none() {
+            return;
+        }
+        let Some(thread) = self.files_dir.as_ref().and_then(|d| d.file_stem()).map(|s| s.to_string_lossy()) else {
+            return;
+        };
+        let id = crate::rewind::new_turn(&thread);
+        self.write(Record::TurnStart { id: id.clone() });
+        self.snapshot(&id, crate::rewind::Moment::Start, cx);
+        self.turn = Some(id);
+    }
+
+    /// The agent went away: whatever changes from here on isn't its turn's.
+    fn cut_turn_short(&mut self, cx: &mut Context<Self>) {
+        if self.turn.is_some() {
+            self.end_turn(cx);
+        }
+    }
+
+    fn end_turn(&mut self, cx: &mut Context<Self>) {
+        if self.replaying {
+            return;
+        }
+        if let Some(id) = self.turn.take() {
+            self.snapshot(&id, crate::rewind::Moment::End, cx);
+        }
+        let point = self.session_id.clone().map(|session| crate::rewind::Point {
+            agent: self.agent_kind,
+            account: self.account_id.clone(),
+            session,
+            message: self.last_message.clone(),
+        });
+        self.write(Record::TurnEnd { point });
+    }
+
+    fn snapshot(&self, turn: &str, moment: crate::rewind::Moment, cx: &mut Context<Self>) {
+        let Some(dir) = self.backend.as_ref().and_then(Backend::cwd) else { return };
+        let turn = turn.to_owned();
+        // No snapshot (a folder outside Git) only means files can't be put back later.
+        cx.background_executor()
+            .spawn(async move {
+                let _ = crate::rewind::snapshot(&dir, &turn, moment);
+            })
+            .detach();
+    }
+
     /// Put a message the agent is now answering into the conversation, and save it.
     fn take_in(&mut self, text: &str, attachments: &[Attachment], cx: &mut Context<Self>) {
+        self.begin_turn(cx);
         let saved = self.save_images(attachments);
         self.push_prompt_row(text, attachments.iter().map(|a| a.preview.clone()).collect(), cx);
         // Sending goes back to the end, and follows the reply, even after reading back.
@@ -1778,6 +1965,7 @@ impl ThreadView {
         };
         if let Err(err) = self.ensure_agent(cx).and_then(|agent| agent.send_message(&message, &images)) {
             self.notice(NoticeKind::Error, format!("Could not send: {err:#}"), cx);
+            self.cut_turn_short(cx);
             self.status = Status::Idle;
             cx.emit(ThreadChanged);
             cx.notify();
@@ -1874,6 +2062,17 @@ impl ThreadView {
             crate::agent::SlashCommand {
                 name: "resume".into(),
                 description: "Switch to another session in this project".into(),
+                argument_hint: String::new(),
+            },
+            crate::side_question::command(),
+            crate::agent::SlashCommand {
+                name: "watch".into(),
+                description: "Send this branch's pull request failures and comments to the agent".into(),
+                argument_hint: "[number, link or off]".into(),
+            },
+            crate::agent::SlashCommand {
+                name: "rewind".into(),
+                description: "Go back to an earlier message, with its files, or fork from it".into(),
                 argument_hint: String::new(),
             },
         ]
@@ -2174,6 +2373,32 @@ impl ThreadView {
             None => base64::engine::general_purpose::STANDARD.decode(&image.data).ok()?,
         };
         tool_card::picture(&image.media_type, bytes)
+    }
+
+    /// Images saved with a message, to send again.
+    pub fn load_attachments(&self, names: &[String]) -> Vec<Attachment> {
+        let Some(dir) = &self.files_dir else { return Vec::new() };
+        names
+            .iter()
+            .filter_map(|name| {
+                let data = Arc::new(std::fs::read(dir.join(name)).ok()?);
+                let extension = name.rsplit('.').next().unwrap_or("png");
+                let media_type = format!("image/{}", if extension == "jpg" { "jpeg" } else { extension });
+                let preview = Arc::new(gpui_kit::Image::from_bytes(image_format(&media_type), data.to_vec()));
+                Some(Attachment { image: crate::agent::PromptImage { media_type, data }, preview })
+            })
+            .collect()
+    }
+
+    /// Add a record the workspace makes.
+    pub fn append(&mut self, record: Record) {
+        self.write(record);
+    }
+
+    /// Say something in the conversation that isn't the agent's.
+    pub fn tell(&mut self, text: String, cx: &mut Context<Self>) {
+        self.notice(NoticeKind::Info, text, cx);
+        cx.notify();
     }
 
     fn load_saved_image(&self, name: &str) -> Option<Arc<gpui_kit::Image>> {
@@ -2884,6 +3109,42 @@ impl ThreadView {
         }
     }
 
+    pub fn side_questions(&self) -> &[SideQuestion] {
+        &self.side_questions
+    }
+
+    /// Ask the agent something that doesn't join the conversation. A failure shows as the answer.
+    pub fn ask_on_the_side(&mut self, question: &str, cx: &mut Context<Self>) {
+        let asked = crate::side_question::with_earlier(question, &self.side_questions);
+        let sent = if self.agent_kind != AgentKind::Claude {
+            Err(anyhow::anyhow!("Side questions work with Claude only."))
+        } else if self.session_id.is_none() {
+            // Nothing to ask about yet, or the conversation still has to be handed to a new session.
+            Err(anyhow::anyhow!("Send a message first. Side questions are about the current session."))
+        } else {
+            self.ensure_agent(cx).and_then(|agent| agent.ask_on_the_side(&asked))
+        };
+        let (id, answer) = match sent {
+            Ok(id) => (id, None),
+            Err(err) => (String::new(), Some(Err(format!("{err:#}")))),
+        };
+        self.last_active = std::time::Instant::now();
+        let text = cx.new(|cx| TextViewState::markdown("", cx).selectable(true));
+        self.side_questions.push(SideQuestion { id, question: question.to_string(), answer, text });
+        let extra = self.side_questions.len().saturating_sub(SIDE_QUESTIONS_KEPT);
+        self.side_questions.drain(..extra);
+        cx.notify();
+    }
+
+    fn side_answered(&mut self, id: &str, answer: Result<String, String>, cx: &mut Context<Self>) {
+        let Some(asked) = self.side_questions.iter_mut().find(|q| q.id == id && q.answer.is_none()) else { return };
+        if let Ok(text) = &answer {
+            asked.text.update(cx, |state, cx| state.set_text(text, cx));
+        }
+        asked.answer = Some(answer);
+        cx.notify();
+    }
+
     fn ensure_agent(&mut self, cx: &mut Context<Self>) -> anyhow::Result<&dyn AgentSession> {
         if self.agent.as_ref().is_some_and(|agent| agent.account_moved()) {
             self.agent = None;
@@ -2896,6 +3157,7 @@ impl ThreadView {
             let (agent, events): (Box<dyn AgentSession>, _) = match self.backend.as_mut() {
                 Some(Backend::Claude(options)) => {
                     options.resume = self.session_id.clone();
+                    options.resume_at = self.resume_at.clone();
                     let (session, events) = ClaudeSession::spawn(options)?;
                     let _ = session.request_usage();
                     (Box::new(session), events)
@@ -3007,9 +3269,20 @@ impl ThreadView {
             && self.background.is_empty()
             && self.queued.is_none()
             && self.waiting.is_empty()
+            && self.side_questions.iter().all(|q| q.answer.is_some())
             && self.summarizing.is_none()
             && !self.has_pending_approval();
         stoppable.then(|| self.last_active.elapsed())
+    }
+
+    /// Whether closing the thread now would cut something off: a turn, a question to the user, a
+    /// background shell or a message on its way.
+    pub fn is_busy(&self) -> bool {
+        self.status != Status::Idle
+            || !self.background.is_empty()
+            || self.queued.is_some()
+            || !self.waiting.is_empty()
+            || self.has_pending_approval()
     }
 
     /// Stop the idle Claude process to free its memory. The conversation stays on screen, and
@@ -3048,10 +3321,7 @@ impl ThreadView {
         // wrap MCP arguments, while Claude supplies the arguments directly.
         match &event {
             AgentEvent::ToolStarted { id, name, input } | AgentEvent::ToolUpdated { id, name, input }
-                if matches!(
-                    name.as_str(),
-                    "overview_update" | "mcp__tj__overview_update" | "tj/overview_update" | "tj.overview_update"
-                ) || (input["server"] == "tj" && input["tool"] == "overview_update") =>
+                if is_overview_call(name, input) =>
             {
                 self.overview_calls.insert(id.clone());
                 // Replay restores the overview from its saved record instead.
@@ -3068,6 +3338,15 @@ impl ThreadView {
                 return;
             }
             AgentEvent::ToolFinished { id, .. } if self.overview_calls.remove(id) => return,
+            AgentEvent::SideAnswer { id, answer } => {
+                self.side_answered(id, answer.clone(), cx);
+                return;
+            }
+            AgentEvent::Exited { .. } => {
+                for asked in self.side_questions.iter_mut().filter(|q| q.answer.is_none()) {
+                    asked.answer = Some(Err("Claude stopped before it answered.".into()));
+                }
+            }
             _ => {}
         }
         if let AgentEvent::PermissionRequested(request) = &event
@@ -3103,6 +3382,7 @@ impl ThreadView {
             | AgentEvent::Usage { .. }
             | AgentEvent::Plan(_)
             | AgentEvent::Models(_)
+            | AgentEvent::MessageId(_)
             | AgentEvent::Modes(_) => {}
             // The prompt is saved when it's taken in, where it falls in the conversation.
             AgentEvent::MessageTaken { .. } | AgentEvent::MessageDropped { .. } => {}
@@ -3141,11 +3421,13 @@ impl ThreadView {
             && self.status == Status::Idle
             && matches!(event, AgentEvent::TextStarted | AgentEvent::TextDelta(_) | AgentEvent::ToolStarted { .. })
         {
+            self.begin_turn(cx);
             self.status = Status::Running;
         }
         match event {
             AgentEvent::TurnStarted => {
                 if !self.replaying && self.status == Status::Idle {
+                    self.begin_turn(cx);
                     self.status = Status::Running;
                 }
             }
@@ -3173,7 +3455,12 @@ impl ThreadView {
                     self.mode = mode;
                 }
             }
+            AgentEvent::MessageId(id) => self.last_message = Some(id),
             AgentEvent::SessionInfo { session_id, model } => {
+                if self.session_id.as_ref() != Some(&session_id) {
+                    // It went on in a session of its own, which now starts where it was taken to.
+                    self.resume_at = None;
+                }
                 self.session_id = Some(session_id);
                 self.model = model.or(self.model.take());
             }
@@ -3220,34 +3507,7 @@ impl ThreadView {
                 self.with_subagent(&tool_use_id, cx, |sub| sub.log.push(truncate(text.trim(), 600)));
             }
             AgentEvent::SubagentFinished { tool_use_id, status, summary, output_file } => {
-                if let Some(ix) = self.subagent_row(&tool_use_id)
-                    && let Row::Tool(tool) = &mut self.rows[ix]
-                {
-                    tool.status = if status == "completed" { ToolStatus::Done } else { ToolStatus::Failed };
-                    let sub = tool.subagent.get_or_insert_with(Subagent::default);
-                    sub.now = None;
-                    sub.finished = Some(status.clone());
-                    sub.summary = summary.clone();
-                    // The report is what the overview writer most needs from a subagent.
-                    self.plain.push(format!(
-                        "(Subagent \"{}\" {status}: {})",
-                        tool.summary,
-                        truncate(summary.as_deref().unwrap_or(""), 800)
-                    ));
-                    self.plain_current = None;
-                    self.remeasure(ix, cx);
-                } else if let Some(ix) = self.tool_row(&tool_use_id)
-                    && let Row::Tool(tool) = &mut self.rows[ix]
-                    && let Some(background) = &mut tool.background
-                {
-                    // A background shell: how it exited, and where its output is.
-                    let state = if status == "completed" { activity::State::Done } else { activity::State::Failed };
-                    background.ended = Some((state, summary.unwrap_or_else(|| capitalize(&status))));
-                    if let Some(file) = output_file {
-                        background.output_file = Some(PathBuf::from(file));
-                    }
-                    cx.notify();
-                }
+                self.subagent_finished(tool_use_id, status, summary, output_file, cx)
             }
             AgentEvent::CommandOutput { command, text } => {
                 self.current_text = None;
@@ -3262,6 +3522,9 @@ impl ThreadView {
             AgentEvent::ConversationReset => {
                 self.current_text = None;
                 self.context_tokens = None;
+                // What came before isn't in the session it goes on in.
+                self.resume_at = None;
+                self.last_message = None;
                 self.plain.push("(The user cleared Claude's context; it starts again from here.)".into());
                 self.plain_current = None;
                 self.notice(
@@ -3286,89 +3549,8 @@ impl ThreadView {
                 self.plain.push("Claude: ".into());
                 self.plain_current = Some(self.plain.len() - 1);
             }
-            AgentEvent::TextDelta(text) => {
-                let ix = match self.current_text {
-                    Some(ix) => ix,
-                    None => {
-                        let ix = self.push_text_row(false, "", cx);
-                        self.current_text = Some(ix);
-                        ix
-                    }
-                };
-                let made = match self.rows.get_mut(ix) {
-                    Some(Row::Assistant(row)) => row.push_str(&text, cx),
-                    _ => false,
-                };
-                // A replayed card gets its time from the record saved after it.
-                if made && !self.replaying {
-                    let at = chrono::Utc::now().timestamp();
-                    self.stamp_summary(at);
-                    self.write(Record::SummaryTime { at });
-                }
-                let plain = match self.plain_current {
-                    Some(plain) => plain,
-                    None => {
-                        self.plain.push("Claude: ".into());
-                        self.plain.len() - 1
-                    }
-                };
-                self.plain[plain].push_str(&text);
-                self.plain_current = Some(plain);
-                self.remeasure(ix, cx);
-            }
-            AgentEvent::ToolStarted { id, name, input } => {
-                self.current_text = None;
-                // Questions and plans get their own cards; a tool row would only repeat them.
-                if matches!(name.as_str(), "AskUserQuestion" | "ExitPlanMode") {
-                    return;
-                }
-                if matches!(name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
-                    && let Some(path) = input.get("file_path").or(input.get("notebook_path")).and_then(Value::as_str)
-                {
-                    self.touched.insert(path.to_string());
-                }
-                let summary = tool_summary(&name, &input);
-                let line = match (name.as_str(), input.get("todos").and_then(Value::as_array)) {
-                    // Claude's own task list is the best evidence for the overview's tasks.
-                    ("TodoWrite", Some(todos)) => {
-                        let items: Vec<String> = todos
-                            .iter()
-                            .filter_map(|t| {
-                                let done = t.get("status").and_then(Value::as_str) == Some("completed");
-                                Some(format!("[{}] {}", if done { "x" } else { " " }, t.get("content")?.as_str()?))
-                            })
-                            .collect();
-                        format!("(Claude updated its task list: {})", items.join("; "))
-                    }
-                    ("ReportFindings", _) => format!("(Claude reported code review findings: {summary})"),
-                    _ => format!("(Claude used {name}: {})", truncate(&summary, 300)),
-                };
-                self.plain.push(line);
-                self.plain_current = None;
-                let expanded = tool_card::opens_by_default(&name);
-                let background = is_background(&name, &input).then(Background::default);
-                let shell = tool_card::is_terminal(&name)
-                    .then(|| tool_card::ShellText::new(tool_card::command(&input).unwrap_or_default()));
-                self.push_row(
-                    Row::Tool(ToolRow {
-                        id,
-                        name,
-                        input,
-                        images: Vec::new(),
-                        shell,
-                        scroll: ScrollHandle::new(),
-                        summary,
-                        status: ToolStatus::Running,
-                        output: None,
-                        expanded,
-                        started: (!self.replaying).then(std::time::Instant::now),
-                        took: None,
-                        subagent: None,
-                        background,
-                    }),
-                    cx,
-                );
-            }
+            AgentEvent::TextDelta(text) => self.text_delta(text, cx),
+            AgentEvent::ToolStarted { id, name, input } => self.tool_started(id, name, input, cx),
             AgentEvent::ToolUpdated { id, name, input } => {
                 if let Some(ix) = self.tool_row(&id)
                     && let Row::Tool(tool) = &mut self.rows[ix]
@@ -3380,74 +3562,9 @@ impl ThreadView {
                 }
             }
             AgentEvent::ToolFinished { id, output, is_error, images, took_ms } => {
-                let images: Vec<_> = images.iter().filter_map(|image| self.tool_image(image)).collect();
-                if let Some(ix) = self.rows.iter().rposition(|r| matches!(r, Row::Tool(t) if t.id == id)) {
-                    if let Row::Tool(tool) = &mut self.rows[ix] {
-                        // A picture is the point of reading one, so its card opens.
-                        if !images.is_empty() {
-                            tool.expanded = true;
-                            tool.images = images;
-                        }
-                        if let Some(background) = &mut tool.background {
-                            if is_error {
-                                background.ended = Some((activity::State::Failed, tool_card::first_line(&output)));
-                            } else if let Some(file) = background_output_file(&output) {
-                                background.output_file = Some(file);
-                            }
-                        }
-                        // A background subagent's call returns at once ("Async agent launched");
-                        // the row stays working until the subagent itself finishes.
-                        if tool.subagent.as_ref().is_some_and(|s| s.finished.is_none()) && !is_error {
-                            self.remeasure(ix, cx);
-                            return;
-                        }
-                        tool.status = if is_error { ToolStatus::Failed } else { ToolStatus::Done };
-                        tool.took = took_ms.map(std::time::Duration::from_millis);
-                        if let Some(shell) = &mut tool.shell {
-                            shell.finish(&output, is_error);
-                        }
-                        let command = tool_card::command(&tool.input).unwrap_or_default();
-                        if !self.replaying && !is_error && tool.name == "Bash" && crate::tracked::opens_pr(command) {
-                            let urls = crate::tracked::pr_links(&output);
-                            if !urls.is_empty() {
-                                cx.emit(ThreadOpenedPrs { urls, folder: crate::tracked::command_folder(command) });
-                            }
-                        }
-                        if is_error {
-                            self.plain.push(format!("({} failed: {})", tool.name, truncate(&output, 240)));
-                            self.plain_current = None;
-                        }
-                        tool.output = Some(output);
-                    }
-                    self.remeasure(ix, cx);
-                }
+                self.tool_finished(id, output, is_error, images, took_ms, cx)
             }
-            AgentEvent::PermissionRequested(request) => {
-                self.current_text = None;
-                let kind = match request.tool_name.as_str() {
-                    "AskUserQuestion" => QuestionCard::parse(&request.input, cx)
-                        .map(|card| ApprovalKind::Question(Box::new(card)))
-                        .unwrap_or(ApprovalKind::Tool),
-                    "ExitPlanMode" => match request.input.get("plan").and_then(Value::as_str) {
-                        Some(plan) => {
-                            self.plain.push(format!("(Claude proposed a plan:\n{})", truncate(plan, 1500)));
-                            let plan = plan.to_string();
-                            ApprovalKind::Plan(cx.new(|cx| TextViewState::markdown(&plan, cx).selectable(true)))
-                        }
-                        None => ApprovalKind::Tool,
-                    },
-                    crate::agent::ELICITATION_TOOL => {
-                        ApprovalKind::Elicitation(Box::new(ElicitationCard::parse(&request.input)))
-                    }
-                    _ => ApprovalKind::Tool,
-                };
-                if !self.replaying {
-                    let needs_you = self.approval_needs_you(&request, &kind);
-                    cx.emit(needs_you);
-                }
-                self.push_row(Row::Approval(ApprovalRow { request, kind, outcome: None, feedback: None }), cx);
-                self.status = Status::AwaitingApproval;
-            }
+            AgentEvent::PermissionRequested(request) => self.permission_requested(request, cx),
             AgentEvent::PermissionWithdrawn { id } => {
                 if let Some(ix) = self.rows.iter().position(|r| matches!(r, Row::Approval(a) if a.request.id == id)) {
                     if let Row::Approval(row) = &mut self.rows[ix]
@@ -3491,67 +3608,7 @@ impl ThreadView {
             }
             AgentEvent::CostEstimate(dollars) => self.cost_estimate += dollars,
             AgentEvent::TurnFinished { cost_usd, process_total_usd, duration_ms, is_error, error } => {
-                // Older transcripts kept the process's running total; a smaller one is a new
-                // process, counting from zero again.
-                let cost_usd = cost_usd.or_else(|| {
-                    let total = process_total_usd?;
-                    let turn = if total >= self.legacy_total { total - self.legacy_total } else { total };
-                    self.legacy_total = total;
-                    Some(turn)
-                });
-                self.current_text = None;
-                self.status = Status::Idle;
-                self.overview_calls.clear();
-                // An agent that closed the turn with its own update (now cleared) needs no helper.
-                if !(std::mem::take(&mut self.overview_by_agent) && self.overview.now.is_none()) {
-                    self.update_overview(cx);
-                }
-                // Spending limits only come from get_usage, so ask again after each turn.
-                if let (false, Some(agent)) = (self.replaying, &self.agent) {
-                    let _ = agent.request_usage();
-                }
-                // Claude Code's figure replaces the running estimate. A turn without one (a slash
-                // command) leaves it waiting: a background subagent may still be running up cost.
-                if let Some(cost) = cost_usd {
-                    self.cost_usd += cost;
-                    self.cost_estimate = 0.0;
-                }
-                // A turn the user stopped themselves needs no telling, nor one that made way for a
-                // message sent now; one with messages still to answer isn't finished.
-                let stopped = std::mem::take(&mut self.interrupted);
-                if !self.replaying && !is_error && !stopped && !self.making_way && self.handoff_from.take().is_some() {
-                    self.handoff = None;
-                    cx.emit(ThreadChanged);
-                }
-                let made_way = std::mem::take(&mut self.making_way);
-                if !self.replaying && !stopped && !made_way {
-                    let (kind, detail) = match (is_error, &error) {
-                        (true, Some(error)) => (AttentionKind::Stopped, format!("The turn failed: {error}")),
-                        (true, None) => (AttentionKind::Stopped, "The turn failed.".into()),
-                        (false, _) => (AttentionKind::Finished, self.last_reply().unwrap_or_default()),
-                    };
-                    if kind != AttentionKind::Finished || self.waiting.is_empty() {
-                        cx.emit(ThreadNeedsYou { kind, detail: one_line(&detail, NEEDS_YOU_DETAIL) });
-                    }
-                }
-                if is_error && !made_way {
-                    self.notice(NoticeKind::Error, error.unwrap_or_else(|| "The turn failed.".into()), cx);
-                }
-                let mut parts = Vec::new();
-                // A local slash command's turn has no cost or time; a footer would only name the model.
-                if let Some(model) = self.model.as_ref().filter(|_| cost_usd.is_some() || duration_ms.is_some()) {
-                    parts.push(short_model(model));
-                }
-                if let Some(cost) = cost_usd {
-                    parts.push(format!("${cost:.4}"));
-                }
-                if let Some(ms) = duration_ms {
-                    parts.push(format!("{:.1}s", ms as f64 / 1000.0));
-                }
-                if !parts.is_empty() {
-                    self.push_row(Row::Footer(parts.join(" · ").into()), cx);
-                }
-                self.release_waiting(cx);
+                self.turn_finished(cost_usd, process_total_usd, duration_ms, is_error, error, cx)
             }
             AgentEvent::MessageTaken { id } => {
                 if let Some(ix) = self.waiting.iter().position(|w| w.id == id) {
@@ -3581,43 +3638,351 @@ impl ThreadView {
                 }
             }
             AgentEvent::Error(message) => self.notice(NoticeKind::Error, message, cx),
-            AgentEvent::Exited { code, stderr } => {
-                self.agent = None;
-                self._pump = None;
-                crate::usage::Usage::finish_refresh(cx, &self.usage_key());
-                self.end_orphaned_shells();
-                self.retire_approvals();
-                self.current_text = None;
-                // The turn it was on won't report its cost now; keep what it was estimated at.
-                self.cost_usd += std::mem::take(&mut self.cost_estimate);
-                if self.status != Status::Idle || code.is_some_and(|c| c != 0) {
-                    let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
-                    let code = code.map_or("a signal".to_string(), |c| format!("code {c}"));
-                    if !std::mem::take(&mut self.interrupted) && !self.replaying {
-                        let why = format!("{}'s process exited ({code}). {detail}", self.agent_kind.label());
-                        cx.emit(ThreadNeedsYou {
-                            kind: AttentionKind::Stopped,
-                            detail: one_line(&why, NEEDS_YOU_DETAIL),
-                        });
-                    }
-                    self.notice(
-                        NoticeKind::Error,
-                        format!(
-                            "{} stopped ({code}). {detail} Sending another message resumes the conversation.",
-                            self.agent_kind.label()
-                        ),
-                        cx,
-                    );
-                }
-                self.status = Status::Idle;
-                self.making_way = false;
-                // Messages it hadn't read yet went with it; they're kept for sending again.
-                for message in std::mem::take(&mut self.waiting) {
-                    self.give_back(message);
-                }
-            }
+            // Taken in `handle`, before anything is saved.
+            AgentEvent::SideAnswer { .. } => {}
+            AgentEvent::Exited { code, stderr } => self.exited(code, stderr, cx),
         }
         cx.notify();
+    }
+
+    /// The process ended. Sending another message starts a new one.
+    fn exited(&mut self, code: Option<i32>, stderr: String, cx: &mut Context<Self>) {
+        self.cut_turn_short(cx);
+        // It never got to the message it was to go back to: start over, told of the conversation.
+        let lost = self.resume_at.is_some()
+            && !self.replaying
+            && ["No message found", "No conversation found"].iter().any(|why| stderr.contains(why));
+        if lost {
+            self.start_over();
+        }
+        self.agent = None;
+        self._pump = None;
+        crate::usage::Usage::finish_refresh(cx, &self.usage_key());
+        self.end_orphaned_shells();
+        self.retire_approvals();
+        self.current_text = None;
+        // The turn it was on won't report its cost now; keep what it was estimated at.
+        self.cost_usd += std::mem::take(&mut self.cost_estimate);
+        if self.status != Status::Idle || code.is_some_and(|c| c != 0) {
+            let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+            let code = code.map_or("a signal".to_string(), |c| format!("code {c}"));
+            if !std::mem::take(&mut self.interrupted) && !self.replaying {
+                let why = format!("{}'s process exited ({code}). {detail}", self.agent_kind.label());
+                cx.emit(ThreadNeedsYou { kind: AttentionKind::Stopped, detail: one_line(&why, NEEDS_YOU_DETAIL) });
+            }
+            self.notice(
+                NoticeKind::Error,
+                format!(
+                    "{} stopped ({code}). {detail} {}",
+                    self.agent_kind.label(),
+                    if lost {
+                        "Sending the message again starts a new session, with this conversation as context."
+                    } else {
+                        "Sending another message resumes the conversation."
+                    }
+                ),
+                cx,
+            );
+        }
+        self.status = Status::Idle;
+        self.making_way = false;
+        // Messages it hadn't read yet went with it; they're kept for sending again.
+        for message in std::mem::take(&mut self.waiting) {
+            self.give_back(message);
+        }
+    }
+
+    /// The agent's session can't be continued: the next message starts a new one, with the
+    /// conversation as context.
+    fn start_over(&mut self) {
+        self.session_id = None;
+        self.resume_at = None;
+        self.last_message = None;
+        self.handoff_from = Some(self.agent_kind);
+        let transcript = self.files_dir.as_ref().map(|dir| dir.with_extension("jsonl"));
+        self.handoff =
+            Some(crate::handoff::agent_context(&self.plain, &self.overview, &self.touched, transcript.as_deref()));
+    }
+
+    /// The turn is over: settle its cost, say what needs saying, and go on to waiting messages.
+    fn turn_finished(
+        &mut self,
+        cost_usd: Option<f64>,
+        process_total_usd: Option<f64>,
+        duration_ms: Option<u64>,
+        is_error: bool,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // Older transcripts kept the process's running total; a smaller one is a new
+        // process, counting from zero again.
+        let cost_usd = cost_usd.or_else(|| {
+            let total = process_total_usd?;
+            let turn = if total >= self.legacy_total { total - self.legacy_total } else { total };
+            self.legacy_total = total;
+            Some(turn)
+        });
+        self.end_turn(cx);
+        self.current_text = None;
+        self.status = Status::Idle;
+        self.overview_calls.clear();
+        // An agent that closed the turn with its own update (now cleared) needs no helper.
+        if !(std::mem::take(&mut self.overview_by_agent) && self.overview.now.is_none()) {
+            self.update_overview(cx);
+        }
+        // Spending limits only come from get_usage, so ask again after each turn.
+        if let (false, Some(agent)) = (self.replaying, &self.agent) {
+            let _ = agent.request_usage();
+        }
+        // Claude Code's figure replaces the running estimate. A turn without one (a slash
+        // command) leaves it waiting: a background subagent may still be running up cost.
+        if let Some(cost) = cost_usd {
+            self.cost_usd += cost;
+            self.cost_estimate = 0.0;
+        }
+        // A turn the user stopped themselves needs no telling, nor one that made way for a
+        // message sent now; one with messages still to answer isn't finished.
+        let stopped = std::mem::take(&mut self.interrupted);
+        if !self.replaying && !is_error && !stopped && !self.making_way && self.handoff_from.take().is_some() {
+            self.handoff = None;
+            cx.emit(ThreadChanged);
+        }
+        let made_way = std::mem::take(&mut self.making_way);
+        if !self.replaying && !stopped && !made_way {
+            let (kind, detail) = match (is_error, &error) {
+                (true, Some(error)) => (AttentionKind::Stopped, format!("The turn failed: {error}")),
+                (true, None) => (AttentionKind::Stopped, "The turn failed.".into()),
+                (false, _) => (AttentionKind::Finished, self.last_reply().unwrap_or_default()),
+            };
+            if kind != AttentionKind::Finished || self.waiting.is_empty() {
+                cx.emit(ThreadNeedsYou { kind, detail: one_line(&detail, NEEDS_YOU_DETAIL) });
+            }
+        }
+        if is_error && !made_way {
+            self.notice(NoticeKind::Error, error.unwrap_or_else(|| "The turn failed.".into()), cx);
+        }
+        let mut parts = Vec::new();
+        // A local slash command's turn has no cost or time; a footer would only name the model.
+        if let Some(model) = self.model.as_ref().filter(|_| cost_usd.is_some() || duration_ms.is_some()) {
+            parts.push(short_model(model));
+        }
+        if let Some(cost) = cost_usd {
+            parts.push(format!("${cost:.4}"));
+        }
+        if let Some(ms) = duration_ms {
+            parts.push(format!("{:.1}s", ms as f64 / 1000.0));
+        }
+        if !parts.is_empty() {
+            self.push_row(Row::Footer(parts.join(" · ").into()), cx);
+        }
+        self.release_waiting(cx);
+    }
+
+    /// The agent asks for approval, or has a question or a plan.
+    fn permission_requested(&mut self, request: crate::agent::PermissionRequest, cx: &mut Context<Self>) {
+        self.current_text = None;
+        let kind = match request.tool_name.as_str() {
+            "AskUserQuestion" => QuestionCard::parse(&request.input, cx)
+                .map(|card| ApprovalKind::Question(Box::new(card)))
+                .unwrap_or(ApprovalKind::Tool),
+            "ExitPlanMode" => match request.input.get("plan").and_then(Value::as_str) {
+                Some(plan) => {
+                    self.plain.push(format!("(Claude proposed a plan:\n{})", truncate(plan, 1500)));
+                    let plan = plan.to_string();
+                    ApprovalKind::Plan(cx.new(|cx| TextViewState::markdown(&plan, cx).selectable(true)))
+                }
+                None => ApprovalKind::Tool,
+            },
+            crate::agent::ELICITATION_TOOL => {
+                ApprovalKind::Elicitation(Box::new(ElicitationCard::parse(&request.input)))
+            }
+            _ => ApprovalKind::Tool,
+        };
+        if !self.replaying {
+            let needs_you = self.approval_needs_you(&request, &kind);
+            cx.emit(needs_you);
+        }
+        self.push_row(Row::Approval(ApprovalRow { request, kind, outcome: None, feedback: None }), cx);
+        self.status = Status::AwaitingApproval;
+    }
+
+    /// A tool call ended: complete its card.
+    fn tool_finished(
+        &mut self,
+        id: String,
+        output: String,
+        is_error: bool,
+        images: Vec<crate::agent::ToolImage>,
+        took_ms: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let images: Vec<_> = images.iter().filter_map(|image| self.tool_image(image)).collect();
+        if let Some(ix) = self.rows.iter().rposition(|r| matches!(r, Row::Tool(t) if t.id == id)) {
+            if let Row::Tool(tool) = &mut self.rows[ix] {
+                // A picture is the point of reading one, so its card opens.
+                if !images.is_empty() {
+                    tool.expanded = true;
+                    tool.images = images;
+                }
+                if let Some(background) = &mut tool.background {
+                    if is_error {
+                        background.ended = Some((activity::State::Failed, tool_card::first_line(&output)));
+                    } else if let Some(file) = background_output_file(&output) {
+                        background.output_file = Some(file);
+                    }
+                }
+                // A background subagent's call returns at once ("Async agent launched");
+                // the row stays working until the subagent itself finishes.
+                if tool.subagent.as_ref().is_some_and(|s| s.finished.is_none()) && !is_error {
+                    self.remeasure(ix, cx);
+                    return;
+                }
+                tool.status = if is_error { ToolStatus::Failed } else { ToolStatus::Done };
+                tool.took = took_ms.map(std::time::Duration::from_millis);
+                if let Some(shell) = &mut tool.shell {
+                    shell.finish(&output, is_error);
+                }
+                let command = tool_card::command(&tool.input).unwrap_or_default();
+                if !self.replaying && !is_error && tool.name == "Bash" && crate::tracked::opens_pr(command) {
+                    let urls = crate::tracked::pr_links(&output);
+                    if !urls.is_empty() {
+                        cx.emit(ThreadOpenedPrs { urls, folder: crate::tracked::command_folder(command) });
+                    }
+                }
+                if is_error {
+                    self.plain.push(format!("({} failed: {})", tool.name, truncate(&output, 240)));
+                    self.plain_current = None;
+                }
+                tool.output = Some(output);
+            }
+            self.remeasure(ix, cx);
+        }
+    }
+
+    /// A tool call began: add its card.
+    fn tool_started(&mut self, id: String, name: String, input: Value, cx: &mut Context<Self>) {
+        self.current_text = None;
+        // Questions and plans get their own cards; a tool row would only repeat them.
+        if matches!(name.as_str(), "AskUserQuestion" | "ExitPlanMode") {
+            return;
+        }
+        if matches!(name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+            && let Some(path) = input.get("file_path").or(input.get("notebook_path")).and_then(Value::as_str)
+        {
+            self.touched.insert(path.to_string());
+        }
+        let summary = tool_summary(&name, &input);
+        let line = match (name.as_str(), input.get("todos").and_then(Value::as_array)) {
+            // Claude's own task list is the best evidence for the overview's tasks.
+            ("TodoWrite", Some(todos)) => {
+                let items: Vec<String> = todos
+                    .iter()
+                    .filter_map(|t| {
+                        let done = t.get("status").and_then(Value::as_str) == Some("completed");
+                        Some(format!("[{}] {}", if done { "x" } else { " " }, t.get("content")?.as_str()?))
+                    })
+                    .collect();
+                format!("(Claude updated its task list: {})", items.join("; "))
+            }
+            ("ReportFindings", _) => format!("(Claude reported code review findings: {summary})"),
+            _ => format!("(Claude used {name}: {})", truncate(&summary, 300)),
+        };
+        self.plain.push(line);
+        self.plain_current = None;
+        let expanded = tool_card::opens_by_default(&name);
+        let background = is_background(&name, &input).then(Background::default);
+        let shell = tool_card::is_terminal(&name)
+            .then(|| tool_card::ShellText::new(tool_card::command(&input).unwrap_or_default()));
+        self.push_row(
+            Row::Tool(ToolRow {
+                id,
+                name,
+                input,
+                images: Vec::new(),
+                shell,
+                scroll: ScrollHandle::new(),
+                summary,
+                status: ToolStatus::Running,
+                output: None,
+                expanded,
+                started: (!self.replaying).then(std::time::Instant::now),
+                took: None,
+                subagent: None,
+                background,
+            }),
+            cx,
+        );
+    }
+
+    /// A subagent or background shell ended.
+    fn subagent_finished(
+        &mut self,
+        tool_use_id: String,
+        status: String,
+        summary: Option<String>,
+        output_file: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.subagent_row(&tool_use_id)
+            && let Row::Tool(tool) = &mut self.rows[ix]
+        {
+            tool.status = if status == "completed" { ToolStatus::Done } else { ToolStatus::Failed };
+            let sub = tool.subagent.get_or_insert_with(Subagent::default);
+            sub.now = None;
+            sub.finished = Some(status.clone());
+            sub.summary = summary.clone();
+            // The report is what the overview writer most needs from a subagent.
+            self.plain.push(format!(
+                "(Subagent \"{}\" {status}: {})",
+                tool.summary,
+                truncate(summary.as_deref().unwrap_or(""), 800)
+            ));
+            self.plain_current = None;
+            self.remeasure(ix, cx);
+        } else if let Some(ix) = self.tool_row(&tool_use_id)
+            && let Row::Tool(tool) = &mut self.rows[ix]
+            && let Some(background) = &mut tool.background
+        {
+            // A background shell: how it exited, and where its output is.
+            let state = if status == "completed" { activity::State::Done } else { activity::State::Failed };
+            background.ended = Some((state, summary.unwrap_or_else(|| capitalize(&status))));
+            if let Some(file) = output_file {
+                background.output_file = Some(PathBuf::from(file));
+            }
+            cx.notify();
+        }
+    }
+
+    /// More of the reply arrived.
+    fn text_delta(&mut self, text: String, cx: &mut Context<Self>) {
+        let ix = match self.current_text {
+            Some(ix) => ix,
+            None => {
+                let ix = self.push_text_row(false, "", cx);
+                self.current_text = Some(ix);
+                ix
+            }
+        };
+        let made = match self.rows.get_mut(ix) {
+            Some(Row::Assistant(row)) => row.push_str(&text, cx),
+            _ => false,
+        };
+        // A replayed card gets its time from the record saved after it.
+        if made && !self.replaying {
+            let at = chrono::Utc::now().timestamp();
+            self.stamp_summary(at);
+            self.write(Record::SummaryTime { at });
+        }
+        let plain = match self.plain_current {
+            Some(plain) => plain,
+            None => {
+                self.plain.push("Claude: ".into());
+                self.plain.len() - 1
+            }
+        };
+        self.plain[plain].push_str(&text);
+        self.plain_current = Some(plain);
+        self.remeasure(ix, cx);
     }
 
     /// The turn is over. Claude Code goes on to the messages it holds by itself; for an agent
@@ -3836,6 +4201,8 @@ impl ThreadView {
                 .justify_end()
                 .child(
                     v_flex()
+                        .id(("user-message", ix))
+                        .context_menu(message_menu(cx.entity().downgrade(), self.message_number(ix)))
                         .max_w(relative(0.8))
                         .gap_2()
                         .px_3()
@@ -3978,7 +4345,7 @@ impl ThreadView {
                 if pending && !card.dismissed && self.waiting_question() == Some(ix) {
                     return pad(header.rounded_b(inner_radius)).into_any_element();
                 }
-                let questions = card.questions.iter().map(|q| {
+                let questions = card.questions.iter().enumerate().map(|(n, q)| {
                     // The question wraps beside its header chip rather than running off the card.
                     h_flex()
                         .items_start()
@@ -3992,7 +4359,7 @@ impl ThreadView {
                                     .bg(secondary)
                                     .text_xs()
                                     .text_color(muted)
-                                    .child(q.header.clone()),
+                                    .child(self.marked(ix, n * 2, &q.header, cx)),
                             )
                         })
                         .child(
@@ -4002,7 +4369,7 @@ impl ThreadView {
                                 .min_w_0()
                                 .text_sm()
                                 .text_color(fg)
-                                .child(q.question.clone()),
+                                .child(self.marked(ix, n * 2 + 1, &q.question, cx)),
                         )
                 });
                 pad(div())
@@ -4024,7 +4391,8 @@ impl ThreadView {
                                     .children(questions)
                                     .map(|el| match outcome {
                                         Some(outcome) => {
-                                            el.child(div().text_sm().text_color(muted).child(outcome.clone()))
+                                            let outcome = self.marked(ix, card.questions.len() * 2, outcome, cx);
+                                            el.child(div().text_sm().text_color(muted).child(outcome))
                                         }
                                         None => el.child(
                                             h_flex()
@@ -4396,6 +4764,7 @@ impl ThreadView {
 
     fn render_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.restore_given_back(window, cx);
+        self.refresh_find(cx);
         let bg = cx.theme().background;
         let (kind, activity) = self.status_label();
         let working = (kind == ActivityKind::Tool
@@ -4446,7 +4815,7 @@ impl ThreadView {
             .icon(gpui_kit::assets::IconName::ChevronDown)
             .dropdown_menu({
                 let (menus, thread, account_id, account_name) =
-                    (menus.clone(), thread.clone(), account_id.clone(), account_name.clone());
+                    (menus.clone(), thread.clone(), account_id, account_name);
                 move |menu, _window, _cx| {
                     let mut menu = menu;
                     if menus.agents.len() > 1 {
@@ -4593,7 +4962,7 @@ impl ThreadView {
             .label(self.model_label())
             .icon(gpui_kit::assets::IconName::ChevronDown)
             .dropdown_menu({
-                let (menus, thread) = (menus.clone(), thread.clone());
+                let (menus, thread) = (menus, thread);
                 let (choice, effort) = (self.model_choice.clone(), self.effort.clone());
                 let efforts = self.model_info().map(|m| m.efforts.clone()).unwrap_or_default();
                 move |menu, _window, _cx| {
@@ -4686,6 +5055,18 @@ impl ThreadView {
             .on_action(cx.listener(|this, _: &PreviousMessage, _, cx| this.step_message(MessageStep::Previous, cx)))
             .on_action(cx.listener(|this, _: &NextMessage, _, cx| this.step_message(MessageStep::Next, cx)))
             .on_action(cx.listener(|this, _: &LastMessage, _, cx| this.step_message(MessageStep::Last, cx)))
+            .on_action(cx.listener(|this, _: &Rewind, _, cx| {
+                // The message picked with Alt+Up and Alt+Down, else the latest.
+                let picked = this.message_pin;
+                cx.emit(ThreadAction::Rewind(picked));
+            }))
+            .on_action(cx.listener(|this, _: &TurnChanges, _, cx| {
+                if let Some(n) = this.message_pin.or(this.message_rows().len().checked_sub(1)) {
+                    cx.emit(ThreadAction::TurnChanges(n));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindNext, window, cx| this.find_next(window, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| this.find_previous(window, cx)))
             .on_action(cx.listener(|this, _: &ApprovePermission, window, cx| {
                 this.answer_permission(Decision::Approve, window, cx)
             }))
@@ -4708,6 +5089,7 @@ impl ThreadView {
             .size_full()
             .rounded_t(px(crate::panes::CONTENT_RADIUS))
             .bg(bg)
+            .children(self.render_find(cx))
             .child(
                 div()
                     .relative()
@@ -4961,6 +5343,8 @@ impl ThreadView {
                 this.message_pin = None;
                 this.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
             }));
+        let find = button("message-find", IconName::Search, "Find in this thread", "find_next", false)
+            .on_click(cx.listener(|this, _, window, cx| this.find_next(window, cx)));
         let (thread, current) = (cx.entity(), nav.current);
         let list = Button::new("message-list").ghost().xsmall().label(label).rounded(radius).dropdown_menu_with_anchor(
             Anchor::BottomRight,
@@ -5017,6 +5401,21 @@ impl ThreadView {
             .child(div().flex_shrink_0().child(next))
             .when(show_ends, |el| el.child(div().flex_shrink_0().child(last)))
             .child(div().flex_shrink_0().w_px().h_3p5().mx_0p5().bg(border))
+            .child(div().flex_shrink_0().child(find))
+            .when_some(self.watching.clone(), |el, (label, status)| {
+                el.child(
+                    Button::new("watching")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Eye)
+                        .label(label)
+                        .tooltip(format!("Watching {status}. Click to stop."))
+                        .rounded(radius)
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(ThreadAction::Watch(crate::watch::Target::Off));
+                        })),
+                )
+            })
             .child(div().flex_shrink_0().child(end))
             .into_any_element()
     }
@@ -5179,7 +5578,18 @@ impl ThreadView {
                             .child(footnote(gpui_kit::assets::IconName::Folder, self.menus.project_dir.clone()))
                             .child(div().flex_1())
                             .when_some(self.menus.branch.clone(), |el, branch| {
-                                el.child(footnote(gpui_kit::assets::IconName::GitBranch, branch))
+                                el.child(
+                                    Button::new("new-worktree")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(gpui_kit::assets::IconName::GitBranchPlus)
+                                        .label("New worktree")
+                                        .tooltip("Start this thread on its own branch and folder")
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(Box::new(crate::workspace::NewWorktree), cx)
+                                        }),
+                                )
+                                .child(footnote(gpui_kit::assets::IconName::GitBranch, branch))
                             })
                             .child(footnote(gpui_kit::assets::IconName::Shield, self.mode_choice(self.mode).name)),
                     )
@@ -5190,6 +5600,23 @@ impl ThreadView {
 }
 
 /// gpui's image format for a media type (`image/png` ...); PNG when unknown.
+/// The menu of one of the user's messages.
+fn message_menu(
+    thread: WeakEntity<ThreadView>,
+    message: usize,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let item = |label: &str, action: ThreadAction| {
+            let thread = thread.clone();
+            PopupMenuItem::new(label.to_owned()).on_click(move |_, _, cx| {
+                let _ = thread.update(cx, |_, cx| cx.emit(action.clone()));
+            })
+        };
+        menu.item(item("Go back to here or fork…", ThreadAction::Rewind(Some(message))))
+            .item(item("Show what this turn changed", ThreadAction::TurnChanges(message)))
+    }
+}
+
 fn image_format(media_type: &str) -> gpui_kit::ImageFormat {
     match media_type {
         "image/jpeg" | "image/jpg" => gpui_kit::ImageFormat::Jpeg,
@@ -5875,6 +6302,42 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[gpui_kit::test]
+    fn a_session_that_cannot_go_back_is_replaced_and_every_turn_ends(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let setup = super::ThreadSetup {
+            transcript: Some(path.clone()),
+            session_id: Some("s".into()),
+            resume_at: Some("gone".into()),
+            ..Default::default()
+        };
+        let (window, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let thread =
+            cx.update(|window, cx| cx.new(|cx| ThreadView::open(setup, Backend::Scripted(Vec::new()), window, cx)));
+        thread.update(cx, |t, cx| {
+            t.attach_scripted(queueing_agent());
+            t.send("Go on", cx);
+            let stderr = "No message found with message.uuid of: gone\n".into();
+            t.handle(AgentEvent::Exited { code: Some(1), stderr }, cx);
+            assert!(t.session_id.is_none() && t.resume_at.is_none() && t.has_pending_handoff());
+
+            // /clear: what was said before isn't in the session from then on.
+            t.attach_scripted(queueing_agent());
+            t.send("/clear", cx);
+            t.last_message = Some("before".into());
+            t.handle(AgentEvent::ConversationReset, cx);
+            assert_eq!(t.last_message, None);
+            t.set_account("work", "Work", None, cx);
+            assert!(t.turn.is_none());
+        });
+        let records = crate::store::read_transcript(&path);
+        let ends = records.iter().filter(|r| matches!(r, crate::store::Record::TurnEnd { .. })).count();
+        let starts = records.iter().filter(|r| matches!(r, crate::store::Record::TurnStart { .. })).count();
+        assert_eq!((starts, ends), (2, 2), "{records:?}");
     }
 
     #[gpui_kit::test]
@@ -7113,6 +7576,60 @@ mod tests {
             calls(&thread, cx).contains(&ScriptedCall::Prompt("/context".into())),
             "sent as typed, for Claude to run"
         );
+    }
+
+    #[gpui_kit::test]
+    fn btw_asks_during_a_turn_and_stays_out_of_the_conversation(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let side = |thread: &Entity<ThreadView>, cx: &mut VisualTestContext| {
+            let all = calls(thread, cx);
+            all.into_iter()
+                .filter_map(|c| if let ScriptedCall::Side(q) = c { Some(q) } else { None })
+                .collect::<Vec<_>>()
+        };
+        type_into_prompt(&thread, "/btw too early?", cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(thread.read_with(cx, |t, _| t.is_fresh() && matches!(t.side_questions()[0].answer, Some(Err(_)))));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        thread.update(cx, |t, cx| {
+            t.send("Work", cx);
+            t.session_id = Some("s".into());
+        });
+        let rows = thread.read_with(cx, |t, _| (t.rows.len(), t.status));
+        thread.update_in(cx, |t, window, cx| t.prompt.update(cx, |p, cx| p.focus(window, cx)));
+        type_into_prompt(&thread, "/btw What changed?", cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(side(&thread, cx), ["What changed?"]);
+        thread.update(cx, |t, cx| {
+            t.handle(AgentEvent::SideAnswer { id: "side-1".into(), answer: Ok("Two files.".into()) }, cx)
+        });
+        // A follow-up from the dialog knows what was said before.
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_input("Which?");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let asked = side(&thread, cx);
+        assert!(asked[1].contains("Two files.") && asked[1].ends_with("Which?"), "{asked:?}");
+        assert_eq!(thread.read_with(cx, |t, _| (t.rows.len(), t.status)), rows, "nothing joined the conversation");
+        assert!(thread.read_with(cx, |t, _| !t.plain.iter().any(|l| format!("{l:?}").contains("Two files"))));
+
+        cx.simulate_keystrokes("alt-a");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        let (labels, texts) = thread.read_with(cx, |t, _| t.quote_parts());
+        assert_eq!(labels, ["btw: What changed?"]);
+        assert!(texts[0].contains("Two files."));
+        // The one left over fails when the agent goes.
+        thread.update(cx, |t, cx| t.handle(AgentEvent::Exited { code: Some(0), stderr: String::new() }, cx));
+        assert!(thread.read_with(cx, |t, _| t.side_questions().iter().all(|q| q.answer.is_some())));
     }
 
     #[gpui_kit::test]

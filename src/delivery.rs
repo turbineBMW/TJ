@@ -16,6 +16,12 @@ pub struct Commands {
     pub run: String,
     pub checks: String,
     pub setup: String,
+    /// How to make and remove a worktree of the repository. Plain Git when empty; `None` until
+    /// the user has saved a choice, so a script found in the repository can be suggested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_create: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_remove: Option<String>,
 }
 
 impl Commands {
@@ -25,7 +31,7 @@ impl Commands {
             Self {
                 run: "cargo run".into(),
                 checks: "cargo fmt\ncargo clippy --all-targets -- -D warnings\ncargo test".into(),
-                setup: String::new(),
+                ..Self::default()
             }
         } else {
             Self::default()
