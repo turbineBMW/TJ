@@ -106,6 +106,14 @@ pub static COMMANDS: &[Command] = &[
     command!("create_pr", "Create pull request", Projects, WS, ["ctrl-alt-g"], workspace::CreatePullRequest),
     command!("open_notes", "Open the project's notes", Projects, WS, ["ctrl-shift-n"], workspace::OpenNotes),
     command!(
+        "open_ecosystem",
+        "Open the project's ecosystem, or start one",
+        Projects,
+        WS,
+        ["ctrl-shift-e"],
+        workspace::OpenEcosystem
+    ),
+    command!(
         "open_markdown",
         "Open the Markdown file Claude mentioned last",
         Projects,

@@ -14,6 +14,8 @@ mod composer;
 mod council;
 mod delivery;
 mod demo;
+mod ecosystem;
+mod ecosystem_view;
 mod fix_prompt;
 mod fonts;
 mod github;
@@ -95,6 +97,8 @@ struct Args {
     notes: bool,
     /// Open the usage history.
     usage: bool,
+    /// Open the project's ecosystem.
+    ecosystem: bool,
 }
 
 impl Args {
@@ -112,6 +116,7 @@ impl Args {
             github: args.iter().any(|a| a == "--github"),
             notes: args.iter().any(|a| a == "--notes"),
             usage: args.iter().any(|a| a == "--usage"),
+            ecosystem: args.iter().any(|a| a == "--ecosystem"),
         }
     }
 
@@ -144,6 +149,7 @@ impl Args {
             github: self.github,
             notes: self.notes,
             usage: self.usage,
+            ecosystem: self.ecosystem,
         }
     }
 }

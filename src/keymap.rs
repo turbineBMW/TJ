@@ -28,6 +28,8 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(crate::usage_view::bindings());
     // Moving through tracked pull requests and acting on them in the PRs tab.
     cx.bind_keys(crate::prs_view::bindings());
+    // Moving through an ecosystem's change sets and projects.
+    cx.bind_keys(crate::ecosystem_view::bindings());
     // Searching one project's threads or all of them, in the search dialog.
     cx.bind_keys(crate::search_view::bindings());
     // The shortcuts settings can change: Vmux's pane and tab keys inside the main area, and the

@@ -16,6 +16,7 @@ use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use crate::agent_slot::AgentSlot;
 use crate::changes::ReviewView;
+use crate::ecosystem_view::EcosystemView;
 use crate::github_view::GitHubView;
 use crate::notes_view::NotesView;
 use crate::store::{AreaLayout, SplitDirection, SplitLayout, TabState};
@@ -152,6 +153,8 @@ pub enum View {
     Notes(Entity<NotesView>),
     /// Every project's usage; the same view in each project's tabs.
     Usage(Entity<UsageView>),
+    /// The page of the project's ecosystem; the same view in each of its projects' tabs.
+    Ecosystem(Entity<EcosystemView>),
 }
 
 impl View {
@@ -163,6 +166,7 @@ impl View {
             View::GitHub(github) => github.entity_id(),
             View::Notes(notes) => notes.entity_id(),
             View::Usage(usage) => usage.entity_id(),
+            View::Ecosystem(ecosystem) => ecosystem.entity_id(),
         }
     }
 
@@ -176,6 +180,7 @@ impl View {
             View::GitHub(_) => TabState::GitHub,
             View::Notes(_) => TabState::Notes,
             View::Usage(_) => TabState::Usage,
+            View::Ecosystem(_) => TabState::Ecosystem,
         }
     }
 
@@ -427,6 +432,7 @@ struct Placed {
     github: bool,
     notes: bool,
     usage: bool,
+    ecosystem: bool,
 }
 
 /// Something the workspace acts on.
@@ -498,6 +504,7 @@ impl Panes {
         review: Entity<ReviewView>,
         github: Entity<GitHubView>,
         notes: Entity<NotesView>,
+        ecosystem: Option<Entity<EcosystemView>>,
         start: Start,
         shell: Option<Shell>,
         window: &mut Window,
@@ -529,9 +536,10 @@ impl Panes {
             agent.update(cx, |a, cx| a.set_thread(&id, view, cx));
         }
         if let Some(layout) = layout {
-            let mut placed = Placed::default();
+            // Dropped when the project left its ecosystem.
+            let mut placed = Placed { ecosystem: ecosystem.is_none(), ..Default::default() };
             for tab in &layout.tabs {
-                if let Some(root) = this.restore(tab, &mut placed, window, cx) {
+                if let Some(root) = this.restore(tab, &mut placed, &ecosystem, window, cx) {
                     let id = this.next_id();
                     this.tabs.push(Tab::new(id, root));
                 }
@@ -558,6 +566,7 @@ impl Panes {
         &mut self,
         layout: &SplitLayout,
         placed: &mut Placed,
+        ecosystem: &Option<Entity<EcosystemView>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Node> {
@@ -578,12 +587,18 @@ impl Panes {
                     TabState::Usage => {
                         once(&mut placed.usage).then(|| crate::usage_view::shared(cx)).flatten().map(View::Usage)
                     }
+                    TabState::Ecosystem => {
+                        once(&mut placed.ecosystem).then(|| ecosystem.clone()).flatten().map(View::Ecosystem)
+                    }
                     TabState::Unknown => None,
                 }?;
                 Some(self.leaf(view))
             }
             SplitLayout::Split { direction, ratio, first, second } => {
-                match (self.restore(first, placed, window, cx), self.restore(second, placed, window, cx)) {
+                match (
+                    self.restore(first, placed, ecosystem, window, cx),
+                    self.restore(second, placed, ecosystem, window, cx),
+                ) {
                     (Some(first), Some(second)) => Some(Node::Split {
                         direction: *direction,
                         ratio: ratio.clamp(MIN_RATIO, 1.0 - MIN_RATIO),
@@ -712,6 +727,9 @@ impl Panes {
                 Some(View::Usage(_)) => {
                     Some(Icon::new(IconName::ChartColumn).small().text_color(muted).into_any_element())
                 }
+                Some(View::Ecosystem(_)) => {
+                    Some(Icon::new(IconName::Workflow).small().text_color(muted).into_any_element())
+                }
                 None => None,
             };
             let (activate, close) = (this.clone(), this.clone());
@@ -838,6 +856,7 @@ impl Panes {
             Some(View::GitHub(github)) => github.update(cx, |g, cx| g.shown(window, cx)),
             Some(View::Notes(notes)) => notes.update(cx, |n, cx| n.shown(window, cx)),
             Some(View::Usage(usage)) => usage.update(cx, |u, cx| u.shown(window, cx)),
+            Some(View::Ecosystem(ecosystem)) => ecosystem.update(cx, |e, cx| e.shown(window, cx)),
             Some(View::Review(review)) => review.update(cx, |r, cx| r.focus(window, cx)),
             None => self.focus.focus(window, cx),
         }
@@ -919,6 +938,24 @@ impl Panes {
                     self.push_tab(View::Usage(usage), window, cx);
                 }
             }
+        }
+    }
+
+    /// Show an ecosystem's page, opening it in a new tab if needed.
+    pub fn show_ecosystem(&mut self, view: Entity<EcosystemView>, window: &mut Window, cx: &mut Context<Self>) {
+        match self.find(|v| matches!(v, View::Ecosystem(e) if *e == view)) {
+            Some(at) => self.activate_at(at, window, cx),
+            None => self.push_tab(View::Ecosystem(view), window, cx),
+        }
+    }
+
+    /// The ecosystem page the active tab has on screen (in any split).
+    pub fn ecosystem_on_screen(&self) -> Option<Entity<EcosystemView>> {
+        let tab = self.tabs.get(self.active)?;
+        let pane = tab.root.find(&|v| matches!(v, View::Ecosystem(_)))?;
+        match &pane.view {
+            View::Ecosystem(view) => Some(view.clone()),
+            _ => None,
         }
     }
 
@@ -1348,6 +1385,7 @@ impl Panes {
             View::GitHub(github) => github.clone().into_any_element(),
             View::Notes(notes) => notes.clone().into_any_element(),
             View::Usage(usage) => usage.clone().into_any_element(),
+            View::Ecosystem(ecosystem) => ecosystem.clone().into_any_element(),
         };
         // A terminal's own background fills its whole pane, grip bar and all, so no strip of
         // the content's background shows round it. Other views paint the content's background.
@@ -1488,6 +1526,7 @@ fn view_label(view: &View, cx: &App) -> (String, Option<Hsla>) {
         View::GitHub(github) => (github.read(cx).title(cx), None),
         View::Notes(notes) => (notes.read(cx).title(cx), None),
         View::Usage(usage) => (usage.read(cx).title(), None),
+        View::Ecosystem(ecosystem) => (ecosystem.read(cx).title(cx), None),
     }
 }
 
@@ -1681,6 +1720,7 @@ mod tests {
                         review,
                         github,
                         notes,
+                        None,
                         start,
                         Some(shell.clone()),
                         window,

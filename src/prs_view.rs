@@ -538,7 +538,7 @@ impl PrsView {
 
     // ---------- rendering ----------
 
-    fn colors(cx: &App) -> Colors {
+    pub(crate) fn colors(cx: &App) -> Colors {
         let (ansi, _, _) = crate::terminal::palette(cx);
         let theme = cx.theme();
         Colors {
@@ -1150,21 +1150,21 @@ impl Render for PrsView {
     }
 }
 
-struct Colors {
-    fg: Hsla,
-    muted: Hsla,
-    border: Hsla,
-    card: Hsla,
-    bg: Hsla,
-    accent: Hsla,
-    green: Hsla,
-    red: Hsla,
-    yellow: Hsla,
-    purple: Hsla,
+pub(crate) struct Colors {
+    pub(crate) fg: Hsla,
+    pub(crate) muted: Hsla,
+    pub(crate) border: Hsla,
+    pub(crate) card: Hsla,
+    pub(crate) bg: Hsla,
+    pub(crate) accent: Hsla,
+    pub(crate) green: Hsla,
+    pub(crate) red: Hsla,
+    pub(crate) yellow: Hsla,
+    pub(crate) purple: Hsla,
 }
 
 /// The icon and colour for a status, as GitHub shows them.
-fn status_look(status: PrStatus, c: &Colors) -> (IconName, Hsla) {
+pub(crate) fn status_look(status: PrStatus, c: &Colors) -> (IconName, Hsla) {
     match status {
         PrStatus::Open => (IconName::GitPullRequest, c.green),
         PrStatus::Draft => (IconName::GitPullRequestDraft, c.muted),
@@ -1183,7 +1183,7 @@ fn forge_icon(forge: Forge) -> IconName {
 }
 
 /// A small dot for the checks of an open one; none when it has no checks.
-fn checks_dot(checks: Checks, c: &Colors) -> Option<Div> {
+pub(crate) fn checks_dot(checks: Checks, c: &Colors) -> Option<Div> {
     let color = match checks {
         Checks::None => return None,
         Checks::Pending => c.yellow,
