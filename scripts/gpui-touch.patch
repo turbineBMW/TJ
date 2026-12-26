@@ -1,0 +1,143 @@
+--- a/src/linux/wayland/client.rs
++++ b/src/linux/wayland/client.rs
+@@ -38,7 +38,7 @@
+     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
+     protocol::{
+         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+-        wl_shm_pool, wl_surface,
++        wl_shm_pool, wl_surface, wl_touch,
+     },
+ };
+ use wayland_protocols::ext::background_effect::v1::client::{
+@@ -107,7 +107,7 @@
+     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
+     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
+-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
++    ScrollEvent, ScrollSource, SharedString, Size, TouchEvent, TouchId, TouchPhase, WindowButtonLayout, WindowKind,
+     WindowParams, point, px, size,
+ };
+ use gpui_wgpu::{CompositorGpuHint, GpuContext};
+@@ -367,6 +367,10 @@
+     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
+     pinch_scale: f32,
+     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
++    wl_touch: Option<wl_touch::WlTouch>,
++    /// Surface and last position of each finger that is down. Only `Down` names the
++    /// surface, and `Up` and `Cancel` carry no position.
++    touches: HashMap<i32, (ObjectId, Point<Pixels>)>,
+     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+     data_device: Option<wl_data_device::WlDataDevice>,
+     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+@@ -1076,6 +1080,8 @@
+             wl_seat: seat,
+             wl_pointer: None,
+             wl_keyboard: None,
++            wl_touch: None,
++            touches: HashMap::default(),
+             pinch_gesture: None,
+             pinch_scale: 1.0,
+             cursor_shape_device: None,
+@@ -2011,6 +2017,102 @@
+ 
+                 state.wl_pointer = Some(pointer);
+             }
++            // Capabilities are sent again whenever a device comes or goes, so keep an
++            // existing touch object: replacing it would lose the fingers that are down.
++            if capabilities.contains(wl_seat::Capability::Touch) {
++                if state.wl_touch.is_none() {
++                    state.wl_touch = Some(seat.get_touch(qh, ()));
++                }
++            } else if let Some(touch) = state.wl_touch.take() {
++                touch.release();
++                drop(state);
++                cancel_touches(&client);
++            }
++        }
++    }
++}
++
++fn send_touch(
++    client: &Rc<RefCell<WaylandClientState>>,
++    surface_id: &ObjectId,
++    id: i32,
++    phase: TouchPhase,
++    position: Point<Pixels>,
++) {
++    let window = get_window(&mut client.borrow_mut(), surface_id);
++    if let Some(window) = window {
++        window.handle_input(PlatformInput::Touch(TouchEvent {
++            id: TouchId(id as u64),
++            phase,
++            position,
++            predicted_position: None,
++            force: None,
++        }));
++    }
++}
++
++/// Ends every touch in progress without a tap or fling. GPUI ignores new touches until
++/// the one it is following ends, so each of them has to be reported.
++fn cancel_touches(client: &Rc<RefCell<WaylandClientState>>) {
++    let touches = std::mem::take(&mut client.borrow_mut().touches);
++    for (id, (surface_id, position)) in touches {
++        send_touch(client, &surface_id, id, TouchPhase::Cancelled, position);
++    }
++}
++
++impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
++    fn event(
++        this: &mut Self,
++        _: &wl_touch::WlTouch,
++        event: wl_touch::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        let client = this.get_client();
++        match event {
++            wl_touch::Event::Down {
++                serial,
++                surface,
++                id,
++                x,
++                y,
++                ..
++            } => {
++                let surface_id = surface.id();
++                let position = point(px(x as f32), px(y as f32));
++                {
++                    let mut state = client.borrow_mut();
++                    // Clipboard, popup and window-move requests accept a touch serial
++                    // wherever they accept a button press.
++                    state.serial_tracker.update_with_focused_surface(
++                        SerialKind::MousePress,
++                        serial,
++                        Some(surface),
++                    );
++                    state.touches.insert(id, (surface_id.clone(), position));
++                }
++                send_touch(&client, &surface_id, id, TouchPhase::Started, position);
++            }
++            wl_touch::Event::Motion { id, x, y, .. } => {
++                let position = point(px(x as f32), px(y as f32));
++                let surface_id = match client.borrow_mut().touches.get_mut(&id) {
++                    Some((surface_id, last_position)) => {
++                        *last_position = position;
++                        surface_id.clone()
++                    }
++                    None => return,
++                };
++                send_touch(&client, &surface_id, id, TouchPhase::Moved, position);
++            }
++            wl_touch::Event::Up { id, .. } => {
++                let touch = client.borrow_mut().touches.remove(&id);
++                if let Some((surface_id, position)) = touch {
++                    send_touch(&client, &surface_id, id, TouchPhase::Ended, position);
++                }
++            }
++            wl_touch::Event::Cancel => cancel_touches(&client),
++            _ => {}
+         }
+     }
+ }
