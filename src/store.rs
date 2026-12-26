@@ -43,6 +43,8 @@
 //! The single `state.json` of earlier versions is merged into this layout at start and then
 //! renamed to `state.json.migrated-<unix time>`; it is never deleted.
 //!
+//! Ecosystems (`ecosystems/<id>.json`, [`crate::ecosystem`]) are shared too, one file each.
+//!
 //! Token use by day (`usage-history/<host name>.json`, [`crate::usage_history`]) comes from this
 //! machine's session logs, so it's this machine's own too.
 //!
@@ -452,6 +454,8 @@ pub enum TabState {
     Notes,
     /// Every project's and account's token use by day.
     Usage,
+    /// The page of the project's ecosystem.
+    Ecosystem,
     /// A kind of tab this build doesn't know, saved by an older or newer one; left out when the
     /// layout is restored, so one stray tab can't make the whole state file unreadable.
     #[serde(other)]
