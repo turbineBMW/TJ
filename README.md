@@ -187,12 +187,13 @@ Test hooks:
 
 ## Council plans and reviews
 
-Enter `/council-plan` in the composer and describe what to build. For a second opinion on Git changes, use `/council-review` with an optional focus. You can put the request after the command or type it in the dialog. Type `@` in either place to add project files.
+Enter `/council-plan` in the composer and describe what to build. For a second opinion on Git changes or the whole repo, use `/council-review` with an optional focus. You can put the request after the command or type it in the dialog. Type `@` in either place to add project files.
 
 Click models on the grid (one row per Claude account, then Codex and Antigravity) and click **Run council** or press **Ctrl+Enter** in either prompt. TJ remembers each command's last selection on this machine. Claude models use the named Claude account. Codex and Gemini use the current Codex and Antigravity CLI sign-ins. Each member gets a separate request and uses that account's quota.
 
 - Plans use the request, a project file list capped at about 24 KB, and the `@` files (up to 64 KiB each, 256 KiB in all). Members have no thread history or other file contents.
-- Reviews share one patch and any `@` files. TJ selects **Uncommitted** when local edits exist and **Latest commit** on a clean checkout. Latest compares against the first parent (the empty tree for the first commit). **Entire branch** starts at the merge base with the detected remote default branch. Enter a local or remote-tracking branch to override it or supply a missing base.
+- Reviews of changes share one patch and any `@` files. TJ selects **Uncommitted** when local edits exist and **Latest commit** on a clean checkout. Latest compares against the first parent (the empty tree for the first commit). **Entire branch** starts at the merge base with the detected remote default branch. Pick another local or remote-tracking branch under **Compare against** to override it or supply a missing base.
+- **Entire repo** reviews all the code as it is on disk, uncommitted edits included, so it works on a clean `main`. Members get the file list (up to 64 KiB) instead of a patch and read the code themselves. It uses more quota than a diff; a focus narrows it.
 - **Include uncommitted changes** defaults off for Latest and on for Entire branch. Local edits include staged and unstaged changes plus up to 200 non-ignored untracked files of at most 512 KiB each. Use **Refresh** to recheck the remote default and preview after external Git changes. If the patch changes before submission, TJ refreshes the preview and waits for you to submit again. Check for sensitive content before running.
 
 Each member gets a tab that shows a spinner while it works, a check when its answer is ready and a cross if it failed. Claude streams its answer as it writes; Codex and Antigravity show what they're doing, then the answer. **Retry** asks a failed member again, and **Stop all** stops the ones still working.

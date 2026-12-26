@@ -128,6 +128,8 @@ pub enum ReviewScope {
     Local,
     Latest,
     Branch,
+    /// All the code as it is now, not a diff.
+    Repo,
 }
 
 impl ReviewScope {
@@ -136,6 +138,7 @@ impl ReviewScope {
             Self::Local => "Uncommitted",
             Self::Latest => "Latest commit",
             Self::Branch => "Entire branch",
+            Self::Repo => "Entire repo",
         }
     }
 }
@@ -144,6 +147,7 @@ impl ReviewScope {
 pub struct Review {
     pub scope: ReviewScope,
     pub local: bool,
+    /// The full ref a [`ReviewScope::Branch`] review compares against.
     pub base: String,
 }
 
@@ -181,11 +185,25 @@ pub fn review_defaults(root: &Path) -> anyhow::Result<(ReviewScope, String)> {
     Ok((scope, base))
 }
 
+/// The branches a review can compare against, as full refs, most recently committed first.
+pub fn review_branches(root: &Path) -> anyhow::Result<Vec<String>> {
+    // Symbolic refs (origin/HEAD) only repeat another branch.
+    let format = "--format=%(if)%(symref)%(then)%(else)%(refname)%(end)";
+    let refs = git_text(root, &["for-each-ref", "--sort=-committerdate", format, "refs/heads", "refs/remotes"])?;
+    Ok(refs.lines().filter(|r| !r.is_empty()).map(str::to_owned).collect())
+}
+
+/// "main" or "origin/main" for a full ref.
+pub fn branch_name(reference: &str) -> &str {
+    reference.strip_prefix("refs/heads/").or_else(|| reference.strip_prefix("refs/remotes/")).unwrap_or(reference)
+}
+
 impl Changes {
     pub fn review_id(&self, label: &str) -> u64 {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         label.hash(&mut hash);
         for file in &self.files {
+            file.path.hash(&mut hash);
             file.patch.hash(&mut hash);
         }
         hash.finish()
@@ -193,6 +211,8 @@ impl Changes {
 }
 
 impl Review {
+    /// The scope's label and what's in it. An entire repo lists its files without patches:
+    /// the members read the code themselves.
     pub fn collect(&self, root: &Path) -> anyhow::Result<(String, Changes)> {
         require_worktree(root)?;
         if self.scope == ReviewScope::Local {
@@ -200,6 +220,22 @@ impl Review {
             let label = head.as_deref().map_or("empty tree", |sha| &sha[..10]);
             let changes = comparison(root, head.as_deref().unwrap_or(EMPTY_TREE), None)?;
             return Ok((format!("Uncommitted changes against {label}"), changes));
+        }
+        if self.scope == ReviewScope::Repo {
+            let head = git_text(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
+            let at = head.as_deref().map_or("no commits yet", |sha| &sha[..10]);
+            let files = crate::composer::list_files(root)
+                .into_iter()
+                .map(|path| FileChange {
+                    path,
+                    kind: ChangeKind::Modified,
+                    additions: 0,
+                    deletions: 0,
+                    patch: String::new(),
+                })
+                .collect();
+            let changes = Changes { is_repo: true, files, diff_files: Vec::new() };
+            return Ok((format!("Entire repo as it is on disk · {at}"), changes));
         }
         let head = git_text(root, &["rev-parse", "--verify", "HEAD^{commit}"]).context("Review needs a Git commit.")?;
         let (base, label) = if self.scope == ReviewScope::Latest {
@@ -221,18 +257,15 @@ impl Review {
             }
             (parent.unwrap_or(EMPTY_TREE).to_owned(), "Latest commit".to_owned())
         } else {
-            let name = self.base.trim();
-            anyhow::ensure!(!name.is_empty(), "Enter a base branch to compare against.");
-            let branches = git_text(root, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"])?;
-            let local = format!("refs/heads/{name}");
-            let remote = format!("refs/remotes/{name}");
-            let qualified = name.starts_with("refs/heads/") || name.starts_with("refs/remotes/");
-            let mut matches =
-                branches.lines().filter(|r| if qualified { *r == name } else { *r == local || *r == remote });
-            let reference = matches.next().context("Choose an existing local or remote-tracking branch.")?;
-            anyhow::ensure!(matches.next().is_none(), "Ambiguous branch. Enter {local} or {remote}.");
+            anyhow::ensure!(!self.base.is_empty(), "Choose a branch to compare against.");
+            let known = self.base.starts_with("refs/heads/") || self.base.starts_with("refs/remotes/");
+            anyhow::ensure!(
+                known && git(root, &["show-ref", "--verify", "--quiet", &self.base])?.status.success(),
+                "Choose an existing local or remote-tracking branch."
+            );
+            let name = branch_name(&self.base);
             let base =
-                git_text(root, &["merge-base", reference, &head]).context("No common ancestor with this branch.")?;
+                git_text(root, &["merge-base", &self.base, &head]).context("No common ancestor with this branch.")?;
             let count = git_text(root, &["rev-list", "--count", &format!("{base}..{head}")])?;
             (base, format!("Entire branch vs {name} · {count} commits"))
         };
@@ -1377,17 +1410,29 @@ mod tests {
         assert_eq!(paths(&review), ["new", "root", "second", "staged"]);
         review.scope = Branch;
         assert!(review.collect(&dir).is_err());
-        review.base = "origin/main".into();
+        review.base = "refs/remotes/origin/main".into();
         assert_eq!(paths(&review), ["first", "new", "root", "second", "staged"]);
         review.local = false;
         run(&["branch", "origin/main", "HEAD"]);
-        assert!(review.collect(&dir).err().unwrap().to_string().contains("Ambiguous"));
-        review.base = detected;
+        // A local branch with the same short name isn't mistaken for the remote one.
+        assert_eq!(review.base, detected);
         assert_eq!(paths(&review), ["first", "second"]);
-        review.base = "main".into();
+        review.base = "refs/heads/main".into();
         assert_eq!(paths(&review), ["first", "second"]);
         run(&["checkout", "-q", "--detach"]);
         assert_eq!(paths(&review), ["first", "second"]);
+        let mut branches = super::review_branches(&dir).unwrap();
+        branches.sort();
+        assert_eq!(
+            branches,
+            ["refs/heads/main", "refs/heads/origin/main", "refs/heads/topic", "refs/remotes/origin/main"]
+        );
+        for bad in ["refs/heads/gone", "main", "--all"] {
+            review.base = bad.into();
+            assert!(review.collect(&dir).err().unwrap().to_string().contains("existing"), "{bad}");
+        }
+        review.scope = Repo;
+        assert_eq!(paths(&review), ["first", "new", "root", "second", "staged"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

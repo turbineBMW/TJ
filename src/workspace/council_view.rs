@@ -11,6 +11,8 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Selectable as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Enter, IndentInline, InlineToken, MoveDown, MoveUp, Textarea, TextareaState};
+use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::{TextView, TextViewState};
 use std::sync::Arc;
@@ -77,6 +79,22 @@ struct Mention {
     selected: usize,
 }
 
+/// A branch in the "Compare against" dropdown, by its full ref.
+#[derive(Clone)]
+struct Branch(String);
+
+impl SearchableListItem for Branch {
+    type Value = String;
+    fn title(&self) -> SharedString {
+        crate::changes::branch_name(&self.0).to_owned().into()
+    }
+    fn value(&self) -> &String {
+        &self.0
+    }
+}
+
+type Branches = SelectState<SearchableVec<Branch>>;
+
 pub(crate) struct Council {
     focus: FocusHandle,
     workspace: WeakEntity<Workspace>,
@@ -87,8 +105,14 @@ pub(crate) struct Council {
     scope: Option<ReviewScope>,
     latest_local: bool,
     branch_local: bool,
-    base: Entity<InputState>,
+    /// The branch picked to compare against, as a full ref. `None`: `detected`.
+    base: Option<String>,
     detected: String,
+    branches: Entity<Branches>,
+    /// The dropdown's focus while closed; an open one focuses its list.
+    branches_closed: FocusHandle,
+    /// Freshly read branches, put in the dropdown on the next render (it needs the window).
+    new_branches: Option<Vec<Branch>>,
     summary: String,
     preview_id: Option<u64>,
     defaults_task: Option<Task<()>>,
@@ -155,20 +179,24 @@ impl Workspace {
                     }
                 })
                 .detach();
-                let base = cx.new(|cx| InputState::new(window, cx).placeholder("Enter a local or remote branch"));
-                cx.subscribe(&base, |this: &mut Council, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        this.error = None;
-                        this.preview(true, cx);
-                    }
+                let branches =
+                    cx.new(|cx| Branches::new(SearchableVec::new(vec![]), None, window, cx).searchable(true));
+                cx.subscribe(&branches, |this: &mut Council, _, event: &SelectEvent<SearchableVec<Branch>>, cx| {
+                    let SelectEvent::Confirm(Some(branch)) = event else { return };
+                    this.error = None;
+                    this.base = Some(branch.clone());
+                    this.preview(cx);
                 })
                 .detach();
                 Council {
                     scope: None,
                     latest_local: false,
                     branch_local: true,
-                    base,
+                    base: None,
                     detected: String::new(),
+                    branches_closed: branches.focus_handle(cx),
+                    branches,
+                    new_branches: None,
                     summary: String::new(),
                     preview_id: None,
                     defaults_task: None,
@@ -346,17 +374,16 @@ impl Council {
         }
     }
 
-    fn review(&self, cx: &App) -> Option<Review> {
+    fn review(&self) -> Option<Review> {
         let scope = self.scope?;
-        let base = self.base.read(cx).value().trim().to_owned();
         Some(Review {
             scope,
             local: match scope {
-                ReviewScope::Local => true,
+                ReviewScope::Local | ReviewScope::Repo => true,
                 ReviewScope::Latest => self.latest_local,
                 ReviewScope::Branch => self.branch_local,
             },
-            base: if base.is_empty() { self.detected.clone() } else { base },
+            base: self.base.clone().unwrap_or_else(|| self.detected.clone()),
         })
     }
 
@@ -370,14 +397,23 @@ impl Council {
         self.summary = "Checking changes…".into();
         let root = self.root.clone();
         self.defaults_task = Some(cx.spawn(async move |this, cx| {
-            let defaults = cx.background_executor().spawn(async move { crate::changes::review_defaults(&root) }).await;
+            let defaults = cx
+                .background_executor()
+                .spawn(async move {
+                    let (scope, base) = crate::changes::review_defaults(&root)?;
+                    anyhow::Ok((scope, base, crate::changes::review_branches(&root)?))
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.defaults_task = None;
                 match defaults {
-                    Ok((scope, base)) => {
+                    Ok((scope, base, branches)) => {
                         this.scope.get_or_insert(scope);
                         this.detected = base;
-                        this.preview(false, cx);
+                        // A picked branch that's gone goes back to the default.
+                        this.base = this.base.take().filter(|b| branches.contains(b));
+                        this.new_branches = Some(branches.into_iter().map(Branch).collect());
+                        this.preview(cx);
                     }
                     Err(e) => this.summary = e.to_string(),
                 }
@@ -387,28 +423,29 @@ impl Council {
         cx.notify();
     }
 
-    fn preview(&mut self, debounce: bool, cx: &mut Context<Self>) {
+    fn preview(&mut self, cx: &mut Context<Self>) {
         if self.stage != Stage::Setup || self.defaults_task.is_some() {
             cx.notify();
             return;
         }
-        let Some(review) = self.review(cx) else { return };
+        let Some(review) = self.review() else { return };
         self.preview_id = None;
         self.summary = "Checking changes…".into();
         let root = self.root.clone();
         self.preview_task = Some(cx.spawn(async move |this, cx| {
-            if debounce {
-                cx.background_executor().timer(Duration::from_millis(200)).await;
-            }
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     review.collect(&root).map(|(label, changes)| {
                         let count = changes.files.len();
-                        (
-                            (count > 0).then(|| changes.review_id(&label)),
-                            format!("{label} · {count} files · +{} −{}", changes.additions(), changes.deletions()),
-                        )
+                        let mut summary = format!("{label} · {count} files");
+                        if review.scope != ReviewScope::Repo {
+                            summary.push_str(&format!(" · +{} −{}", changes.additions(), changes.deletions()));
+                            if count == 0 {
+                                summary.push_str(". Nothing to review here; Entire repo reviews all the code.");
+                            }
+                        }
+                        ((count > 0).then(|| changes.review_id(&label)), summary)
                     })
                 })
                 .await;
@@ -423,7 +460,7 @@ impl Council {
     fn render_scope(&self, cx: &mut Context<Self>) -> Div {
         use ReviewScope::*;
         let mut row = h_flex().gap_2().flex_wrap().child("Review scope");
-        for scope in [Local, Latest, Branch] {
+        for scope in [Local, Latest, Branch, Repo] {
             let selected = self.scope == Some(scope);
             row = row.child(
                 Button::new(scope.label())
@@ -434,13 +471,13 @@ impl Council {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.error = None;
                         this.scope = Some(scope);
-                        this.preview(false, cx);
+                        this.preview(cx);
                         window.focus(&this.input.focus_handle(cx), cx);
                     })),
             );
         }
-        if let Some(review) = self.review(cx)
-            && review.scope != Local
+        if let Some(review) = self.review()
+            && matches!(review.scope, Latest | Branch)
         {
             row = row.child(
                 Checkbox::new("local-edits").label("Include uncommitted changes").checked(review.local).on_click(
@@ -451,7 +488,7 @@ impl Council {
                         } else {
                             this.latest_local = *on;
                         }
-                        this.preview(false, cx);
+                        this.preview(cx);
                     }),
                 ),
             );
@@ -460,12 +497,17 @@ impl Council {
             .gap_1()
             .child(row)
             .when(self.scope == Some(Branch), |el| {
-                let label = if self.detected.is_empty() {
-                    "Base branch".to_string()
-                } else {
-                    format!("Base branch (default {})", self.detected.trim_start_matches("refs/remotes/"))
-                };
-                el.child(h_flex().gap_2().child(label).child(div().flex_1().child(Input::new(&self.base).xsmall())))
+                el.child(
+                    h_flex().gap_2().child("Compare against").child(
+                        div().flex_1().min_w_0().child(
+                            Select::new(&self.branches)
+                                .small()
+                                .accessibility_label("Compare against")
+                                .placeholder("Choose a branch")
+                                .search_placeholder("Search branches"),
+                        ),
+                    ),
+                )
             })
             .child(h_flex().gap_2().child(div().text_xs().child(self.summary.clone())).child(
                 Button::new("refresh-review").small().ghost().label("Refresh").on_click(cx.listener(
@@ -477,6 +519,15 @@ impl Council {
             ))
     }
 
+    fn fill_branches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(branches) = self.new_branches.take() else { return };
+        let base = self.base.clone().unwrap_or_else(|| self.detected.clone());
+        self.branches.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(branches), window, cx);
+            select.set_selected_value(&base, window, cx);
+        });
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.run(cx);
         window.focus(&self.preferred_focus(cx), cx);
@@ -486,7 +537,7 @@ impl Council {
         if self.stage != Stage::Setup || (self.kind == Kind::Review && self.preview_id.is_none()) {
             return;
         }
-        let review = self.review(cx);
+        let review = self.review();
         let preview = self.preview_id;
         let Some(workspace) = self.workspace.upgrade() else { return };
         let options = workspace.read(cx).council_options();
@@ -968,6 +1019,9 @@ impl Council {
         let options = workspace.read(cx).council_options();
         let hint = match self.kind {
             Kind::Plan => "Each model gets your request, the project's file list and any @files. Nothing else.",
+            Kind::Review if self.scope == Some(ReviewScope::Repo) => {
+                "Each model gets your focus, the file list and any @files, then reads the code itself, uncommitted edits included. A focus helps on a big repo."
+            }
             Kind::Review => {
                 "Each model gets your focus, the selected diff (local edits include up to 200 untracked files ≤512 KiB each) and any @files."
             }
@@ -1270,6 +1324,7 @@ impl Council {
 
 impl Render for Council {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fill_branches(window, cx);
         let danger = cx.theme().danger;
         let height = (window.viewport_size().height * 0.55).clamp(px(220.), px(640.));
         let (body, footer) = match self.stage {
@@ -1297,7 +1352,9 @@ impl Render for Council {
                     }
                     return;
                 }
-                if event.keystroke.key == "escape" {
+                // Escape closes an open branch dropdown first.
+                let branches_open = this.branches.focus_handle(cx) != this.branches_closed;
+                if event.keystroke.key == "escape" && !branches_open {
                     if !event.is_held && this.mention.take().is_none() {
                         this.hide(window, cx);
                     }
@@ -1555,7 +1612,7 @@ mod tests {
                 v.members = vec![member];
                 v.ask = |_, _, _, _, _, _| panic!("stale preview sent");
                 v.scope = Some(ReviewScope::Branch);
-                v.preview(false, cx);
+                v.preview(cx);
             });
             (view, id)
         });
@@ -1569,6 +1626,45 @@ mod tests {
         });
         cx.run_until_parked();
         std::fs::write(root.join("new.rs"), "changed").unwrap();
+        cx.update(|window, cx| window.render_frame(cx));
+        let shown = |v: &super::Council, cx: &gpui_kit::App| v.branches.read(cx).selected_value().cloned();
+        let dev = Some("refs/remotes/origin/dev".to_string());
+        view.update(cx, |v, cx| {
+            assert_eq!(shown(v, cx), dev);
+            v.branches.update(cx, |_, cx| {
+                cx.emit(super::SelectEvent::Confirm(Some("refs/remotes/origin/main".to_string())));
+            });
+        });
+        cx.run_until_parked();
+        // A picked branch outlives a refresh, until the branch is gone.
+        view.update(cx, |v, cx| {
+            assert!(v.summary.contains("vs origin/main"));
+            v.refresh_review(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.review().unwrap().base), "refs/remotes/origin/main");
+        git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+        view.update(cx, |v, cx| v.refresh_review(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        view.read_with(cx, |v, cx| assert_eq!(shown(v, cx), dev));
+        // Escape closes the open dropdown, then the dialog.
+        let branches = view.read_with(cx, |v, _| v.branches.clone());
+        let open = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, cx| gpui_kit::Focusable::focus_handle(&v.branches, cx) != v.branches_closed)
+        };
+        cx.update(|window, cx| branches.update(cx, |b, cx| b.focus(window, cx)));
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+        assert!(open(cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!open(cx));
+        let thread = workspace.read_with(cx, |w, _| w.threads[&id].clone());
+        assert!(thread.read_with(cx, |t, _| t.council.is_some()));
+        std::fs::write(root.join("new.rs"), "changed again").unwrap();
         view.update_in(cx, |v, window, cx| {
             assert_eq!(v.detected, "refs/remotes/origin/dev");
             v.run(cx);
