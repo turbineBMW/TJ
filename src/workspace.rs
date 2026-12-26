@@ -38,6 +38,7 @@ use crate::thread::{
 use gpui_kit::assets::IconName;
 
 pub(crate) mod council_view;
+mod ecosystems;
 mod publish;
 mod rewind;
 mod watching;
@@ -116,6 +117,7 @@ gpui_kit::actions!(
         CreatePullRequest,
         OpenNotes,
         OpenUsage,
+        OpenEcosystem,
         OpenMarkdown,
         OpenActivity,
         FocusAgent
@@ -208,6 +210,8 @@ pub struct Launch {
     pub notes: bool,
     /// Open the usage history at launch (test hook).
     pub usage: bool,
+    /// Open the project's ecosystem at launch (test hook).
+    pub ecosystem: bool,
 }
 
 /// A model list TJ reads from an agent's CLI.
@@ -301,6 +305,12 @@ pub struct Workspace {
     notes_views: HashMap<String, Entity<NotesView>>,
     /// Per project: its tracked pull requests, shown in a tab.
     prs_views: HashMap<String, Entity<PrsView>>,
+    /// Projects grouped into one product, kept in step with their files.
+    ecosystems: Entity<crate::ecosystem::EcosystemStore>,
+    /// Per ecosystem: its page, shown in a tab of its projects.
+    ecosystem_views: HashMap<String, Entity<crate::ecosystem_view::EcosystemView>>,
+    /// Per project in an ecosystem: which one.
+    ecosystem_of: HashMap<String, String>,
     /// Per pull request ("<project id>#<number>"): its files with their summaries, for the
     /// review modal, kept so summaries survive closing it.
     pr_changes: HashMap<String, Entity<ProjectChanges>>,
@@ -460,6 +470,8 @@ impl Workspace {
         let notes = cx.new(|cx| NotesStore::new(&paths.data_dir, cx));
         // The sidebar's note counts follow the files.
         let notes_observer = cx.observe(&notes, |_, _, cx| cx.notify());
+        let ecosystems = cx.new(|cx| crate::ecosystem::EcosystemStore::new(&paths.data_dir, cx));
+        let ecosystems_observer = cx.observe(&ecosystems, |this: &mut Self, _, cx| this.sync_ecosystems(cx));
         let mut this = Self {
             paths,
             home,
@@ -473,6 +485,9 @@ impl Workspace {
             notes,
             notes_views: HashMap::new(),
             prs_views: HashMap::new(),
+            ecosystems,
+            ecosystem_views: HashMap::new(),
+            ecosystem_of: HashMap::new(),
             pr_changes: HashMap::new(),
             active: None,
             shell: launch.shell,
@@ -521,7 +536,7 @@ impl Workspace {
             window_transparent: cx
                 .try_global::<Settings>()
                 .is_some_and(|s| s.draws_transparent(crate::power_profile::power_saver(cx))),
-            _subscriptions: vec![notes_observer],
+            _subscriptions: vec![notes_observer, ecosystems_observer],
             _idle_check: None,
             _dirty_check: None,
             _dirty_nudge_retry: None,
@@ -574,6 +589,8 @@ impl Workspace {
             this.bring_back_notes(id, cx);
         }
 
+        this.sync_ecosystems(cx);
+
         // A prompt or a canned session gets a fresh thread; otherwise reopen where the user was.
         let wants_new = this.scripted.is_some() || launch.prompt.is_some();
         let remembered = this.state.selected_thread.clone().filter(|id| this.state.thread(id).is_some());
@@ -605,6 +622,9 @@ impl Workspace {
         }
         if launch.usage {
             this.open_usage(window, cx);
+        }
+        if launch.ecosystem {
+            this.open_ecosystem_here(window, cx);
         }
 
         this.find_icons(cx);
@@ -1771,6 +1791,7 @@ impl Workspace {
         }
         let threads = project.threads.iter().map(|t| t.id.clone()).collect();
         self.forget_snapshots(project.path.clone(), threads, cx);
+        self.ecosystems.update(cx, |s, cx| s.drop_project(&project.id, cx));
         self.close_project(&project, window, cx);
         self.save();
         cx.notify();
@@ -3205,7 +3226,7 @@ impl Workspace {
             trees.sort_by_key(|t| t.path != header.path);
             groups.push((header, trees));
         }
-        groups
+        self.gather_ecosystems(groups)
     }
 
     fn scroll_to_project(&self, project_id: &str) {
@@ -3478,6 +3499,7 @@ impl Workspace {
                 panes.read(cx).shows_github().then_some(project)
             })
             .flatten();
+        self.sync_ecosystem_polling(cx);
         for (id, github) in &self.githubs {
             let visible = shown.as_deref() == Some(id.as_str());
             if github.read(cx).is_visible() != visible {
@@ -3750,6 +3772,7 @@ impl Workspace {
         self.agents.insert(project.id.clone(), agent.clone());
         let shell = self.shell.clone();
         let area = project.area_layout();
+        let ecosystem = self.ecosystem_for(project_id).map(|id| self.ecosystem_page(&id, window, cx));
         let panes = cx.new(|cx| {
             Panes::new(
                 project.path.clone(),
@@ -3758,6 +3781,7 @@ impl Workspace {
                 review,
                 github,
                 notes,
+                ecosystem,
                 Start { thread: start, terminal: false },
                 shell,
                 window,
@@ -4127,6 +4151,7 @@ impl Workspace {
         let renaming = self.renaming.clone();
 
         let mut projects = Vec::new();
+        let mut ecosystem_above: Option<String> = None;
         let active_path = self.active_project().map(|p| &p.path);
         for (project, trees) in self.sidebar_groups() {
             let mut project_id = project.id.clone();
@@ -4237,6 +4262,7 @@ impl Workspace {
                         owner.update(cx, |w, cx| w.open_project_dialog(&project, ProjectPage::Commands, window, cx))
                     }));
                     let menu = workspace.read(menu_cx).worktree_items(menu, &selected, &workspace);
+                    let menu = workspace.read(menu_cx).ecosystem_items(menu, &selected, &workspace);
                     let (owner, project) = (workspace.clone(), selected.clone());
                     let menu = menu.item(PopupMenuItem::new("Create PR…").on_click(move |_, window, cx| {
                         owner.update(cx, |w, cx| {
@@ -4251,48 +4277,62 @@ impl Workspace {
             };
             let notes_id = project_id.clone();
             let pending_notes = self.notes.read(cx).pending(&project_id);
+            // The ecosystem's own line is part of its first project's entry, so an entry's place in
+            // the list is still its project's place.
+            let ecosystem = self.group_ecosystem(&trees).map(str::to_string);
+            let ecosystem_line = ecosystem
+                .as_deref()
+                .filter(|id| ecosystem_above.as_deref() != Some(*id))
+                .and_then(|id| self.ecosystem_header(id, fg, cx));
+            let grouped = ecosystem.is_some();
+            ecosystem_above = ecosystem;
             projects.push(
-                v_flex()
-                    .pb_2()
-                    .child(
-                        h_flex()
-                            .id(SharedString::from(format!("project-{}", project.id)))
-                            .test_support()
-                            .px_4()
-                            .pt_2()
-                            .pb_1()
-                            .gap_2()
-                            .child(self.project_avatar(project, 18., cx))
-                            .map(|el| match editing_project {
-                                Some(input) => el.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .capture_action(cx.listener(
-                                            |this, _: &gpui_kit::component::input::Escape, _, cx| {
-                                                this.finish_rename(false, cx);
-                                                cx.stop_propagation();
-                                            },
-                                        ))
-                                        .child(Input::new(&input).xsmall())
-                                        .child(crate::caret::overlay(&input)),
-                                ),
-                                None => el
-                                    .child(
+                v_flex().children(ecosystem_line).child(
+                    v_flex()
+                        .pb_2()
+                        .when(grouped, |el| el.ml_4().border_l_1().border_color(cx.theme().border))
+                        .child(
+                            h_flex()
+                                .id(SharedString::from(format!("project-{}", project.id)))
+                                .test_support()
+                                .px_4()
+                                .pt_2()
+                                .pb_1()
+                                .gap_2()
+                                .child(self.project_avatar(project, 18., cx))
+                                .map(|el| match editing_project {
+                                    Some(input) => el.child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(muted)
-                                            .child(project.name.to_uppercase()),
-                                    )
-                                    .when(pending_notes > 0, |el| {
-                                        el.child(
-                                            Button::new(SharedString::from(format!("project-notes-{}", project.id)))
+                                            .capture_action(cx.listener(
+                                                |this, _: &gpui_kit::component::input::Escape, _, cx| {
+                                                    this.finish_rename(false, cx);
+                                                    cx.stop_propagation();
+                                                },
+                                            ))
+                                            .child(Input::new(&input).xsmall())
+                                            .child(crate::caret::overlay(&input)),
+                                    ),
+                                    None => el
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(muted)
+                                                .child(project.name.to_uppercase()),
+                                        )
+                                        .when(pending_notes > 0, |el| {
+                                            el.child(
+                                                Button::new(SharedString::from(format!(
+                                                    "project-notes-{}",
+                                                    project.id
+                                                )))
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(IconName::StickyNote)
@@ -4301,25 +4341,28 @@ impl Workspace {
                                                     "{pending_notes} note{} to do",
                                                     if pending_notes == 1 { "" } else { "s" }
                                                 ))
+                                                .on_click(
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.open_project_notes(&notes_id, window, cx)
+                                                    }),
+                                                ),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new(SharedString::from(format!("new-thread-{}", project.id)))
+                                                .ghost()
+                                                .xsmall()
+                                                .label("+")
+                                                .tooltip("New thread")
                                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.open_project_notes(&notes_id, window, cx)
+                                                    this.new_thread(&project_id, window, cx)
                                                 })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(SharedString::from(format!("new-thread-{}", project.id)))
-                                            .ghost()
-                                            .xsmall()
-                                            .label("+")
-                                            .tooltip("New thread")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.new_thread(&project_id, window, cx)
-                                            })),
-                                    ),
-                            })
-                            .context_menu(header_menu),
-                    )
-                    .children(open),
+                                        ),
+                                })
+                                .context_menu(header_menu),
+                        )
+                        .children(open),
+                ),
             );
         }
 
@@ -4462,6 +4505,8 @@ impl Workspace {
         let has_panes = panes.is_some();
         // The tabs are the top bar's, each titled after its focused pane.
         let tabs = panes.as_ref().and_then(|panes| panes.read(cx).header_tabs(panes.clone(), avatar(16.), cx));
+
+        let in_ecosystem = self.active_project().is_some_and(|p| self.ecosystem_for(&p.id).is_some());
 
         // Every action is its own round chip.
         let danger = theme.danger;
@@ -4615,6 +4660,21 @@ impl Workspace {
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_github(window, cx))),
                 )
+                .when(in_ecosystem, |el| {
+                    el.child(
+                        chip(
+                            "header-ecosystem",
+                            IconName::Workflow,
+                            crate::keybindings::tooltip(
+                                "The project's ecosystem: change sets across its repositories",
+                                "open_ecosystem",
+                                cx,
+                            )
+                            .into(),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.open_ecosystem_here(window, cx))),
+                    )
+                })
                 .child(
                     chip(
                         "header-notes",
@@ -5054,6 +5114,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenGitHub, window, cx| this.open_github(window, cx)))
             .on_action(cx.listener(|this, _: &OpenUsage, window, cx| this.open_usage(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenEcosystem, window, cx| this.open_ecosystem_here(window, cx)))
             .on_action(cx.listener(|this, _: &OpenNotes, window, cx| this.open_notes(window, cx)))
             .on_action(cx.listener(|this, _: &OpenMarkdown, window, cx| {
                 if let Some(thread) = this.active_thread() {

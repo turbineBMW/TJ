@@ -170,6 +170,9 @@ pub struct TrackedPr {
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// The commit its branch is at, when the host says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
     /// What it's for, or what it's waiting on, in a line or two.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
@@ -234,6 +237,7 @@ impl TrackedPr {
         self.author = fresh.author.or(self.author.take());
         self.head = fresh.head.or(self.head.take());
         self.base = fresh.base.or(self.base.take());
+        self.head_sha = fresh.head_sha.or(self.head_sha.take());
         self.changed = fresh.changed.or(self.changed);
         self.checked = Some(crate::store::now());
         self.error = None;
@@ -401,6 +405,7 @@ pub struct Fresh {
     pub author: Option<String>,
     pub head: Option<String>,
     pub base: Option<String>,
+    pub head_sha: Option<String>,
     pub changed: Option<u64>,
 }
 
@@ -425,7 +430,7 @@ pub fn fetch_all(prs: Vec<TrackedPr>) -> Vec<(String, anyhow::Result<Option<Fres
     })
 }
 
-fn from_github(pr: &crate::github::PullRequest) -> Fresh {
+pub(crate) fn from_github(pr: &crate::github::PullRequest) -> Fresh {
     use crate::github::{ChecksState, PrState};
     Fresh {
         title: pr.title.clone(),
@@ -450,6 +455,7 @@ fn from_github(pr: &crate::github::PullRequest) -> Fresh {
         author: Some(pr.author.clone()).filter(|a| !a.is_empty()),
         head: Some(pr.head.clone()).filter(|h| !h.is_empty()),
         base: Some(pr.base.clone()).filter(|b| !b.is_empty()),
+        head_sha: Some(pr.head_sha.clone()).filter(|s| !s.is_empty()),
         changed: parse_time(&pr.updated_at),
     }
 }
@@ -510,12 +516,13 @@ fn from_gitlab(v: &Value) -> Fresh {
         author: v["author"]["username"].as_str().map(str::to_owned),
         head: text("source_branch"),
         base: text("target_branch"),
+        head_sha: v["sha"].as_str().map(str::to_owned),
         changed: v["updated_at"].as_str().and_then(parse_time),
     }
 }
 
 /// An RFC 3339 time ("2026-11-27T10:00:00Z") as seconds since the epoch.
-fn parse_time(text: &str) -> Option<u64> {
+pub(crate) fn parse_time(text: &str) -> Option<u64> {
     chrono::DateTime::parse_from_rfc3339(text).ok().and_then(|t| u64::try_from(t.timestamp()).ok())
 }
 

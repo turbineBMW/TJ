@@ -210,6 +210,7 @@ mod tests {
             title: "Add a cache".into(),
             author: "me".into(),
             head: "cache".into(),
+            head_sha: String::new(),
             base: "main".into(),
             state: PrState::Open,
             cross_repo: false,

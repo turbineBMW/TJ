@@ -461,6 +461,8 @@ pub struct PullRequest {
     pub title: String,
     pub author: String,
     pub head: String,
+    /// The commit its branch is at (empty when it wasn't asked for).
+    pub head_sha: String,
     pub base: String,
     pub state: PrState,
     pub cross_repo: bool,
@@ -501,7 +503,7 @@ pub fn roll_up(checks: &[Check]) -> ChecksState {
     }
 }
 
-const LIST_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,state,isCrossRepository,reviewDecision,statusCheckRollup,additions,deletions,changedFiles,comments,labels,updatedAt,url";
+const LIST_FIELDS: &str = "number,title,author,headRefName,headRefOid,baseRefName,isDraft,state,isCrossRepository,reviewDecision,statusCheckRollup,additions,deletions,changedFiles,comments,labels,updatedAt,url";
 
 pub fn pull_requests(token: &str, remote: &Remote, filter: PrFilter) -> anyhow::Result<Vec<PullRequest>> {
     let slug = remote.slug();
@@ -538,22 +540,67 @@ pub fn watched_pull_request(token: &str, remote: &Remote, number: u64) -> anyhow
     Ok((serde_json::from_str(&out)?, api_pages(token, &format!("repos/{slug}/pulls/{number}/comments"))?))
 }
 
-/// One pull request by its web address, on whichever repository it is. `gh`'s active account
-/// is tried first, then each other account, so a private repository one of them can see works.
-pub fn pull_request_at(url: &str) -> anyhow::Result<PullRequest> {
-    let args = ["pr", "view", url, "--json", LIST_FIELDS];
-    let first = match run_gh(None, &args, None) {
-        Ok(out) => return Ok(parse_pull_request(&serde_json::from_str(&out)?)),
+/// A pull request with what [`crate::ecosystem`] needs to match it with others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecentPr {
+    pub pr: PullRequest,
+    pub body: String,
+    pub merged_at: Option<u64>,
+}
+
+/// The newest pull requests of a repository, with their descriptions.
+pub fn recent_pull_requests(
+    token: &str,
+    remote: &Remote,
+    filter: PrFilter,
+    limit: usize,
+) -> anyhow::Result<Vec<RecentPr>> {
+    let (slug, limit, fields) = (remote.slug(), limit.to_string(), format!("{LIST_FIELDS},body,mergedAt"));
+    let args = ["pr", "list", "-R", &slug, "--state", filter.state(), "-L", &limit, "--json", &fields];
+    let list: Vec<Value> = serde_json::from_str(&run_gh(Some(token), &args, None)?)?;
+    Ok(list
+        .iter()
+        .map(|v| RecentPr {
+            pr: parse_pull_request(v),
+            body: v["body"].as_str().unwrap_or_default().to_string(),
+            merged_at: v["mergedAt"].as_str().and_then(crate::tracked::parse_time),
+        })
+        .collect())
+}
+
+/// Run `gh` on something named by its web address, on whichever repository it is. `gh`'s active
+/// account is tried first, then each other account, so a private repository one of them can see
+/// works.
+fn run_gh_as_anyone(args: &[&str]) -> anyhow::Result<String> {
+    let first = match run_gh(None, args, None) {
+        Ok(out) => return Ok(out),
         Err(err) => err,
     };
     for login in accounts().unwrap_or_default().iter().skip(1) {
         if let Ok(token) = token(login)
-            && let Ok(out) = run_gh(Some(&token), &args, None)
+            && let Ok(out) = run_gh(Some(&token), args, None)
         {
-            return Ok(parse_pull_request(&serde_json::from_str(&out)?));
+            return Ok(out);
         }
     }
     Err(first)
+}
+
+/// One pull request by its web address.
+pub fn pull_request_at(url: &str) -> anyhow::Result<PullRequest> {
+    let out = run_gh_as_anyone(&["pr", "view", url, "--json", LIST_FIELDS])?;
+    Ok(parse_pull_request(&serde_json::from_str(&out)?))
+}
+
+/// A pull request's description, by its web address.
+pub fn pull_request_body(url: &str) -> anyhow::Result<String> {
+    let v: Value = serde_json::from_str(&run_gh_as_anyone(&["pr", "view", url, "--json", "body"])?)?;
+    Ok(v["body"].as_str().unwrap_or_default().to_string())
+}
+
+/// A pull request's diff, by its web address.
+pub fn pull_request_diff(url: &str) -> anyhow::Result<String> {
+    run_gh_as_anyone(&["pr", "diff", url, "--color", "never"])
 }
 
 fn login(v: &Value) -> String {
@@ -572,6 +619,7 @@ pub fn parse_pull_request(v: &Value) -> PullRequest {
         title: v["title"].as_str().unwrap_or("").to_string(),
         author: login(&v["author"]),
         head: v["headRefName"].as_str().unwrap_or("").to_string(),
+        head_sha: v["headRefOid"].as_str().unwrap_or("").to_string(),
         base: v["baseRefName"].as_str().unwrap_or("").to_string(),
         state,
         cross_repo: v["isCrossRepository"].as_bool().unwrap_or(false),
@@ -2216,6 +2264,7 @@ diff --git a/y.rs b/y.rs\n--- a/y.rs\n+++ b/y.rs\n@@ -10,3 +12,4 @@ fn f()\n ctx
             title: "t".into(),
             author: "a".into(),
             head: "feat".into(),
+            head_sha: String::new(),
             base: "main".into(),
             state: PrState::Open,
             cross_repo: false,
@@ -2280,6 +2329,7 @@ diff --git a/y.rs b/y.rs\n--- a/y.rs\n+++ b/y.rs\n@@ -10,3 +12,4 @@ fn f()\n ctx
             title: "t".into(),
             author: "a".into(),
             head: head.into(),
+            head_sha: String::new(),
             base: "main".into(),
             state: PrState::Open,
             cross_repo: false,
