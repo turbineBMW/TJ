@@ -8,8 +8,10 @@ renderer=2bbfee2ae183cf4bf5b1ee3a73f2b8fd726f0b78861b0c950308f6e9d0a33f2c
 hal=a57452fe453658e141aafdb09de1028afa498805fab518238ddf372a518813ff
 for sha in "$core" "$linux" "$renderer" "$hal"; do
     if ! grep -Fqx "checksum = \"$sha\"" Cargo.lock; then
-        echo "Using stock GPUI until the Wayland patches are reviewed for this release." >&2
-        exec cargo "$@"
+        echo "Cargo.lock has a GPUI or wgpu-hal release the patches in scripts/ weren't reviewed for." >&2
+        echo "Building without them would drop touch input and frame pacing. Update the patches and" >&2
+        echo "the checksums in scripts/cargo-wayland, or run plain cargo for a stock build." >&2
+        exit 1
     fi
 done
 
@@ -27,7 +29,7 @@ prepare_crate() {
     exit 1
 }
 
-key=$(cat scripts/gpui-{wayland,linux,scene,wgpu}.patch scripts/wgpu-hal.patch scripts/present_damage.rs | sha256sum | cut -d' ' -f1)
+key=$(cat scripts/gpui-{wayland,linux,touch,scene,wgpu}.patch scripts/wgpu-hal.patch scripts/present_damage.rs | sha256sum | cut -d' ' -f1)
 dir="target/wayland-$key"
 if [[ ! -d $dir ]]; then
     cargo tree --locked -i gpui-pre@0.3.14 --depth 0
@@ -36,6 +38,7 @@ if [[ ! -d $dir ]]; then
     trap 'rm -rf -- "$stage"' EXIT
     prepare_crate gpui-pre-0.3.14 "$core" scripts/gpui-wayland.patch "$stage/core"
     prepare_crate gpui-pre-linux-0.3.14 "$linux" scripts/gpui-linux.patch "$stage/linux"
+    git apply --no-index --directory="$stage/linux" scripts/gpui-touch.patch
     git apply --no-index --directory="$stage/core" scripts/gpui-scene.patch
     prepare_crate gpui-pre-wgpu-0.3.14 "$renderer" scripts/gpui-wgpu.patch "$stage/renderer"
     cp scripts/present_damage.rs "$stage/renderer/src/"
