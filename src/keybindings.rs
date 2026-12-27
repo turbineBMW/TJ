@@ -62,6 +62,9 @@ macro_rules! command {
 const WS: &str = workspace::CONTEXT;
 const PANES: &str = panes::CONTEXT;
 const THREAD: &str = thread::CONTEXT;
+/// These open a dialog, and close it again from inside: a dialog isn't within the workspace's context.
+const WS_OR_SWITCHER: &str = "Workspace || Switcher";
+const WS_OR_USAGE: &str = "Workspace || UsageHistory";
 
 /// Every command with a shortcut, in the order the Keybindings tab lists them.
 pub static COMMANDS: &[Command] = &[
@@ -89,7 +92,14 @@ pub static COMMANDS: &[Command] = &[
     command!("new_worktree", "New thread in a new worktree", Projects, WS, ["ctrl-alt-w"], workspace::NewWorktree),
     command!("remove_worktree", "Remove this worktree", Projects, WS, ["ctrl-alt-x"], workspace::RemoveWorktree),
     command!("focus_agent", "Focus the agent's prompt box", Projects, WS, ["ctrl-shift-l"], workspace::FocusAgent),
-    command!("find", "Find a project, branch or worktree", Projects, WS, ["ctrl-space"], workspace::OpenSwitcher),
+    command!(
+        "find",
+        "Find a session, project, branch or worktree",
+        Projects,
+        WS_OR_SWITCHER,
+        ["ctrl-space"],
+        workspace::OpenSwitcher
+    ),
     command!(
         "search_threads",
         "Search what was said in threads",
@@ -161,7 +171,7 @@ pub static COMMANDS: &[Command] = &[
         crate::terminal::SendToAgent
     ),
     command!("settings", "Open settings", Window, WS, ["ctrl-,"], workspace::OpenSettings),
-    command!("open_usage", "Open the usage history", Window, WS, ["ctrl-shift-h"], workspace::OpenUsage),
+    command!("open_usage", "Open the usage history", Window, WS_OR_USAGE, ["ctrl-shift-h"], workspace::OpenUsage),
     command!("toggle_sidebar", "Show or hide the sidebar", Window, WS, ["ctrl-shift-s"], workspace::ToggleSidebar),
     command!(
         "toggle_status",

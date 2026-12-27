@@ -452,8 +452,6 @@ pub enum TabState {
     GitHub,
     /// The project's notes.
     Notes,
-    /// Every project's and account's token use by day.
-    Usage,
     /// The page of the project's ecosystem.
     Ecosystem,
     /// A kind of tab this build doesn't know, saved by an older or newer one; left out when the
@@ -1546,7 +1544,7 @@ mod tests {
         let text = r#"{"projects": [{"id": "p1", "name": "demo", "path": "DIR", "threads": [
             {"id": "t1", "title": "Kept", "created_at": 1, "updated_at": 2}],
             "area": {"tabs": [{"kind": "pane", "view": {"kind": "agent"}},
-                              {"kind": "pane", "view": {"kind": "prs"}},
+                              {"kind": "pane", "view": {"kind": "usage"}},
                               {"kind": "pane", "view": {"kind": "someday", "with": "fields"}}], "active": 0}}]}"#;
         fs::write(paths.state_file(), text.replace("DIR", &dir.display().to_string())).unwrap();
 
