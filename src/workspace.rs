@@ -6567,17 +6567,20 @@ mod tests {
         assert!(cx.debug_bounds("github-thread-5").is_some(), "the thread shows on the conversation");
         assert!(cx.debug_bounds("github-unresolved").is_some(), "the tab counts it as unresolved");
         assert!(cx.debug_bounds("github-out-of-date").is_none());
+        assert!(cx.debug_bounds("github-stacked").is_none());
 
         // Once resolved it folds away, isn't counted, and isn't sent again; a base that moved
         // on offers Update branch.
         let mut detail = detail;
         detail.review_threads = vec![crate::github::ReviewThread { id: "PRRT_1".into(), root: 5, resolved: true }];
         detail.behind_by = 2;
+        detail.stacked = vec![13];
         github.update(cx, |g, cx| g.pretend_pr(detail, cx));
         cx.update(|window, cx| window.render_frame(cx));
         assert!(cx.debug_bounds("github-thread-head-5").is_some(), "the resolved thread keeps its header");
         assert!(cx.debug_bounds("github-unresolved").is_none());
         assert!(cx.debug_bounds("github-out-of-date").is_some(), "Update branch is offered");
+        assert!(cx.debug_bounds("github-stacked").is_some(), "a pull request built on this one is mentioned");
         cx.update(|window, cx| window.focus(&gpui_kit::Focusable::focus_handle(github.read(cx), cx), cx));
         cx.simulate_keystrokes("ctrl-alt-a");
         let (labels, texts) = thread.read_with(cx, |t, _| t.quote_parts());

@@ -791,6 +791,8 @@ pub struct PrDetail {
     pub review_threads: Vec<ReviewThread>,
     /// How many commits the base branch has that the head doesn't (0 when unknown).
     pub behind_by: u64,
+    /// The open pull requests based on this one's branch (empty when unknown).
+    pub stacked: Vec<u64>,
     pub patch: String,
 }
 
@@ -822,6 +824,31 @@ impl PrDetail {
     pub fn unresolved_threads(&self) -> Vec<Vec<LineComment>> {
         self.threads().into_iter().filter(|t| !self.is_resolved(t[0].id)).collect()
     }
+
+    /// What merging with `method` means for the pull requests built on this one.
+    pub fn stacked_note(&self, method: MergeMethod, merge_allowed: bool) -> Option<String> {
+        if self.stacked.is_empty() {
+            return None;
+        }
+        let one = self.stacked.len() == 1;
+        let built = format!("{} {} built on this branch.", numbers(&self.stacked), if one { "is" } else { "are" });
+        let rewrites = match method {
+            MergeMethod::Merge => {
+                let them = if one { "it" } else { "them" };
+                return Some(format!("{built} Deleting the branch moves {them} to {} first.", self.pr.base));
+            }
+            MergeMethod::Squash => "Squashing",
+            MergeMethod::Rebase => "Rebasing",
+        };
+        let they = if one { "it" } else { "they" };
+        let instead = if merge_allowed { " A merge commit avoids this." } else { "" };
+        Some(format!("{built} {rewrites} rewrites these commits, so {they} may show them again or conflict.{instead}"))
+    }
+}
+
+/// `#4, #5`.
+fn numbers(prs: &[u64]) -> String {
+    prs.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join(", ")
 }
 
 const DETAIL_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,state,isCrossRepository,reviewDecision,statusCheckRollup,additions,deletions,changedFiles,comments,labels,updatedAt,url,body,createdAt,mergeable,mergeStateStatus,reviews,commits,headRefOid";
@@ -940,10 +967,16 @@ pub fn pull_request(token: &str, remote: &Remote, number: u64) -> anyhow::Result
     let patch = run_gh(Some(token), &["pr", "diff", &n, "-R", &slug, "--color", "never"], None).unwrap_or_default();
     let comments = api_pages(token, &format!("repos/{slug}/pulls/{number}/comments"))?;
     let mut detail = parse_detail(&v, &comments, patch);
-    // Both are extras: without them every thread shows as open and there's no Update branch.
+    // These are extras: without them every thread shows as open, there's no Update branch, and
+    // no word of the pull requests built on this one (merging looks for those again).
     detail.review_threads = review_threads(token, remote, number).unwrap_or_default();
     if matches!(detail.pr.state, PrState::Open | PrState::Draft) && !detail.head_sha.is_empty() {
         detail.behind_by = behind_by(token, remote, &detail.pr.base, &detail.head_sha).unwrap_or(0);
+    }
+    // A fork's branch can't be a base here, though its name may match one that is.
+    if matches!(detail.pr.state, PrState::Open | PrState::Draft) && !detail.pr.cross_repo {
+        detail.stacked =
+            api(token, "GET", &stacked_path(&slug, &detail.pr.head), None).map(|v| pr_numbers(&v)).unwrap_or_default();
     }
     Ok(detail)
 }
@@ -1099,6 +1132,7 @@ pub fn parse_detail(v: &Value, line_comments: &Value, patch: String) -> PrDetail
         line_comments: parse_line_comments(line_comments),
         review_threads: Vec::new(),
         behind_by: 0,
+        stacked: Vec::new(),
         patch,
     }
 }
@@ -1251,8 +1285,87 @@ impl MergeMethod {
     }
 }
 
+/// A branch name as part of a URL: everything but `/` and the unreserved characters escaped.
+fn escape_branch(branch: &str) -> String {
+    let mut out = String::with_capacity(branch.len());
+    for b in branch.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// The API path listing the open pull requests based on `branch`.
+fn stacked_path(slug: &str, branch: &str) -> String {
+    format!("repos/{slug}/pulls?state=open&base={}&per_page=100", escape_branch(branch))
+}
+
+fn pr_numbers(list: &Value) -> Vec<u64> {
+    list.as_array().into_iter().flatten().filter_map(|pr| pr["number"].as_u64()).collect()
+}
+
+/// What happened after a merge went through on GitHub.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Merged {
+    /// The pull requests built on the merged one, now based on its base.
+    pub moved: Vec<u64>,
+    /// Why the branch wasn't deleted, though asked to.
+    pub kept: Option<String>,
+}
+
+impl Merged {
+    /// What to tell the user, and whether all of it worked. `tidied` is what
+    /// `tidy_after_merge` said, if it ran.
+    pub fn message(&self, pr: &PullRequest, tidied: Option<&anyhow::Result<String>>) -> (bool, String) {
+        let mut text = format!("Merged #{}", pr.number);
+        match &self.kept {
+            Some(why) => text.push_str(&format!(", but kept the branch because {}.", why.trim_end_matches('.'))),
+            None => text.push('.'),
+        }
+        if !self.moved.is_empty() {
+            text.push_str(&format!(" Moved {} to {}.", numbers(&self.moved), pr.base));
+        }
+        match tidied {
+            Some(Ok(said)) if !said.is_empty() => text.push_str(&format!(" {said}")),
+            Some(Err(err)) => text.push_str(&format!(" But locally: {err:#}")),
+            _ => {}
+        }
+        (self.kept.is_none() && !matches!(tidied, Some(Err(_))), text)
+    }
+}
+
+/// Delete a merged pull request's branch. GitHub closes the open pull requests based on a
+/// branch deleted through the API, so those move to the merged one's base first; if one can't,
+/// the branch stays.
+fn delete_merged_branch(
+    slug: &str,
+    pr: &PullRequest,
+    mut api: impl FnMut(&str, &str, Option<&Value>) -> anyhow::Result<Value>,
+) -> Merged {
+    let mut merged = Merged::default();
+    let stacked = match api("GET", &stacked_path(slug, &pr.head), None) {
+        Ok(list) => pr_numbers(&list),
+        Err(err) => {
+            merged.kept = Some(format!("TJ couldn't check for pull requests built on it: {err:#}"));
+            return merged;
+        }
+    };
+    for number in stacked {
+        if let Err(err) = api("PATCH", &format!("repos/{slug}/pulls/{number}"), Some(&json!({ "base": pr.base }))) {
+            merged.kept = Some(format!("#{number} is built on it and couldn't be moved to {}: {err:#}", pr.base));
+            return merged;
+        }
+        merged.moved.push(number);
+    }
+    // Already gone (the repository deletes merged branches) is fine.
+    let _ = api("DELETE", &format!("repos/{slug}/git/refs/heads/{}", escape_branch(&pr.head)), None);
+    merged
+}
+
 /// Merge on GitHub (nothing local changes), then delete the head branch if asked and it lives
-/// in this repository.
+/// in this repository. An error means it wasn't merged; trouble after that is in `Merged`.
 pub fn merge(
     token: &str,
     remote: &Remote,
@@ -1260,7 +1373,7 @@ pub fn merge(
     method: MergeMethod,
     head_sha: &str,
     delete_branch: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Merged> {
     let slug = remote.slug();
     let mut body = json!({ "merge_method": method.api_name() });
     if !head_sha.is_empty() {
@@ -1268,11 +1381,10 @@ pub fn merge(
         body["sha"] = json!(head_sha);
     }
     api(token, "PUT", &format!("repos/{slug}/pulls/{}/merge", pr.number), Some(&body))?;
-    if delete_branch && !pr.cross_repo && !pr.head.is_empty() {
-        // Already gone (the repository deletes merged branches) is fine.
-        let _ = api(token, "DELETE", &format!("repos/{slug}/git/refs/heads/{}", pr.head), None);
+    if !delete_branch || pr.cross_repo || pr.head.is_empty() {
+        return Ok(Merged::default());
     }
-    Ok(())
+    Ok(delete_merged_branch(&slug, pr, |method, path, body| api(token, method, path, body)))
 }
 
 pub fn set_ready(token: &str, remote: &Remote, number: u64) -> anyhow::Result<()> {
@@ -2194,6 +2306,62 @@ diff --git a/y.rs b/y.rs\n--- a/y.rs\n+++ b/y.rs\n@@ -10,3 +12,4 @@ fn f()\n ctx
         assert_eq!(duration("2026-11-25T11:58:00Z", "2026-11-25T11:59:52Z", now), "1m 52s");
         assert_eq!(duration("2026-11-25T09:57:00Z", "", now), "2h 3m", "still going: up to now");
         assert_eq!(duration("", "", now), "");
+    }
+
+    fn stacked_base() -> PullRequest {
+        parse_pull_request(&json!({ "number": 5, "headRefName": "feat/a&b#1", "baseRefName": "main" }))
+    }
+
+    #[test]
+    fn pull_requests_built_on_a_merged_branch_move_before_it_is_deleted() {
+        let mut calls = Vec::new();
+        let merged = delete_merged_branch("o/r", &stacked_base(), |method, path, body| {
+            calls
+                .push(format!("{method} {path} {}", body.map(Value::to_string).unwrap_or_default()).trim().to_string());
+            Ok(if method == "GET" { json!([{ "number": 6 }, { "number": 7 }]) } else { Value::Null })
+        });
+        assert_eq!(
+            calls,
+            [
+                "GET repos/o/r/pulls?state=open&base=feat/a%26b%231&per_page=100",
+                "PATCH repos/o/r/pulls/6 {\"base\":\"main\"}",
+                "PATCH repos/o/r/pulls/7 {\"base\":\"main\"}",
+                "DELETE repos/o/r/git/refs/heads/feat/a%26b%231",
+            ]
+        );
+        let tidied = Ok("Switched to main.".to_string());
+        assert_eq!(
+            merged.message(&stacked_base(), Some(&tidied)),
+            (true, "Merged #5. Moved #6, #7 to main. Switched to main.".into())
+        );
+    }
+
+    #[test]
+    fn a_branch_stays_when_a_pull_request_built_on_it_cannot_move() {
+        for failing in ["GET", "PATCH"] {
+            let merged = delete_merged_branch("o/r", &stacked_base(), |method, _, _| {
+                assert_ne!(method, "DELETE", "the branch must stay");
+                anyhow::ensure!(method != failing, "HTTP 422");
+                Ok(json!([{ "number": 6 }]))
+            });
+            let (ok, text) = merged.message(&stacked_base(), None);
+            assert!(!ok);
+            assert!(text.starts_with("Merged #5, but kept the branch because "), "{text}");
+            assert!(text.ends_with("HTTP 422."), "{text}");
+        }
+    }
+
+    #[test]
+    fn merging_says_what_it_does_to_pull_requests_built_on_the_branch() {
+        let mut detail = parse_detail(&json!({ "number": 5, "baseRefName": "main" }), &json!([]), String::new());
+        assert_eq!(detail.stacked_note(MergeMethod::Squash, true), None);
+        detail.stacked = vec![6];
+        assert_eq!(
+            detail.stacked_note(MergeMethod::Squash, true).unwrap(),
+            "#6 is built on this branch. Squashing rewrites these commits, so it may show them again or conflict. A merge commit avoids this."
+        );
+        assert!(!detail.stacked_note(MergeMethod::Rebase, false).unwrap().contains("merge commit"));
+        assert!(!detail.stacked_note(MergeMethod::Merge, true).unwrap().contains("conflict"));
     }
 
     /// Reads a real repository through gh: `TJ_LIVE_REPO=~/Projects/X cargo test -- --ignored live_github`

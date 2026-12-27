@@ -893,7 +893,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.conversation(
         SectionHeader("Line comments · ${threads.count { !it.optBoolean("resolved") }} open of ${threads.size}")
     }
     items(threads, key = { "r:" + it.optLong("root") }) { t -> ReviewThread(t, can, onReply, onResolve, onFix) }
-    if (open) item("merge") { MergeBox(repo, state, can, onReady, onMerge) }
+    if (open) item("merge") { MergeBox(repo, d.optJSONObject("stacked_notes"), state, can, onReady, onMerge) }
 }
 
 @Composable
@@ -938,7 +938,8 @@ private fun ReviewThread(t: JSONObject, can: Boolean, onReply: (Long) -> Unit, o
 }
 
 @Composable
-private fun MergeBox(repo: JSONObject?, state: String, can: Boolean, onReady: () -> Unit, onMerge: (String, Boolean, Boolean) -> Unit) {
+private fun MergeBox(repo: JSONObject?, stackedNotes: JSONObject?, state: String, can: Boolean, onReady: () -> Unit,
+                     onMerge: (String, Boolean, Boolean) -> Unit) {
     val info = repo?.optJSONObject("info") ?: JSONObject()
     val allowed = listOf("squash" to "allow_squash", "merge" to "allow_merge", "rebase" to "allow_rebase")
         .filter { info.optBoolean(it.second, true) }.map { it.first }.ifEmpty { listOf("squash") }
@@ -957,6 +958,11 @@ private fun MergeBox(repo: JSONObject?, state: String, can: Boolean, onReady: ()
             }
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (m in allowed) FilterChip(method == m, { method = m }, { Text(capitalized(m)) })
+            }
+            // Pull requests built on this one: what this method does to them.
+            stackedNotes?.str(method)?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall,
+                    color = if (method == "merge") MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
             }
             Row(Modifier.fillMaxWidth().clickable { delete = !delete }, verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(delete, null); Spacer(Modifier.width(8.dp)); Text("Delete the branch")
