@@ -14,7 +14,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
@@ -621,7 +621,8 @@ impl Workspace {
             this.open_notes(window, cx);
         }
         if launch.usage {
-            this.open_usage(window, cx);
+            // The window's dialogs aren't there until its root is.
+            cx.defer_in(window, |this, window, cx| this.open_usage(window, cx));
         }
         if launch.ecosystem {
             this.open_ecosystem_here(window, cx);
@@ -3144,7 +3145,9 @@ impl Workspace {
     fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_hover_overlay(cx);
         let workspace = cx.entity().downgrade();
-        let view = cx.new(|cx| crate::switcher::SwitcherView::new(workspace, window, cx));
+        // Start on the session to switch to, if there is one.
+        let session = self.active_sessions(cx).iter().position(|s| !s.current);
+        let view = cx.new(|cx| crate::switcher::SwitcherView::new(workspace, session, window, cx));
         let shown = view.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             // Enter is the view's: letting the dialog confirm too schedules a deferred focus
@@ -3152,6 +3155,35 @@ impl Workspace {
             dialog.w(px(620.)).margin_top(px(90.)).close_button(false).on_ok(|_, _, _| false).child(shown.clone())
         });
         view.update(cx, |v, cx| v.focus(window, cx));
+    }
+
+    /// The sessions in use, in the sidebar's order, for the switcher: working, waiting for you, not
+    /// looked at since they finished, or idle with their agent still running.
+    pub(crate) fn active_sessions(&self, cx: &App) -> Vec<crate::switcher::Session> {
+        let mut sessions = Vec::new();
+        for (header, trees) in self.sidebar_groups() {
+            for tree in &trees {
+                let Some(project) = self.state.projects.iter().find(|p| p.path == tree.path) else { continue };
+                let (_, label) = tree.sidebar_entry(&header.path);
+                sessions.extend(project.threads.iter().filter(|t| !t.archived).filter_map(|t| {
+                    let thread = self.threads.get(&t.id).map(|v| v.read(cx));
+                    let status = thread.map_or(Status::Idle, |v| v.status);
+                    let unseen = t.unseen.as_ref().map(|a| a.kind);
+                    let in_use = status != Status::Idle || unseen.is_some() || thread.is_some_and(|v| v.has_agent());
+                    in_use.then(|| crate::switcher::Session {
+                        thread_id: t.id.clone(),
+                        project_id: header.id.clone(),
+                        project_name: header.name.clone(),
+                        label: label.clone(),
+                        title: t.title.clone().unwrap_or_else(|| "New thread".into()),
+                        status,
+                        unseen,
+                        current: self.active.as_ref() == Some(&t.id),
+                    })
+                }));
+            }
+        }
+        sessions
     }
 
     /// Every project, each followed by its checkouts (the main branch, then linked worktrees),
@@ -3514,13 +3546,22 @@ impl Workspace {
         self.open_project_notes(&project_id, window, cx);
     }
 
-    /// Show the usage history, in the tabs of the project on show.
+    /// Show the usage history, in a modal over 80% of the window.
     fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project_id) = self.active_project().map(|p| p.id.clone()) else { return };
-        if let Some(panes) = self.project_panes(&project_id, None, window, cx) {
-            panes.update(cx, |p, cx| p.show_usage(window, cx));
-        }
-        cx.notify();
+        const COVERAGE: f32 = 0.8;
+        self.close_hover_overlay(cx);
+        let Some(view) = crate::usage_view::shared(cx) else { return };
+        let shown = view.clone();
+        window.open_dialog(cx, move |dialog, window, _| {
+            // Asked for on every frame, so it follows the window's size.
+            let size = window.viewport_size().map(|side| side * COVERAGE);
+            // Enter is the view's, as in the switcher.
+            dialog.centered().w(size.width).h(size.height).p_0().on_ok(|_, _, _| false).child(
+                // Inside the dialog's border.
+                div().w_full().h(size.height - px(2.)).child(shown.clone()),
+            )
+        });
+        view.update(cx, |v, cx| v.shown(window, cx));
     }
 
     fn open_project_notes(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -4119,12 +4160,29 @@ impl Workspace {
     }
 
     fn sidebar(&self, overlay: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let settings = Button::new("settings-button")
-            .ghost()
-            .small()
-            .icon(IconName::Settings)
-            .tooltip(crate::keybindings::tooltip("Settings", "settings", cx))
-            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
+        let app_menu = {
+            let workspace = cx.entity();
+            Button::new("app-menu").ghost().small().icon(IconName::Menu).tooltip("Menu").dropdown_menu(
+                move |menu, window, menu_cx| {
+                    let menu_entity = menu_cx.entity();
+                    workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&menu_entity, window, cx));
+                    let (w1, w2) = (workspace.clone(), workspace.clone());
+                    // The actions are there for their keys; the clicks do the work.
+                    menu.item(
+                        PopupMenuItem::new("Settings")
+                            .icon(IconName::Settings)
+                            .action(Box::new(OpenSettings))
+                            .on_click(move |_, window, cx| w1.update(cx, |w, cx| w.open_settings(window, cx))),
+                    )
+                    .item(
+                        PopupMenuItem::new("Usage history")
+                            .icon(IconName::ChartColumn)
+                            .action(Box::new(OpenUsage))
+                            .on_click(move |_, window, cx| w2.update(cx, |w, cx| w.open_usage(window, cx))),
+                    )
+                },
+            )
+        };
         let update_button = self.available_update.as_ref().map(|update| {
             Button::new("update-button")
                 .ghost()
@@ -4406,7 +4464,7 @@ impl Workspace {
                                 drag_area().into_any_element()
                             })
                             .when_some(update_button, |el, btn| el.child(btn))
-                            .child(settings),
+                            .child(app_menu),
                     ),
             )
             .child(
@@ -4595,6 +4653,34 @@ impl Workspace {
             this.on_trigger_hover(HoverOverlay::Sidebar, *hovered, window, cx);
         }))
         .when(!sidebar_hover, |el| el.on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))));
+        // What can be opened as a tab sits beside the tabs, until its tab is there.
+        let (github_open, notes_open) =
+            panes.as_ref().map_or((true, true), |p| (p.read(cx).has_github(), p.read(cx).has_notes()));
+        let github = (!github_open).then(|| {
+            chip(
+                "header-github",
+                IconName::Github,
+                crate::keybindings::tooltip("Pull requests and branches on GitHub", "open_github", cx).into(),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.open_github(window, cx)))
+        });
+        let notes = (!notes_open).then(|| {
+            let tip = if notes_off { "Project notes are off" } else { "Project notes: what was put off for later" };
+            chip("header-notes", IconName::StickyNote, crate::keybindings::tooltip(tip, "open_notes", cx).into())
+                .relative()
+                .when(notes_off, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::CircleSlash).size(px(26.)).text_color(danger)),
+                    )
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.open_notes(window, cx)))
+        });
         let new_terminal = has_panes.then(|| {
             chip(
                 "header-new-terminal",
@@ -4614,7 +4700,7 @@ impl Workspace {
             .px(px(FLOAT_INSET))
             .child(sidebar_toggle)
             .map(|el| match tabs {
-                Some(tabs) => el.child(tabs).children(new_terminal),
+                Some(tabs) => el.child(tabs).children(github).children(notes).children(new_terminal),
                 None => el
                     .child(
                         h_flex()
@@ -4639,6 +4725,8 @@ impl Workspace {
                                     .child(title),
                             ),
                     )
+                    .children(github)
+                    .children(notes)
                     .children(new_terminal),
             })
             .child(drag_area())
@@ -4652,15 +4740,7 @@ impl Workspace {
                     .child(status),
             )
             .when(has_panes, |el| {
-                el.child(
-                    chip(
-                        "header-github",
-                        IconName::Github,
-                        crate::keybindings::tooltip("Pull requests and branches on GitHub", "open_github", cx).into(),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.open_github(window, cx))),
-                )
-                .when(in_ecosystem, |el| {
+                el.when(in_ecosystem, |el| {
                     el.child(
                         chip(
                             "header-ecosystem",
@@ -4675,44 +4755,6 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| this.open_ecosystem_here(window, cx))),
                     )
                 })
-                .child(
-                    chip(
-                        "header-notes",
-                        IconName::StickyNote,
-                        crate::keybindings::tooltip(
-                            if notes_off {
-                                "Project notes are off"
-                            } else {
-                                "Project notes: what was put off for later"
-                            },
-                            "open_notes",
-                            cx,
-                        )
-                        .into(),
-                    )
-                    .relative()
-                    .when(notes_off, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Icon::new(IconName::CircleSlash).size(px(26.)).text_color(danger)),
-                        )
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.open_notes(window, cx))),
-                )
-                .child(
-                    chip(
-                        "header-usage",
-                        IconName::ChartColumn,
-                        crate::keybindings::tooltip("Usage history, for every project and account", "open_usage", cx)
-                            .into(),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.open_usage(window, cx))),
-                )
                 .child(
                     chip(
                         "header-split-right",
@@ -5682,9 +5724,29 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(window, cx);
         cx.update(|window, cx| {
             window.render_frame(cx);
-            window.click("settings-button", cx);
+            window.click("app-menu", cx);
             window.render_frame(cx);
         });
+        cx.simulate_keystrokes("down enter");
+        assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog), "Settings is the menu's first item");
+        // The menu, closing, leaves the keyboard with the modal.
+        let settle = |cx: &mut VisualTestContext| {
+            cx.background_executor.advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+        };
+        settle(cx);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(!cx.update(gpui_kit::component::WindowExt::has_active_dialog));
+        cx.update(|window, cx| window.click("app-menu", cx));
+        settle(cx);
+        cx.simulate_keystrokes("down down enter");
+        settle(cx);
+        assert!(cx.update(|window, _| window.try_find("usage-history").is_some()), "then the usage history");
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(!cx.update(gpui_kit::component::WindowExt::has_active_dialog));
         workspace.update(cx, |w, cx| w.update_settings(cx, |s| s.cursor_glide_ms = 0));
         assert_eq!(crate::settings::Settings::load(&paths).cursor_glide_ms, 0);
         cx.update(|window, cx| window.render_frame(cx));
@@ -6322,6 +6384,18 @@ mod tests {
         workspace.update_in(cx, |w, window, cx| w.open_github(window, cx));
         assert_eq!(panes.read_with(cx, |p, _| p.shape()), vec![1, 1]);
 
+        // Its button goes while the tab is open; the others stay, left of the new tab button.
+        let left = |id: &'static str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.try_find(SharedString::from(id)).map(|el| el.bounds().left())
+            })
+        };
+        assert_eq!(left("header-github", cx), None);
+        assert!(left("header-notes", cx).unwrap() < left("header-new-terminal", cx).unwrap());
+        panes.update_in(cx, |p, window, cx| p.close_tab(window, cx));
+        assert!(left("header-github", cx).unwrap() < left("header-notes", cx).unwrap());
+
         // An account picked in the tab is kept for the project.
         let github = workspace.read_with(cx, |w, _| w.githubs.values().next().cloned().unwrap());
         github.update(cx, |_, cx| cx.emit(crate::github_view::GitHubEvent::AccountChosen(Some("work-login".into()))));
@@ -6892,10 +6966,11 @@ mod tests {
         assert!(!workspace.read_with(cx, |w, _| w.window_transparent), "starts opaque by default");
         cx.update(|window, cx| {
             window.render_frame(cx);
-            window.click(SharedString::from("settings-button"), cx);
+            window.render_frame(cx);
         });
+        cx.simulate_keystrokes("ctrl-,");
         cx.run_until_parked();
-        assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog), "the button opens the modal");
+        assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog), "the shortcut opens the modal");
         // General -> Accounts -> Models -> Appearance: Ctrl+PageDown three times moves to Appearance.
         cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown ctrl-pagedown");
         cx.update(|window, cx| {
@@ -7699,14 +7774,14 @@ mod tests {
         });
 
         let update_bounds = bounds_of(cx, "update-button").expect("update button shown");
-        let settings_bounds = bounds_of(cx, "settings-button").expect("settings button shown");
+        let menu_bounds = bounds_of(cx, "app-menu").expect("menu button shown");
         assert!(
-            update_bounds.right() <= settings_bounds.left(),
-            "update button sits immediately left of settings: update={update_bounds:?}, settings={settings_bounds:?}"
+            update_bounds.right() <= menu_bounds.left(),
+            "update button sits immediately left of the menu: update={update_bounds:?}, menu={menu_bounds:?}"
         );
         assert!(
-            (f32::from(update_bounds.top()) - f32::from(settings_bounds.top())).abs() < 2.0,
-            "update and settings buttons align vertically"
+            (f32::from(update_bounds.top()) - f32::from(menu_bounds.top())).abs() < 2.0,
+            "update and menu buttons align vertically"
         );
 
         cx.update(|window, cx| window.click(SharedString::from("update-button"), cx));
@@ -8254,6 +8329,82 @@ mod tests {
         cx.simulate_keystrokes("ctrl-alt-n");
         cx.update(|window, cx| window.render_frame(cx));
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "ctrl-alt-n works after thread switch");
+    }
+
+    #[gpui_kit::test]
+    fn the_switcher_lists_active_sessions_by_arrow_and_number_and_closes_from_the_keyboard(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (window, workspace, _, _) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (first, second) = two_projects(&workspace, cx);
+        let is_open = |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
+        let settle = |cx: &mut VisualTestContext| {
+            cx.background_executor.advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+        };
+        let active = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.active.clone().unwrap());
+        settle(cx);
+        let shown = active(cx);
+        let made =
+            workspace.update(cx, |w, _| [w.state.new_thread(&second).unwrap(), w.state.new_thread(&second).unwrap()]);
+        for id in made.iter().chain([&shown]) {
+            workspace.update_in(cx, |w, window, cx| w.open_thread(id, window, cx));
+            settle(cx);
+        }
+        let ids = workspace.update(cx, |w, cx| {
+            assert!(w.active_sessions(cx).is_empty(), "an idle thread without an agent isn't in use");
+            for id in &made {
+                w.threads[id].update(cx, |t, _| t.status = crate::thread::Status::Running);
+            }
+            w.active_sessions(cx).into_iter().map(|s| s.thread_id).collect::<Vec<_>>()
+        });
+        assert_eq!(ids.len(), 2);
+
+        // Its own shortcut, Ctrl+Enter and Escape close it, opening nothing.
+        let before = active(cx);
+        for close in ["ctrl-space", "ctrl-enter", "escape"] {
+            cx.simulate_keystrokes("ctrl-space");
+            settle(cx);
+            assert!(is_open(cx), "it opens, to be closed with {close}");
+            cx.simulate_keystrokes(close);
+            settle(cx);
+            assert!(!is_open(cx), "{close} closes it");
+            assert_eq!(active(cx), before);
+        }
+
+        // It starts on the first session; Right goes to the next.
+        cx.simulate_keystrokes("ctrl-space right enter");
+        settle(cx);
+        assert_eq!((is_open(cx), active(cx)), (false, ids[1].clone()));
+
+        // Down leaves the row for the list, and Up from the list's top comes back to it.
+        cx.simulate_keystrokes("ctrl-space down up enter");
+        settle(cx);
+        assert_eq!(active(cx), ids[0]);
+        cx.simulate_keystrokes("ctrl-space down enter");
+        settle(cx);
+        assert_eq!(shown_project(&workspace, cx), Some(first));
+
+        // Ctrl shows the numbers while it's held, and picks by them.
+        cx.simulate_keystrokes("ctrl-space");
+        let number = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.try_find(SharedString::from("switcher-number-2")).is_some()
+            })
+        };
+        cx.simulate_modifiers_change(gpui_kit::Modifiers::default());
+        assert!(!number(cx));
+        cx.simulate_modifiers_change(gpui_kit::Modifiers::control());
+        assert!(number(cx));
+        cx.simulate_keystrokes("ctrl-2");
+        settle(cx);
+        assert_eq!((is_open(cx), active(cx)), (false, ids[1].clone()));
+        cx.update(|window, cx| {
+            let thread = workspace.read(cx).active_thread().unwrap();
+            assert!(thread.read(cx).prompt_focus(cx).is_focused(window), "the session has the keyboard");
+        });
     }
 
     #[gpui_kit::test]

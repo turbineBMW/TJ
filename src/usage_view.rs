@@ -1,9 +1,9 @@
-//! The usage history tab: cost and tokens by day over the last 7, 30 or 90 days, for every project
-//! and account ([`crate::usage_history`]). Bars are split by project, account or model, with the
-//! same split as a table under them. It's about no project in particular, so every project's tab
-//! shows the same one view.
+//! The usage history, in a modal over most of the window: cost and tokens by day over the last 7, 30
+//! or 90 days, for every project and account ([`crate::usage_history`]). Bars are split by project,
+//! account or model, with the same split as a table under them. There's one view, so opening it
+//! again finds it as it was left.
 //!
-//! The logs are read when the tab comes on show, on refresh, and twice a day while TJ runs, so
+//! The logs are read when the modal opens, on refresh, and twice a day while TJ runs, so
 //! Claude Code never deletes one TJ hasn't read.
 
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use chrono::{Local, NaiveDate};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
 };
@@ -24,7 +24,7 @@ use crate::usage_history::{self, Day, Measure, Query, Report, SERIES, Snapshot, 
 
 pub const CONTEXT: &str = "UsageHistory";
 const RANGES: [usize; 3] = [7, 30, 90];
-/// Coming back to the tab reads the logs again if they were last read longer ago than this.
+/// Opening it again reads the logs again if they were last read longer ago than this.
 const FRESH: Duration = Duration::from_secs(60);
 /// The logs are read at least this often while TJ runs. Claude Code keeps them for weeks.
 const CATCH_UP: Duration = Duration::from_secs(12 * 60 * 60);
@@ -64,7 +64,7 @@ gpui_kit::actions!(
     ]
 );
 
-/// The tab's own keys.
+/// The modal's own keys.
 pub fn bindings() -> Vec<KeyBinding> {
     let cx = Some(CONTEXT);
     vec![
@@ -164,7 +164,7 @@ impl UsageView {
                 let due_in = |every: Duration| every.saturating_sub(usage_history::age(&paths).unwrap_or(every));
                 let wait = due_in(cx.update(|cx| every(cx))).max(CATCH_UP_DELAY);
                 cx.background_executor().timer(wait).await;
-                // Opening the tab may have read them meanwhile.
+                // Opening the modal may have read them meanwhile.
                 if !due_in(cx.update(|cx| every(cx))).is_zero() {
                     continue;
                 }
@@ -179,7 +179,7 @@ impl UsageView {
         "Usage history".into()
     }
 
-    /// The tab came to the front: focus it, and read what the logs gained.
+    /// The modal opened: focus it, and read what the logs gained.
     pub fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         if self.scanned.is_none_or(|at| at.elapsed() >= FRESH) {
@@ -316,7 +316,9 @@ impl UsageView {
         };
         h_flex()
             .flex_none()
-            .px_4()
+            .pl_4()
+            // Clear of the modal's close button.
+            .pr(px(44.))
             .py_2p5()
             .gap_3()
             .border_b_1()
@@ -782,7 +784,7 @@ impl UsageView {
             ("← →", "day"),
             ("↑ ↓", "row"),
             ("Enter", "filter to row"),
-            ("Esc", "clear"),
+            ("Esc", "clear, then close"),
             ("Alt+1 2 3", "range"),
             ("Alt+T", "cost or tokens"),
             ("Alt+S", "split"),
@@ -814,7 +816,7 @@ impl Focusable for UsageView {
 
 impl Render for UsageView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A tab restored at launch is drawn without having been opened.
+        // Drawn without having been opened (the picture test).
         if self.snapshot.is_none() && self.error.is_none() && !self.scanning {
             self.refresh(cx);
         }
@@ -843,15 +845,18 @@ impl Render for UsageView {
         };
         div()
             .id("usage-history")
+            .test_support()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
-            .rounded_t(px(crate::panes::CONTENT_RADIUS))
+            .rounded(cx.theme().radius_lg)
             .overflow_hidden()
             .bg(c.bg)
             .text_color(c.fg)
+            // Its shortcut closes it too.
+            .on_action(|_: &crate::workspace::OpenUsage, window, cx| window.close_dialog(cx))
             .on_action(cx.listener(|this, _: &PreviousDay, _, cx| this.step_day(-1, cx)))
             .on_action(cx.listener(|this, _: &NextDay, _, cx| this.step_day(1, cx)))
             .on_action(cx.listener(|this, _: &FirstDay, _, cx| {
@@ -1141,6 +1146,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use chrono::Local;
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AppContext as _, Bounds, HeadlessAppContext, Hsla, Rgba, TestAppContext, VisualTestContext, WindowBounds,
@@ -1262,11 +1268,30 @@ mod tests {
         cx.simulate_keystrokes("alt-p");
         assert!(report(cx).total.tokens.total() < all.total.tokens.total());
 
-        // Tab doesn't move the focus, and opening it again brings the same tab back.
+        // Tab doesn't move the focus.
         cx.simulate_keystrokes("tab alt-3");
         assert_eq!(report(cx).days.len(), 90);
+
+        // It covers 80% of the window. Its shortcut closes it, and opens it as it was left; Escape
+        // closes it once there's nothing left to clear.
+        let open = |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
+        let shown = cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find("usage-history").unwrap().bounds().size
+        });
+        assert!(
+            (f32::from(shown.width) - 1120.).abs() < 4. && (f32::from(shown.height) - 720.).abs() < 4.,
+            "{shown:?}"
+        );
+        cx.simulate_keystrokes("ctrl-shift-h");
+        assert!(!open(cx));
         cx.simulate_keystrokes("ctrl-shift-h alt-2");
+        assert!(open(cx));
         assert_eq!(report(cx).days.len(), 30);
+        cx.simulate_keystrokes("escape");
+        assert!(open(cx), "the project filter goes first");
+        cx.simulate_keystrokes("escape");
+        assert!(!open(cx));
     }
 
     #[test]

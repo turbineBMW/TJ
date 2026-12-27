@@ -22,7 +22,6 @@ use crate::notes_view::NotesView;
 use crate::store::{AreaLayout, SplitDirection, SplitLayout, TabState};
 use crate::terminal::{SelectionForAgent, TerminalExited, TerminalView};
 use crate::thread::{Status, ThreadView};
-use crate::usage_view::UsageView;
 
 pub const CONTEXT: &str = "Panes";
 const MIN_RATIO: f32 = 0.15;
@@ -151,8 +150,6 @@ pub enum View {
     Review(Entity<ReviewView>),
     GitHub(Entity<GitHubView>),
     Notes(Entity<NotesView>),
-    /// Every project's usage; the same view in each project's tabs.
-    Usage(Entity<UsageView>),
     /// The page of the project's ecosystem; the same view in each of its projects' tabs.
     Ecosystem(Entity<EcosystemView>),
 }
@@ -165,7 +162,6 @@ impl View {
             View::Review(review) => review.entity_id(),
             View::GitHub(github) => github.entity_id(),
             View::Notes(notes) => notes.entity_id(),
-            View::Usage(usage) => usage.entity_id(),
             View::Ecosystem(ecosystem) => ecosystem.entity_id(),
         }
     }
@@ -179,7 +175,6 @@ impl View {
             View::Review(_) => TabState::Review,
             View::GitHub(_) => TabState::GitHub,
             View::Notes(_) => TabState::Notes,
-            View::Usage(_) => TabState::Usage,
             View::Ecosystem(_) => TabState::Ecosystem,
         }
     }
@@ -431,7 +426,6 @@ struct Placed {
     review: bool,
     github: bool,
     notes: bool,
-    usage: bool,
     ecosystem: bool,
 }
 
@@ -584,9 +578,6 @@ impl Panes {
                     TabState::Review => once(&mut placed.review).then(|| View::Review(self.review.clone())),
                     TabState::GitHub => once(&mut placed.github).then(|| View::GitHub(self.github.clone())),
                     TabState::Notes => once(&mut placed.notes).then(|| View::Notes(self.notes.clone())),
-                    TabState::Usage => {
-                        once(&mut placed.usage).then(|| crate::usage_view::shared(cx)).flatten().map(View::Usage)
-                    }
                     TabState::Ecosystem => {
                         once(&mut placed.ecosystem).then(|| ecosystem.clone()).flatten().map(View::Ecosystem)
                     }
@@ -724,9 +715,6 @@ impl Panes {
                 Some(View::Notes(_)) => {
                     Some(Icon::new(IconName::StickyNote).small().text_color(muted).into_any_element())
                 }
-                Some(View::Usage(_)) => {
-                    Some(Icon::new(IconName::ChartColumn).small().text_color(muted).into_any_element())
-                }
                 Some(View::Ecosystem(_)) => {
                     Some(Icon::new(IconName::Workflow).small().text_color(muted).into_any_element())
                 }
@@ -855,7 +843,6 @@ impl Panes {
             }
             Some(View::GitHub(github)) => github.update(cx, |g, cx| g.shown(window, cx)),
             Some(View::Notes(notes)) => notes.update(cx, |n, cx| n.shown(window, cx)),
-            Some(View::Usage(usage)) => usage.update(cx, |u, cx| u.shown(window, cx)),
             Some(View::Ecosystem(ecosystem)) => ecosystem.update(cx, |e, cx| e.shown(window, cx)),
             Some(View::Review(review)) => review.update(cx, |r, cx| r.focus(window, cx)),
             None => self.focus.focus(window, cx),
@@ -929,18 +916,6 @@ impl Panes {
         }
     }
 
-    /// Show the usage history, opening it in a new tab if needed.
-    pub fn show_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.find(|v| matches!(v, View::Usage(_))) {
-            Some(at) => self.activate_at(at, window, cx),
-            None => {
-                if let Some(usage) = crate::usage_view::shared(cx) {
-                    self.push_tab(View::Usage(usage), window, cx);
-                }
-            }
-        }
-    }
-
     /// Show an ecosystem's page, opening it in a new tab if needed.
     pub fn show_ecosystem(&mut self, view: Entity<EcosystemView>, window: &mut Window, cx: &mut Context<Self>) {
         match self.find(|v| matches!(v, View::Ecosystem(e) if *e == view)) {
@@ -962,6 +937,16 @@ impl Panes {
     #[cfg(test)]
     pub fn notes_are_showing(&self) -> bool {
         matches!(self.active_view(), Some(View::Notes(_)))
+    }
+
+    /// Whether the GitHub page is open, in any tab.
+    pub fn has_github(&self) -> bool {
+        self.find(|v| matches!(v, View::GitHub(_))).is_some()
+    }
+
+    /// Whether the notes are open, in any tab.
+    pub fn has_notes(&self) -> bool {
+        self.find(|v| matches!(v, View::Notes(_))).is_some()
     }
 
     /// Whether the active tab has the GitHub page on screen (in any split).
@@ -1384,7 +1369,6 @@ impl Panes {
             View::Review(review) => review.clone().into_any_element(),
             View::GitHub(github) => github.clone().into_any_element(),
             View::Notes(notes) => notes.clone().into_any_element(),
-            View::Usage(usage) => usage.clone().into_any_element(),
             View::Ecosystem(ecosystem) => ecosystem.clone().into_any_element(),
         };
         // A terminal's own background fills its whole pane, grip bar and all, so no strip of
@@ -1525,7 +1509,6 @@ fn view_label(view: &View, cx: &App) -> (String, Option<Hsla>) {
         View::Review(review) => (review.read(cx).title(cx), None),
         View::GitHub(github) => (github.read(cx).title(cx), None),
         View::Notes(notes) => (notes.read(cx).title(cx), None),
-        View::Usage(usage) => (usage.read(cx).title(), None),
         View::Ecosystem(ecosystem) => (ecosystem.read(cx).title(cx), None),
     }
 }
