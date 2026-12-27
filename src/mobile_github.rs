@@ -104,7 +104,13 @@ pub fn run(project: &Project, tracked: Vec<TrackedPr>, b: &Value) -> Result<Done
         }
         "pull" => {
             let detail = github::pull_request(token, remote, number(b)?)?;
-            Ok(Done::Data(detail_json(&detail, &repo.login, local_branch(project).as_deref())))
+            // Only the note on pull requests built on this one needs the repository's settings.
+            let merge_allowed = !detail.stacked.is_empty()
+                && match &repo.info {
+                    Some(info) => info.allow_merge,
+                    None => github::repo_info(token, remote).is_ok_and(|info| info.allow_merge),
+                };
+            Ok(Done::Data(detail_json(&detail, &repo.login, merge_allowed, local_branch(project).as_deref())))
         }
         "checks" => Ok(Done::Data(checks_json(&github::pull_request_checks(token, remote, number(b)?)?))),
         "runs" => {
@@ -159,19 +165,16 @@ pub fn run(project: &Project, tracked: Vec<TrackedPr>, b: &Value) -> Result<Done
             let method = merge_method(b["method"].as_str())?;
             let sha = b["sha"].as_str().unwrap_or_default();
             let delete = b["delete_branch"].as_bool().unwrap_or(true);
-            github::merge(token, remote, &pr, method, sha, delete)?;
-            let number = pr.number;
+            let merged = github::merge(token, remote, &pr, method, sha, delete)?;
             // Bring the merge in locally, so Pull shows it straight away.
             let fetched = github::fetch(root, Some(token), &remote.name);
             if !b["tidy"].as_bool().unwrap_or(false) {
-                return said(format!("Merged #{number}."));
+                return said(merged.message(&pr, None).1);
             }
             // A fork's pr-N branch was made by TJ, so it goes too.
-            let drop_branch = delete || pr.cross_repo;
-            match fetched.and_then(|_| github::tidy_after_merge(root, &remote.name, &pr, sha, drop_branch)) {
-                Ok(text) => said(format!("Merged #{number}. {text}").trim_end().to_string()),
-                Err(err) => said(format!("Merged #{number}, but locally: {err:#}")),
-            }
+            let drop_branch = (delete && merged.kept.is_none()) || pr.cross_repo;
+            let tidied = fetched.and_then(|_| github::tidy_after_merge(root, &remote.name, &pr, sha, drop_branch));
+            said(merged.message(&pr, Some(&tidied)).1)
         }
         "pr_update_branch" => {
             let number = number(b)?;
@@ -439,7 +442,7 @@ fn checks_json(s: &github::PrCheckStatus) -> Value {
     })
 }
 
-fn detail_json(d: &github::PrDetail, me: &str, local_branch: Option<&str>) -> Value {
+fn detail_json(d: &github::PrDetail, me: &str, merge_allowed: bool, local_branch: Option<&str>) -> Value {
     use crate::changes::ChangeKind;
     let files = crate::changes::from_patch(&d.patch).map(|c| c.files).unwrap_or_default();
     let threads = d
@@ -470,6 +473,11 @@ fn detail_json(d: &github::PrDetail, me: &str, local_branch: Option<&str>) -> Va
         "merge_state": d.merge_state,
         "head_sha": d.head_sha,
         "behind_by": d.behind_by,
+        "stacked_notes": {
+            "squash": d.stacked_note(MergeMethod::Squash, merge_allowed),
+            "merge": d.stacked_note(MergeMethod::Merge, merge_allowed),
+            "rebase": d.stacked_note(MergeMethod::Rebase, merge_allowed),
+        },
         "timeline": d.timeline.iter().enumerate().map(|(index, t)| json!({
             "index": index, "author": t.author, "body": t.body, "at": t.at, "review": t.review,
         })).collect::<Vec<_>>(),
@@ -606,7 +614,7 @@ mod tests {
         let line = json!([{"id": 5, "path": "x", "line": 1, "side": "RIGHT", "user": {"login": "bob"},
             "body": "Why?", "created_at": "2026-01-02T00:00:00Z", "diff_hunk": "@@ -1 +1 @@\n+b"}]);
         let detail = github::parse_detail(&v, &line, patch.into());
-        let out = detail_json(&detail, "ann", Some("fix"));
+        let out = detail_json(&detail, "ann", true, Some("fix"));
         assert_eq!(out["pr"]["state"], "open");
         assert_eq!(out["pr"]["checks_state"], "pending");
         assert_eq!(out["checked_out"], true);
@@ -617,7 +625,7 @@ mod tests {
         assert_eq!(out["threads"][0]["comments"][0]["body"], "Why?");
         assert_eq!(out["files"][0]["path"], "x");
         assert_eq!(out["files"][0]["kind"], "modified");
-        assert_eq!(detail_json(&detail, "ann", Some("main"))["checked_out"], false);
+        assert_eq!(detail_json(&detail, "ann", true, Some("main"))["checked_out"], false);
     }
 
     #[test]

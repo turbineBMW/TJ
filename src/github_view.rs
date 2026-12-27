@@ -1565,22 +1565,20 @@ impl GitHubView {
         self.run(
             "Merging…",
             move || {
-                github::merge(&token, &remote, &pr, method, &sha, delete)?;
+                let merged = github::merge(&token, &remote, &pr, method, &sha, delete)?;
                 // Bring the merge in locally, so Pull shows it straight away.
                 let fetched = github::fetch(&root, Some(&fetch_token), &remote.name);
                 if !tidy {
-                    return Ok(None);
+                    return Ok(merged.message(&pr, None));
                 }
                 // A fork's pr-N branch was made by TJ, so it goes too.
-                let drop_branch = delete || pr.cross_repo;
-                Ok(Some(fetched.and_then(|_| github::tidy_after_merge(&root, &remote.name, &pr, &sha, drop_branch))))
+                let drop_branch = (delete && merged.kept.is_none()) || pr.cross_repo;
+                let tidied =
+                    fetched.and_then(|_| github::tidy_after_merge(&root, &remote.name, &pr, &sha, drop_branch));
+                Ok(merged.message(&pr, Some(&tidied)))
             },
-            move |this, tidied, cx| {
-                match tidied {
-                    None => this.say(true, format!("Merged #{number}.")),
-                    Some(Ok(text)) => this.say(true, format!("Merged #{number}. {text}").trim_end().to_string()),
-                    Some(Err(err)) => this.say(false, format!("Merged #{number}, but locally: {err:#}")),
-                }
+            move |this, (ok, text), cx| {
+                this.say(ok, text);
                 this.load_detail(number, cx);
                 this.load_prs(cx);
                 this.load_local(cx);
@@ -3123,6 +3121,26 @@ impl GitHubView {
                         })),
                 )
         });
+        let stacked = (pr.state == PrState::Open)
+            .then(|| detail.stacked_note(method, self.info.allow_merge))
+            .flatten()
+            .map(|note| {
+                let (icon, color) = match method {
+                    MergeMethod::Merge => (IconName::Info, c.muted),
+                    _ => (IconName::TriangleAlert, c.yellow),
+                };
+                h_flex()
+                    .id("github-stacked")
+                    .debug_selector(|| "github-stacked".into())
+                    .test_support()
+                    .gap_3()
+                    .px_4()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(c.border)
+                    .child(Icon::new(icon).small().text_color(color))
+                    .child(div().flex_1().min_w_0().text_sm().child(note))
+            });
         // GitHub offers this whenever the base has moved on, not only when it must be brought in.
         let conflicting = detail.mergeable == "CONFLICTING" || detail.merge_state == "DIRTY";
         let update =
@@ -3219,6 +3237,7 @@ impl GitHubView {
                             .when(!note.is_empty(), |el| el.child(div().text_sm().text_color(c.muted).child(note))),
                     )
                     .children(update)
+                    .children(stacked)
                     .children(merge_controls)
                     .children(ready),
             )
