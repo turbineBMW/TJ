@@ -6589,6 +6589,86 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_github_conversation_steps_from_comment_to_comment(cx: &mut TestAppContext) {
+        let (window, workspace, _paths, _project) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| window.render_frame(cx));
+        let project_id = workspace.read_with(cx, |w, _| w.state.projects[0].id.clone());
+        cx.simulate_keystrokes("ctrl-shift-g");
+        cx.run_until_parked();
+        let github = workspace.read_with(cx, |w, _| w.githubs.get(&project_id).cloned().unwrap());
+        let comment = |day: u32, lines: usize| {
+            serde_json::json!({
+                "author": { "login": "ana" }, "body": "A line.\n\n".repeat(lines),
+                "createdAt": format!("2026-11-{day:02}T00:00:00Z")
+            })
+        };
+        let detail = crate::github::parse_detail(
+            &serde_json::json!({
+                "number": 12, "title": "Add a cache", "headRefName": "cache", "author": { "login": "me" },
+                "body": "What it does.",
+                "comments": [comment(1, 40), comment(2, 40), comment(3, 1)], "reviews": []
+            }),
+            &serde_json::json!([]),
+            String::new(),
+        );
+        github.update(cx, |g, cx| {
+            g.pretend_ready(cx);
+            g.pretend_pr(detail, cx);
+        });
+        for _ in 0..2 {
+            cx.update(|window, cx| window.render_frame(cx));
+        }
+        cx.update(|window, cx| window.focus(&gpui_kit::Focusable::focus_handle(github.read(cx), cx), cx));
+        let press = |keys: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            cx.update(|window, cx| window.render_frame(cx));
+            github.read_with(cx, |g, _| g.comment_place())
+        };
+        let view = cx.debug_bounds("github-conversation").unwrap();
+        // The bar beside a picked comment starts 12px into its row.
+        let at_top = |cx: &mut VisualTestContext| {
+            let bar = cx.debug_bounds("github-comment-picked").expect("the picked comment is marked");
+            (bar.top() - view.top() - px(12.)).abs() < px(1.)
+        };
+
+        let (pin, first, _) = press("alt-down", cx);
+        assert_eq!(pin, Some(0));
+        assert!(first > px(0.) && at_top(cx), "the first comment is at the top");
+        let (pin, second, _) = press("alt-down", cx);
+        assert_eq!(pin, Some(1));
+        assert!(second > first && at_top(cx));
+        // The last one is too short to reach the top, but it's still the one picked.
+        let (pin, third, end) = press("alt-down", cx);
+        assert_eq!((pin, third), (Some(2), end));
+        assert_eq!(press("alt-down", cx).0, Some(2), "Next stops at the last comment");
+        assert_eq!(press("alt-up", cx), (Some(1), second, end));
+
+        // Scrolled by hand partway into it, Previous goes back to its start first.
+        cx.simulate_event(gpui_kit::ScrollEvent {
+            position: view.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-50.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        let (pin, down, _) = github.read_with(cx, |g, _| g.comment_place());
+        assert_eq!(pin, None, "scrolling lets go of the pick");
+        assert!(down > second);
+        assert_eq!(press("alt-up", cx), (Some(1), second, end));
+
+        assert_eq!(press("alt-end", cx), (Some(2), end, end));
+        assert_eq!(press("alt-home", cx), (None, px(0.), end));
+
+        // The bar's buttons do the same.
+        let next = cx.debug_bounds("github-comments-next").unwrap().center();
+        cx.simulate_click(next, gpui_kit::Modifiers::none());
+        assert_eq!(github.read_with(cx, |g, _| g.comment_place()), (Some(0), first, end));
+        let bottom = cx.debug_bounds("github-comments-bottom").unwrap().center();
+        cx.simulate_click(bottom, gpui_kit::Modifiers::none());
+        assert_eq!(github.read_with(cx, |g, _| g.comment_place()), (Some(2), end, end));
+    }
+
+    #[gpui_kit::test]
     fn an_unreadable_state_file_is_kept_aside_at_launch(cx: &mut TestAppContext) {
         let root = std::env::temp_dir().join(format!("tj-ws-{}", new_id()));
         let paths = Paths::in_dir(&root.join("home"));
