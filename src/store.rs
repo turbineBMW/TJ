@@ -54,7 +54,7 @@
 //! out `*.lock` and `*.tmp`.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -552,6 +552,10 @@ pub struct State {
     /// The sidebar is folded away (Ctrl+Shift+S, or the button at the left of the top bar).
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// The ecosystems, by id, kept open in the sidebar. The others fold to one line while the
+    /// project on show isn't one of theirs.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub open_ecosystems: BTreeSet<String>,
     /// The status column at the right hidden by hand (`Some(false)`); `None` (or legacy
     /// `Some(true)`) shows it whenever the window is wide enough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -620,6 +624,8 @@ struct LocalFile {
     selected_thread: Option<String>,
     #[serde(default)]
     sidebar_collapsed: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    open_ecosystems: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status_choice: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -929,6 +935,7 @@ impl State {
                 order: legacy.projects.iter().map(|p| p.id.clone()).collect(),
                 selected_thread: legacy.selected_thread,
                 sidebar_collapsed: legacy.sidebar_collapsed,
+                open_ecosystems: legacy.open_ecosystems,
                 status_choice: legacy.status_choice,
                 reminders: legacy.reminders,
                 agent_models: legacy.agent_models,
@@ -961,6 +968,7 @@ impl State {
         }
         self.selected_thread = local.selected_thread;
         self.sidebar_collapsed = local.sidebar_collapsed;
+        self.open_ecosystems = local.open_ecosystems;
         self.status_choice = local.status_choice;
         self.reminders = local.reminders;
         self.agent_models = local.agent_models;
@@ -1165,6 +1173,7 @@ impl State {
             order: all().map(|p| p.id.clone()).collect(),
             selected_thread: self.selected_thread.clone(),
             sidebar_collapsed: self.sidebar_collapsed,
+            open_ecosystems: self.open_ecosystems.clone(),
             status_choice: self.status_choice,
             reminders: self.reminders.clone(),
             agent_models: self.agent_models.clone(),
@@ -1854,7 +1863,9 @@ mod tests {
         state.new_thread(&a);
         state.touch_thread(&state.project(&a).unwrap().threads[0].id.clone());
         state.sidebar_collapsed = true;
+        state.open_ecosystems.insert("eco".into());
         state.save(&paths).unwrap();
+        assert_eq!(State::load(&paths).unwrap().open_ecosystems, state.open_ecosystems);
         assert_eq!(stamp(&paths.project_file(&b)), b_before);
         let local = fs::read_to_string(paths.local_file()).unwrap();
         assert!(local.contains("\"sidebar_collapsed\": true"), "{local}");

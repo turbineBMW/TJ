@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use gpui_kit::{
+    assets::IconName,
     base::{h_flex, v_flex},
     component::{
         ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
@@ -275,10 +276,33 @@ impl Workspace {
         }
     }
 
-    /// An ecosystem's line in the sidebar, over its projects. A click opens its page.
-    pub(super) fn ecosystem_header(&self, id: &str, color: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// An ecosystem's line in the sidebar, over its projects. A click opens its page, and the
+    /// chevron folds it to this line, which then says what its sessions are up to.
+    pub(super) fn ecosystem_header(
+        &self,
+        id: &str,
+        folded: bool,
+        groups: &[(&Project, Vec<Checkout>)],
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let eco = self.ecosystems.read(cx).get(id)?;
         let going = eco.changes.iter().filter(|c| c.finished.is_none()).count();
+        let summary = folded.then(|| self.folded_summary(id, groups, cx));
+        // The project on show is inside.
+        let here = folded && self.folded_here.as_deref() == Some(id);
+        let kept_open = self.state.open_ecosystems.contains(id);
+        let fold = id.to_string();
+        let chevron = Button::new(SharedString::from(format!("fold-ecosystem-{id}")))
+            .ghost()
+            .xsmall()
+            .icon(if folded { IconName::ChevronRight } else { IconName::ChevronDown })
+            .tooltip(if folded { "Show its projects" } else { "Fold to one line" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.fold_ecosystem(&fold, !folded, cx)
+            }));
+        let selected_bg = cx.theme().selection;
         let (workspace, open, id) = (cx.entity(), id.to_string(), id.to_string());
         let header = h_flex()
             .id(SharedString::from(format!("ecosystem-{id}")))
@@ -289,11 +313,14 @@ impl Workspace {
             .gap_2()
             .cursor_pointer()
             .text_color(color)
-            .child(Icon::new(gpui_kit::assets::IconName::Workflow).small())
+            .when(here, |el| el.bg(selected_bg))
+            .child(chevron)
+            .child(Icon::new(IconName::Workflow).small())
             .child(
                 div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(eco.name.clone()),
             )
-            .when(going > 0, |el| {
+            .children(summary)
+            .when(!folded && going > 0, |el| {
                 let sets = if going == 1 { "change set" } else { "change sets" };
                 el.child(div().flex_none().text_xs().opacity(0.7).child(format!("{going} {sets}")))
             })
@@ -301,8 +328,8 @@ impl Workspace {
             .context_menu(move |menu, window, menu_cx| {
                 let entity = menu_cx.entity();
                 workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&entity, window, cx));
-                let (w1, w2, w3) = (workspace.clone(), workspace.clone(), workspace.clone());
-                let (i1, i2, i3) = (id.clone(), id.clone(), id.clone());
+                let (w1, w2, w3, w4) = (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
+                let (i1, i2, i3, i4) = (id.clone(), id.clone(), id.clone(), id.clone());
                 menu.item(
                     PopupMenuItem::new("Open")
                         .on_click(move |_, window, cx| w1.update(cx, |w, cx| w.open_ecosystem(&i1, window, cx))),
@@ -310,6 +337,11 @@ impl Workspace {
                 .item(PopupMenuItem::new("Edit…").on_click(move |_, window, cx| {
                     w2.update(cx, |w, cx| w.open_ecosystem_dialog(Some(i2.clone()), None, window, cx))
                 }))
+                .item(
+                    PopupMenuItem::new("Keep open in the sidebar")
+                        .checked(kept_open)
+                        .on_click(move |_, _, cx| w4.update(cx, |w, cx| w.keep_ecosystem_open(&i4, !kept_open, cx))),
+                )
                 .separator()
                 .item(PopupMenuItem::new("Delete ecosystem…").on_click(move |_, window, cx| {
                     w3.update(cx, |w, cx| w.confirm_delete_ecosystem(i3.clone(), window, cx))

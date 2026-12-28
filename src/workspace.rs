@@ -41,6 +41,7 @@ pub(crate) mod council_view;
 mod ecosystems;
 mod publish;
 mod rewind;
+mod sidebar;
 mod watching;
 mod worktrees;
 use publish::Page as ProjectPage;
@@ -102,6 +103,7 @@ gpui_kit::actions!(
         PreviousProject,
         NextCheckout,
         PreviousCheckout,
+        NextWaiting,
         AddProject,
         NewThread,
         NewWorktree,
@@ -327,6 +329,10 @@ pub struct Workspace {
     checkouts: HashMap<PathBuf, Vec<Checkout>>,
     /// Most recently visited checkout last, independent of sidebar order and Git discovery.
     visited_checkouts: Vec<PathBuf>,
+    /// The ecosystem of the project on show, folded by hand. It opens again on the next move.
+    folded_here: Option<String>,
+    /// Projects, by id, whose idle worktrees are listed.
+    unfolded_worktrees: HashSet<String>,
     dirty_checking: bool,
     /// Each project's last check, which sets when its next one is due.
     dirty_checked: HashMap<String, DirtyChecked>,
@@ -498,6 +504,8 @@ impl Workspace {
             changes: HashMap::new(),
             checkouts: HashMap::new(),
             visited_checkouts: Vec::new(),
+            folded_here: None,
+            unfolded_worktrees: HashSet::new(),
             dirty_checking: false,
             dirty_checked: HashMap::new(),
             dirty_nudged: HashSet::new(),
@@ -3299,6 +3307,7 @@ impl Workspace {
     fn select_thread(&mut self, project_id: &str, thread: &str) {
         self.active = Some(thread.to_owned());
         self.state.selected_thread = self.active.clone();
+        self.folded_here = None;
         if let Some(project) = self.state.project(project_id)
             && self.visited_checkouts.last() != Some(&project.path)
         {
@@ -3307,50 +3316,11 @@ impl Workspace {
         }
     }
 
-    /// Move by sidebar header, returning to the checkout last used in that repository.
-    fn step_project(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let groups = self.sidebar_groups();
-        if groups.is_empty() {
-            return;
-        }
-        let current = self
-            .active_project()
-            .and_then(|p| groups.iter().position(|(_, trees)| trees.iter().any(|tree| tree.path == p.path)));
-        let next = current.map_or(0, |i| (i as isize + step).rem_euclid(groups.len() as isize) as usize);
-        if current == Some(next) {
-            return;
-        }
-        let (header, trees) = &groups[next];
-        let id = self
-            .visited_checkouts
-            .iter()
-            .rev()
-            .filter(|path| trees.iter().any(|tree| tree.path == **path))
-            .find_map(|path| self.state.projects.iter().find(|p| p.path == *path))
-            .unwrap_or(header)
-            .id
-            .clone();
-        self.open_project(&id, window, cx);
-    }
-
     pub(crate) fn open_checkout(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.state.projects.iter().find(|p| p.path == path).map(|p| p.id.clone()) {
             self.open_project(&id, window, cx);
         } else if path.is_dir() {
             self.add_project(path, window, cx);
-        }
-    }
-
-    /// Follow checkout rows even when a running session temporarily occupies one.
-    fn step_checkout(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.active_project() else { return };
-        for (_, trees) in self.sidebar_groups() {
-            let Some(i) = trees.iter().position(|tree| tree.path == project.path) else { continue };
-            if trees.len() > 1 {
-                let next = (i as isize + step).rem_euclid(trees.len() as isize) as usize;
-                self.open_checkout(&trees[next].path, window, cx);
-            }
-            return;
         }
     }
 
@@ -4211,10 +4181,25 @@ impl Workspace {
         let mut projects = Vec::new();
         let mut ecosystem_above: Option<String> = None;
         let active_path = self.active_project().map(|p| &p.path);
-        for (project, trees) in self.sidebar_groups() {
+        let groups = self.sidebar_groups();
+        for (project, trees) in &groups {
+            // The ecosystem's own line is part of its first project's entry, and a folded project
+            // keeps an empty one, so an entry's place in the list is still its project's place.
+            let ecosystem = self.group_ecosystem(trees).map(str::to_string);
+            let folded = ecosystem.as_deref().is_some_and(|id| self.ecosystem_folded(id));
+            let ecosystem_line = ecosystem
+                .as_deref()
+                .filter(|id| ecosystem_above.as_deref() != Some(*id))
+                .and_then(|id| self.ecosystem_header(id, folded, &groups, fg, cx));
+            let grouped = ecosystem.is_some();
+            ecosystem_above = ecosystem;
+            if folded {
+                projects.push(v_flex().children(ecosystem_line));
+                continue;
+            }
             let mut project_id = project.id.clone();
             let mut open = Vec::new();
-            for tree in &trees {
+            for tree in self.visible_checkouts(project, trees, cx) {
                 let known = self.state.projects.iter().find(|p| p.path == tree.path);
                 let selected = active_path == Some(&tree.path);
                 if selected && let Some(p) = known {
@@ -4290,6 +4275,7 @@ impl Workspace {
                     }
                 }
             }
+            open.extend(self.idle_checkouts_row(project, trees, cx));
             let image_choices = self.image_choices(&project.id, cx);
             let editing_project = renaming
                 .as_ref()
@@ -4335,15 +4321,6 @@ impl Workspace {
             };
             let notes_id = project_id.clone();
             let pending_notes = self.notes.read(cx).pending(&project_id);
-            // The ecosystem's own line is part of its first project's entry, so an entry's place in
-            // the list is still its project's place.
-            let ecosystem = self.group_ecosystem(&trees).map(str::to_string);
-            let ecosystem_line = ecosystem
-                .as_deref()
-                .filter(|id| ecosystem_above.as_deref() != Some(*id))
-                .and_then(|id| self.ecosystem_header(id, fg, cx));
-            let grouped = ecosystem.is_some();
-            ecosystem_above = ecosystem;
             projects.push(
                 v_flex().children(ecosystem_line).child(
                     v_flex()
@@ -5133,6 +5110,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PreviousProject, window, cx| this.step_project(-1, window, cx)))
             .on_action(cx.listener(|this, _: &NextCheckout, window, cx| this.step_checkout(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousCheckout, window, cx| this.step_checkout(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &NextWaiting, window, cx| this.open_next_waiting(window, cx)))
             .on_action(cx.listener(|this, _: &AddProject, window, cx| this.add_project_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| this.new_thread_here(window, cx)))
             .on_action(cx.listener(|this, _: &NewWorktree, window, cx| this.new_worktree_here(window, cx)))
@@ -7567,6 +7545,8 @@ mod tests {
                 })
                 .collect();
             w.checkouts.insert(root.clone(), trees);
+            // List the ones not used yet too.
+            w.unfolded_worktrees.insert(first.clone());
         });
         for (key, expected) in [
             ("ctrl-alt-j", &b),
