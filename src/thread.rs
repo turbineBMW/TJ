@@ -763,20 +763,21 @@ pub enum MessageStep {
     Last,
 }
 
-/// Where the reader is among the user's messages (each counted from 0).
+/// Where the reader is among the user's messages (each counted from 0). The GitHub tab uses it
+/// for a pull request's comments too.
 #[derive(Debug, PartialEq, Eq)]
-struct MessageNav {
-    count: usize,
+pub(crate) struct MessageNav {
+    pub count: usize,
     /// The message being read: the one picked, else the last one at or above the top of the
     /// transcript. `None` above the first.
-    current: Option<usize>,
-    previous: Option<usize>,
-    next: Option<usize>,
+    pub current: Option<usize>,
+    pub previous: Option<usize>,
+    pub next: Option<usize>,
 }
 
 impl MessageNav {
     /// `rows` are the rows the messages are in, in order; `top` is the top of the transcript.
-    fn new(rows: &[usize], top: ListOffset, pinned: Option<usize>) -> Self {
+    pub fn new(rows: &[usize], top: ListOffset, pinned: Option<usize>) -> Self {
         let count = rows.len();
         if let Some(n) = pinned.filter(|n| *n < count) {
             return Self {

@@ -45,6 +45,7 @@ use crate::github::{
     PullRequest, Remote, RepoInfo, ReviewEvent, RunFilter, RunState, WorkflowRun,
 };
 use crate::prs_view::PrsView;
+use crate::thread::{MessageNav, MessageStep};
 use crate::working::ActivityDot;
 
 pub const CONTEXT: &str = "GitHub";
@@ -79,6 +80,10 @@ gpui_kit::actions!(
         ShowConversation,
         ShowFiles,
         ShowCommits,
+        ConversationTop,
+        PreviousComment,
+        NextComment,
+        ConversationBottom,
         Refresh,
         Pull,
         SendToAgent
@@ -96,6 +101,10 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("alt-1", ShowConversation, cx),
         KeyBinding::new("alt-2", ShowFiles, cx),
         KeyBinding::new("alt-3", ShowCommits, cx),
+        KeyBinding::new("alt-home", ConversationTop, cx),
+        KeyBinding::new("alt-up", PreviousComment, cx),
+        KeyBinding::new("alt-down", NextComment, cx),
+        KeyBinding::new("alt-end", ConversationBottom, cx),
         KeyBinding::new("f5", Refresh, cx),
         KeyBinding::new("ctrl-alt-l", Pull, cx),
         KeyBinding::new("ctrl-alt-a", SendToAgent, cx),
@@ -250,6 +259,12 @@ pub struct GitHubView {
     compose: Option<Compose>,
     /// Resolved line comment threads opened up on the conversation (by first comment).
     threads_open: HashSet<u64>,
+    /// The conversation's scroll position. Its children are the description, then each comment,
+    /// review or line comment thread, then the merge and comment boxes.
+    conversation_scroll: ScrollHandle,
+    /// The comment picked by Previous/Next comment, kept until the conversation is scrolled by
+    /// hand: the last ones can't reach the top, so where they sit doesn't say which was picked.
+    comment_pin: Option<usize>,
     comment_box: Entity<TextareaState>,
     review_box: Entity<TextareaState>,
     merge_method: MergeMethod,
@@ -364,6 +379,8 @@ impl GitHubView {
             drafts: Vec::new(),
             compose: None,
             threads_open: HashSet::new(),
+            conversation_scroll: ScrollHandle::new(),
+            comment_pin: None,
             comment_box,
             review_box,
             merge_method: MergeMethod::Squash,
@@ -477,6 +494,8 @@ impl GitHubView {
     fn clear_detail(&mut self) {
         self.detail = None;
         self.bodies = FormattedBodies::default();
+        self.comment_pin = None;
+        self.conversation_scroll.set_offset(Point::default());
     }
 
     /// As if this pull request were open on the Pull requests page.
@@ -489,6 +508,12 @@ impl GitHubView {
         self.set_detail(detail);
         self.list_page = false;
         cx.notify();
+    }
+
+    /// The comment picked on the conversation, and how far down it's scrolled (and can be).
+    #[cfg(test)]
+    pub fn comment_place(&self) -> (Option<usize>, Pixels, Pixels) {
+        (self.comment_pin, -self.conversation_scroll.offset().y, self.conversation_scroll.max_offset().y)
     }
 
     /// As if this run were picked on the Actions page, with these jobs and logs read.
@@ -1541,6 +1566,54 @@ impl GitHubView {
         self.file_pinned = true;
         self.diff.update(cx, |d, cx| d.scroll_to_file(&path, cx));
         cx.notify();
+    }
+
+    /// Which comment on the conversation is being read, and where Previous and Next go.
+    fn comment_nav(&self, detail: &PrDetail) -> MessageNav {
+        let count = detail.timeline.len() + detail.threads().len();
+        // The description is child 0, so comment `n` is child `n + 1`.
+        let rows: Vec<usize> = (1..=count).collect();
+        let scroll = &self.conversation_scroll;
+        let into = |ix| {
+            let child = scroll.bounds_for_item(ix)?;
+            Some(scroll.bounds().top() - scroll.offset().y - child.top())
+        };
+        // Within a pixel of a comment's top is at it, whatever the rounding.
+        let top = (0..=count)
+            .rev()
+            .find_map(|ix| into(ix).filter(|y| *y > px(-1.)).map(|y| (ix, if y < px(1.) { px(0.) } else { y })))
+            .unwrap_or((0, px(0.)));
+        MessageNav::new(&rows, ListOffset { item_ix: top.0, offset_in_item: top.1 }, self.comment_pin)
+    }
+
+    /// Move through the conversation: its top, the previous or next comment, or its bottom.
+    fn step_comment(&mut self, step: MessageStep, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else { return };
+        let nav = self.comment_nav(detail);
+        let scroll = &self.conversation_scroll;
+        let end = scroll.max_offset().y;
+        let (pin, down) = match step {
+            MessageStep::First => (None, px(0.)),
+            MessageStep::Last => (nav.count.checked_sub(1), end),
+            MessageStep::Previous | MessageStep::Next => {
+                let to = if step == MessageStep::Next { nav.next } else { nav.previous };
+                let Some(n) = to else { return };
+                let Some(child) = scroll.bounds_for_item(n + 1) else { return };
+                (Some(n), (child.top() - scroll.bounds().top()).min(end))
+            }
+        };
+        scroll.set_offset(point(px(0.), -down));
+        self.comment_pin = pin;
+        cx.notify();
+    }
+
+    /// The keys for moving through the conversation; elsewhere they're left alone.
+    fn on_step_comment(&mut self, step: MessageStep, cx: &mut Context<Self>) {
+        if self.page == Page::PullRequests && self.section == Section::Conversation && self.detail.is_some() {
+            self.step_comment(step, cx);
+        } else {
+            cx.propagate();
+        }
     }
 
     /// Scroll the diff to its end, where the review box is.
@@ -2650,103 +2723,203 @@ impl GitHubView {
             detail.timeline.iter().enumerate().map(|(ix, item)| (item.at.clone(), Entry::Item(ix, item))).collect();
         entries.extend(detail.threads().into_iter().map(|t| (t[0].at.clone(), Entry::Thread(t))));
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let timeline = entries.into_iter().map(|(_, e)| {
-            let (ix, item) = match e {
-                Entry::Item(ix, item) => (ix, item),
-                Entry::Thread(thread) => return self.render_thread(detail, thread, c, cx),
-            };
-            let (badge, accent) = match item.review.as_deref() {
-                Some("APPROVED") => (Some(review_badge(IconName::CircleCheck, "approved", c.green)), Some(c.green)),
-                Some("CHANGES_REQUESTED") => {
-                    (Some(review_badge(IconName::FileDiff, "requested changes", c.red)), Some(c.red))
-                }
-                Some("DISMISSED") => (Some(review_badge(IconName::CircleSlash, "review dismissed", c.muted)), None),
-                Some(_) => (Some(review_badge(IconName::Eye, "reviewed", c.blue)), None),
-                None => (None, None),
-            };
-            let action = (Some(item.author.as_str()) != me && !item.body.trim().is_empty())
-                .then(|| {
-                    Button::new(SharedString::from(format!("github-address-{ix}")))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::MessageSquareReply)
-                        .label("Address in thread")
-                        .tooltip("Send this to the agent (Ctrl+Alt+A sends all the feedback)")
-                        .on_click(cx.listener(move |this, _, _, cx| this.address_review(ix, cx)))
-                })
-                .map(|button| {
-                    div().debug_selector(move || format!("github-address-{ix}")).child(button).into_any_element()
-                });
-            let body = self
-                .bodies
-                .timeline
-                .get(ix)
-                .cloned()
-                .unwrap_or_else(|| SharedString::from(github::comment_markdown(&item.body)));
-            entry(format!("github-item-{}-{ix}", pr.number), &item.author, &item.at, badge, body, accent, action)
-                .into_any_element()
-        });
+        let timeline: Vec<AnyElement> = entries
+            .into_iter()
+            .map(|(_, e)| {
+                let (ix, item) = match e {
+                    Entry::Item(ix, item) => (ix, item),
+                    Entry::Thread(thread) => return self.render_thread(detail, thread, c, cx),
+                };
+                let (badge, accent) = match item.review.as_deref() {
+                    Some("APPROVED") => (Some(review_badge(IconName::CircleCheck, "approved", c.green)), Some(c.green)),
+                    Some("CHANGES_REQUESTED") => {
+                        (Some(review_badge(IconName::FileDiff, "requested changes", c.red)), Some(c.red))
+                    }
+                    Some("DISMISSED") => (Some(review_badge(IconName::CircleSlash, "review dismissed", c.muted)), None),
+                    Some(_) => (Some(review_badge(IconName::Eye, "reviewed", c.blue)), None),
+                    None => (None, None),
+                };
+                let action = (Some(item.author.as_str()) != me && !item.body.trim().is_empty())
+                    .then(|| {
+                        Button::new(SharedString::from(format!("github-address-{ix}")))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::MessageSquareReply)
+                            .label("Address in thread")
+                            .tooltip("Send this to the agent (Ctrl+Alt+A sends all the feedback)")
+                            .on_click(cx.listener(move |this, _, _, cx| this.address_review(ix, cx)))
+                    })
+                    .map(|button| {
+                        div().debug_selector(move || format!("github-address-{ix}")).child(button).into_any_element()
+                    });
+                let body = self
+                    .bodies
+                    .timeline
+                    .get(ix)
+                    .cloned()
+                    .unwrap_or_else(|| SharedString::from(github::comment_markdown(&item.body)));
+                entry(format!("github-item-{}-{ix}", pr.number), &item.author, &item.at, badge, body, accent, action)
+                    .into_any_element()
+            })
+            .collect();
         let open = matches!(pr.state, PrState::Open | PrState::Draft);
-        div().id("github-conversation").size_full().overflow_y_scroll().child(
-            v_flex()
-                .max_w(px(920.))
-                .px_4()
-                .py_3()
+        let comment_form = (open || pr.state == PrState::Closed).then(|| {
+            h_flex()
                 .gap_3()
-                .child(description)
-                .children(timeline)
-                .child(self.render_merge_box(detail, c, cx))
-                .when(open || pr.state == PrState::Closed, |el| {
-                    el.child(
+                .items_start()
+                .child(self.avatar(self.account.as_ref().map(|(l, _)| l.as_str()).unwrap_or(""), 32., c))
+                .child(
+                    v_flex().flex_1().gap_2().child(Textarea::new(&self.comment_box)).child(
                         h_flex()
-                            .gap_3()
-                            .items_start()
-                            .child(self.avatar(self.account.as_ref().map(|(l, _)| l.as_str()).unwrap_or(""), 32., c))
+                            .gap_2()
+                            .justify_end()
                             .child(
-                                v_flex().flex_1().gap_2().child(Textarea::new(&self.comment_box)).child(
-                                    h_flex()
-                                        .gap_2()
-                                        .justify_end()
-                                        .child(
-                                            Button::new("github-conversation-close")
-                                                .small()
-                                                .outline()
-                                                .map(|b| {
-                                                    let has_text = !self.comment_box.read(cx).value().trim().is_empty();
-                                                    if open {
-                                                        b.icon(IconName::GitPullRequestClosed).label(if has_text {
-                                                            "Close with comment"
-                                                        } else {
-                                                            "Close pull request"
-                                                        })
-                                                    } else {
-                                                        b.icon(IconName::GitPullRequest).label(if has_text {
-                                                            "Reopen with comment"
-                                                        } else {
-                                                            "Reopen pull request"
-                                                        })
-                                                    }
-                                                })
-                                                .disabled(self.busy.is_some())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let input = this.comment_box.clone();
-                                                    this.set_open(!open, Some(input), cx)
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("github-comment")
-                                                .small()
-                                                .primary()
-                                                .icon(IconName::MessageSquare)
-                                                .label("Comment")
-                                                .disabled(self.busy.is_some())
-                                                .on_click(cx.listener(|this, _, _, cx| this.send_comment(cx))),
-                                        ),
-                                ),
+                                Button::new("github-conversation-close")
+                                    .small()
+                                    .outline()
+                                    .map(|b| {
+                                        let has_text = !self.comment_box.read(cx).value().trim().is_empty();
+                                        if open {
+                                            b.icon(IconName::GitPullRequestClosed).label(if has_text {
+                                                "Close with comment"
+                                            } else {
+                                                "Close pull request"
+                                            })
+                                        } else {
+                                            b.icon(IconName::GitPullRequest).label(if has_text {
+                                                "Reopen with comment"
+                                            } else {
+                                                "Reopen pull request"
+                                            })
+                                        }
+                                    })
+                                    .disabled(self.busy.is_some())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let input = this.comment_box.clone();
+                                        this.set_open(!open, Some(input), cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("github-comment")
+                                    .small()
+                                    .primary()
+                                    .icon(IconName::MessageSquare)
+                                    .label("Comment")
+                                    .disabled(self.busy.is_some())
+                                    .on_click(cx.listener(|this, _, _, cx| this.send_comment(cx))),
                             ),
-                    )
-                }),
-        )
+                    ),
+                )
+        });
+        let merge_box = self.render_merge_box(detail, c, cx).into_any_element();
+        let nav = self.render_comment_nav(detail, c, cx);
+        // Each is a child of its own of the scrolling box, so its place is known to scroll to.
+        let row = |el: AnyElement, picked: bool| {
+            div().relative().flex_none().w_full().max_w(px(920.)).px_4().pt_3().child(el).when(picked, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "github-comment-picked".into())
+                        .absolute()
+                        .left(px(6.))
+                        .top_3()
+                        .bottom_0()
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(c.accent),
+                )
+            })
+        };
+        let pin = self.comment_pin;
+        div()
+            .relative()
+            .size_full()
+            .child(
+                v_flex()
+                    .id("github-conversation")
+                    .debug_selector(|| "github-conversation".into())
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.conversation_scroll)
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        if this.comment_pin.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
+                    .child(row(description.into_any_element(), false))
+                    .children(timeline.into_iter().enumerate().map(|(n, el)| row(el, pin == Some(n))))
+                    .child(row(merge_box, false))
+                    .children(comment_form.map(|el| row(el.into_any_element(), false)))
+                    // Room to scroll the last box clear of the bar floating over the bottom.
+                    .child(div().flex_none().h(px(64.))),
+            )
+            .children(nav)
+    }
+
+    /// The bar floating over the conversation: its top, Previous, which comment this is, Next, and
+    /// its bottom. Nothing when there are no comments and it all fits.
+    fn render_comment_nav(&self, detail: &PrDetail, c: &Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let nav = self.comment_nav(detail);
+        if nav.count == 0 && self.conversation_scroll.max_offset().y <= px(0.) {
+            return None;
+        }
+        let radius = cx.theme().radius_full();
+        let button = |id: &'static str, icon: IconName, tip: &'static str, disabled: bool, step: MessageStep| {
+            div().debug_selector(move || id.into()).child(
+                Button::new(id)
+                    .ghost()
+                    .small()
+                    .icon(icon)
+                    .tooltip(tip)
+                    .rounded(radius)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, _, _, cx| this.step_comment(step, cx))),
+            )
+        };
+        let label = match (nav.current, nav.count) {
+            (Some(n), count) => format!("Comment {} of {count}", n + 1),
+            (None, 0) => "No comments".to_string(),
+            (None, 1) => "1 comment".to_string(),
+            (None, count) => format!("{count} comments"),
+        };
+        let bar = h_flex()
+            .occlude()
+            .gap_0p5()
+            .p_1()
+            .rounded_full()
+            .border_1()
+            .border_color(c.border)
+            .bg(c.bg)
+            .shadow_md()
+            .child(button(
+                "github-comments-top",
+                IconName::ArrowUpToLine,
+                "Back to the top (Alt+Home)",
+                false,
+                MessageStep::First,
+            ))
+            .child(button(
+                "github-comments-previous",
+                IconName::ChevronUp,
+                "Previous comment (Alt+Up)",
+                nav.previous.is_none(),
+                MessageStep::Previous,
+            ))
+            .child(div().px_2().text_xs().text_color(c.muted).child(label))
+            .child(button(
+                "github-comments-next",
+                IconName::ChevronDown,
+                "Next comment (Alt+Down)",
+                nav.next.is_none(),
+                MessageStep::Next,
+            ))
+            .child(button(
+                "github-comments-bottom",
+                IconName::ArrowDownToLine,
+                "Down to the bottom (Alt+End)",
+                false,
+                MessageStep::Last,
+            ));
+        Some(div().absolute().left_0().right_0().bottom_4().flex().justify_center().child(bar).into_any_element())
     }
 
     /// A line comment thread on the conversation: where it is, the diff lines above it, the
@@ -4504,6 +4677,10 @@ impl Render for GitHubView {
             .on_action(cx.listener(|this, _: &ShowConversation, _, cx| this.show_section(Section::Conversation, cx)))
             .on_action(cx.listener(|this, _: &ShowFiles, _, cx| this.show_section(Section::Files, cx)))
             .on_action(cx.listener(|this, _: &ShowCommits, _, cx| this.show_section(Section::Commits, cx)))
+            .on_action(cx.listener(|this, _: &ConversationTop, _, cx| this.on_step_comment(MessageStep::First, cx)))
+            .on_action(cx.listener(|this, _: &PreviousComment, _, cx| this.on_step_comment(MessageStep::Previous, cx)))
+            .on_action(cx.listener(|this, _: &NextComment, _, cx| this.on_step_comment(MessageStep::Next, cx)))
+            .on_action(cx.listener(|this, _: &ConversationBottom, _, cx| this.on_step_comment(MessageStep::Last, cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| {
                 if this.showing_tracked(cx) {
                     this.tracked.update(cx, |t, cx| t.refresh_all(cx))
