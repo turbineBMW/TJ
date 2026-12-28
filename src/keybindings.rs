@@ -68,12 +68,19 @@ const WS_OR_USAGE: &str = "Workspace || UsageHistory";
 
 /// Every command with a shortcut, in the order the Keybindings tab lists them.
 pub static COMMANDS: &[Command] = &[
-    command!("next_project", "Next project", Projects, WS, ["ctrl-alt-n"], workspace::NextProject),
-    command!("previous_project", "Previous project", Projects, WS, ["ctrl-alt-p"], workspace::PreviousProject),
+    command!("next_project", "Next project or ecosystem", Projects, WS, ["ctrl-alt-n"], workspace::NextProject),
+    command!(
+        "previous_project",
+        "Previous project or ecosystem",
+        Projects,
+        WS,
+        ["ctrl-alt-p"],
+        workspace::PreviousProject
+    ),
     // Keep the original settings IDs so custom shortcuts carry over.
     command!(
         "next_thread",
-        "Next branch or worktree in this project",
+        "Next branch or worktree in this project or ecosystem",
         Projects,
         WS,
         ["ctrl-alt-j"],
@@ -81,11 +88,19 @@ pub static COMMANDS: &[Command] = &[
     ),
     command!(
         "previous_thread",
-        "Previous branch or worktree in this project",
+        "Previous branch or worktree in this project or ecosystem",
         Projects,
         WS,
         ["ctrl-alt-k"],
         workspace::PreviousCheckout
+    ),
+    command!(
+        "next_waiting",
+        "Go to the next session that needs you",
+        Projects,
+        WS,
+        ["ctrl-alt-i"],
+        workspace::NextWaiting
     ),
     command!("add_project", "Add project", Projects, WS, ["ctrl-shift-p"], workspace::AddProject),
     command!("new_thread", "New thread in this project", Projects, WS, ["ctrl-shift-o"], workspace::NewThread),
