@@ -4,7 +4,7 @@ A native GUI for coding agents, built in Rust on [gpui](https://github.com/zed-i
 
 Named after Tony Jay, who voiced Judge Claude Frollo.
 
-For the experimental Android companion, see [setup, pairing and the API](ANDROID.md).
+For the experimental Android companion, see [setup, pairing and the API](ANDROID.md). The iOS app uses the same host; see [building it and what works](IOS.md).
 
 ## Status
 

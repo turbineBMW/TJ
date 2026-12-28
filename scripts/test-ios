@@ -1,0 +1,79 @@
+#!/usr/bin/python3
+"""Runs the iOS core's Swift tests on Linux, the last one against an isolated headless TJ.
+
+Needs `swift` and a debug build (`scripts/cargo-wayland build --locked`). Uses temporary data
+and a recorded Claude question, so it never touches your sessions or the running host.
+"""
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent
+binary = root / "target/debug/tj"
+port = "48741"
+if not binary.exists():
+    sys.exit(f"{binary} is missing: run scripts/cargo-wayland build --locked first")
+
+FAKE_CLAUDE = """#!/usr/bin/python3
+import json, os, sys
+for row in map(json.loads, open(os.environ["TJ_FIXTURE"])):
+    msg = row["msg"]
+    if row["dir"] == "out":
+        print(json.dumps(msg), flush=True)
+    elif msg["type"] in ["user", "control_response"]:
+        for line in sys.stdin:
+            if json.loads(line)["type"] == msg["type"]:
+                break
+        else:
+            sys.exit(0)
+for line in sys.stdin:
+    pass
+"""
+
+# Compile first: a pairing code lasts 30 seconds.
+subprocess.run(["swift", "build", "--build-tests"], cwd=root / "ios/Core", check=True)
+
+with tempfile.TemporaryDirectory(prefix="tj-ios-") as temp:
+    fake = Path(temp, "claude")
+    fake.write_text(FAKE_CLAUDE)
+    fake.chmod(0o700)
+    repo = Path(temp, "project")
+    subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
+    (repo / "sample.txt").write_text("test change")
+    env = os.environ | {
+        "TJ_HOME": temp,
+        "TJ_PORT": port,
+        "HOME": temp,
+        "SHELL": "/bin/sh",
+        # Only the recorded CLI may receive a prompt, whatever is on the user's PATH.
+        "PATH": f"{temp}:/usr/bin",
+        "TJ_FIXTURE": str(root / "tests/fixtures/claude/2.1.331-question.jsonl"),
+    }
+    host = subprocess.Popen([binary, "host"], cwd=temp, env=env, start_new_session=True)
+    try:
+        for _ in range(100):
+            if host.poll() is not None:
+                sys.exit("The test host stopped")
+            pair = subprocess.run([binary, "pair"], env=env, capture_output=True, text=True)
+            code = re.search(r"Pairing code (\d{6})", pair.stdout)
+            if code:
+                break
+            time.sleep(0.1)
+        else:
+            sys.exit("The test host didn't start: " + pair.stderr)
+        tests = os.environ | {
+            "TJ_TEST_URL": f"http://127.0.0.1:{port}",
+            "TJ_TEST_CODE": code[1],
+            "TJ_TEST_REPO": str(repo),
+        }
+        done = subprocess.run(["swift", "test", "--skip-build"], cwd=root / "ios/Core", env=tests, timeout=60)
+        sys.exit(done.returncode)
+    finally:
+        # Only the host started above, and the shell and agent it started.
+        os.killpg(host.pid, signal.SIGTERM)
+        host.wait(timeout=10)

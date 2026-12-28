@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Build TJ for iOS from Linux.
+#
+#   scripts/ios build    compile and package it here with xtool, unsigned (ios/xtool/TJ.app)
+#   scripts/ios run      also sign it with xtool's account, install it on the USB iPhone and open it
+#   scripts/ios mac      build and sign it with Xcode on a Mac over SSH, then install it on the
+#                        iPhone plugged in here. Works with a free personal team.
+#
+# For build and run, anything after the first word goes to xtool, such as `-c release`.
+# `mac` reads TJ_IOS_MAC (an SSH host) and TJ_IOS_TEAM (a team Xcode there is signed in to) from
+# the environment or ios/.local.env. It asks for the Mac's password in the terminal, since the
+# login keychain with the signing key is locked over SSH. The password goes straight to
+# `security` on the Mac and isn't kept.
+set -euo pipefail
+
+mode=${1:-build}
+[[ $mode == build || $mode == run || $mode == mac ]] || { sed -n '2,15p' "$0" >&2; exit 2; }
+[[ $# -eq 0 ]] || shift
+cd "$(dirname "$0")/../ios"
+
+if [[ $mode == mac ]]; then
+  [[ ! -f .local.env ]] || . ./.local.env
+  : "${TJ_IOS_MAC:?set it to the SSH host of your Mac}" "${TJ_IOS_TEAM:?set it to your Apple team ID}"
+  [[ $TJ_IOS_TEAM =~ ^[A-Z0-9]{10}$ ]] || { echo "TJ_IOS_TEAM isn't a team ID" >&2; exit 2; }
+  command -v pymobiledevice3 >/dev/null || { echo "pymobiledevice3 not found (uv tool install pymobiledevice3)" >&2; exit 1; }
+  rsync -a --delete --exclude .build --exclude xtool --exclude .swiftpm --exclude .local.env ./ "$TJ_IOS_MAC:Projects/TJ-iOS/"
+  echo "Enter the Mac's login password to unlock its signing key."
+  ssh -t "$TJ_IOS_MAC" "zsh -c 'set -e -o pipefail
+    cd ~/Projects/TJ-iOS
+    export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+    security unlock-keychain ~/Library/Keychains/login.keychain-db
+    xcodebuild -project TJ.xcodeproj -scheme TJ -configuration Release -destination generic/platform=iOS \
+      -derivedDataPath .build/xcode -allowProvisioningUpdates DEVELOPMENT_TEAM=$TJ_IOS_TEAM build \
+      | grep --line-buffered -E \"error:|errSec|BUILD\"'"
+  mkdir -p xtool/mac
+  rsync -a --delete "$TJ_IOS_MAC:Projects/TJ-iOS/.build/xcode/Build/Products/Release-iphoneos/TJ.app" xtool/mac/
+  echo "Installing on the iPhone..."
+  pymobiledevice3 apps install xtool/mac/TJ.app
+  echo "Installed."
+  exit
+fi
+
+# iOS gives an app its look by the SDK it says it was linked with (see Package.swift).
+settings=$HOME/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/SDKSettings.json
+[[ -f $settings ]] || { echo "No iOS SDK: run xtool setup first" >&2; exit 1; }
+TJ_IOS_SDK_VERSION=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["Version"])' "$settings")
+export TJ_IOS_SDK_VERSION
+exec xtool dev "$mode" "$@"

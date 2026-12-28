@@ -1,0 +1,6 @@
+version: 1
+bundleID: dev.turbinebmw.tj
+product: TJ
+infoPath: Support/Info.plist
+iconPath: Support/Assets.xcassets/AppIcon.appiconset/icon.png
+skipLSP: true

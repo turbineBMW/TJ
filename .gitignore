@@ -4,3 +4,8 @@
 /android/.kotlin/
 /android/build/
 /android/local.properties
+/ios/.build/
+/ios/Core/.build/
+/ios/xtool/
+/ios/.swiftpm/
+/ios/.local.env

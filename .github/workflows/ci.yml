@@ -50,3 +50,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - run: ./gradlew assembleDebug testDebugUnitTest lintDebug
         working-directory: android
+
+  ios-core:
+    name: iOS core tests
+    runs-on: ubuntu-latest
+    # The app itself needs Apple's SDK; its logic is in a package that builds on Linux.
+    container: swift:6.2
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test
+        working-directory: ios/Core
