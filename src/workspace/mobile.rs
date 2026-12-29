@@ -12,6 +12,10 @@ impl Workspace {
             let _ = workspace.update(cx, |w, cx| w.save_layouts(cx));
             true
         });
+        // A new window has nothing focused, and keys then never reach the workspace's shortcuts.
+        if let Some(panes) = self.active_project_id().and_then(|id| self.panes.get(&id).cloned()) {
+            panes.update(cx, |p, cx| p.focus_active(window, cx));
+        }
         cx.notify();
     }
     pub(crate) fn mobile_project(&self, b: &Value) -> Result<store::Project> {
