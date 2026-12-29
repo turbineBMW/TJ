@@ -32,6 +32,9 @@ pub fn init(cx: &mut App) {
     cx.bind_keys(crate::ecosystem_view::bindings());
     // Searching one project's threads or all of them, in the search dialog.
     cx.bind_keys(crate::search_view::bindings());
+    // Looking inside projects in the switcher, and the sidebar's sessions by number.
+    cx.bind_keys(crate::switcher::bindings());
+    cx.bind_keys(crate::workspace::number_bindings());
     // The shortcuts settings can change: Vmux's pane and tab keys inside the main area, and the
     // window-wide ones (projects, the switcher, settings, the sidebar).
     crate::keybindings::apply(cx);

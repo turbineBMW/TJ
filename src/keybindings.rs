@@ -68,31 +68,15 @@ const WS_OR_USAGE: &str = "Workspace || UsageHistory";
 
 /// Every command with a shortcut, in the order the Keybindings tab lists them.
 pub static COMMANDS: &[Command] = &[
-    command!("next_project", "Next project or ecosystem", Projects, WS, ["ctrl-alt-n"], workspace::NextProject),
-    command!(
-        "previous_project",
-        "Previous project or ecosystem",
-        Projects,
-        WS,
-        ["ctrl-alt-p"],
-        workspace::PreviousProject
-    ),
     // Keep the original settings IDs so custom shortcuts carry over.
-    command!(
-        "next_thread",
-        "Next branch or worktree in this project or ecosystem",
-        Projects,
-        WS,
-        ["ctrl-alt-j"],
-        workspace::NextCheckout
-    ),
+    command!("next_thread", "Next session in the sidebar", Projects, WS, ["ctrl-alt-j"], workspace::NextSession),
     command!(
         "previous_thread",
-        "Previous branch or worktree in this project or ecosystem",
+        "Previous session in the sidebar",
         Projects,
         WS,
         ["ctrl-alt-k"],
-        workspace::PreviousCheckout
+        workspace::PreviousSession
     ),
     command!(
         "next_waiting",
@@ -102,6 +86,14 @@ pub static COMMANDS: &[Command] = &[
         ["ctrl-alt-i"],
         workspace::NextWaiting
     ),
+    command!(
+        "close_session",
+        "Close this session in the sidebar",
+        Projects,
+        WS,
+        ["ctrl-alt-q"],
+        workspace::CloseSession
+    ),
     command!("add_project", "Add project", Projects, WS, ["ctrl-shift-p"], workspace::AddProject),
     command!("new_thread", "New thread in this project", Projects, WS, ["ctrl-shift-o"], workspace::NewThread),
     command!("new_worktree", "New thread in a new worktree", Projects, WS, ["ctrl-alt-w"], workspace::NewWorktree),
@@ -109,7 +101,7 @@ pub static COMMANDS: &[Command] = &[
     command!("focus_agent", "Focus the agent's prompt box", Projects, WS, ["ctrl-shift-l"], workspace::FocusAgent),
     command!(
         "find",
-        "Find a session, project, branch or worktree",
+        "Go to any session, project, branch or worktree",
         Projects,
         WS_OR_SWITCHER,
         ["ctrl-space"],
@@ -505,14 +497,14 @@ mod tests {
     #[test]
     fn assigning_a_key_takes_it_from_the_command_that_had_it() {
         let mut overrides = BTreeMap::new();
-        let taken = assign(&mut overrides, "find", "ctrl-alt-n");
-        assert_eq!(taken, vec!["next_project"]);
-        assert_eq!(command("find").unwrap().keys(&overrides), vec!["ctrl-alt-n"]);
-        assert!(command("next_project").unwrap().keys(&overrides).is_empty());
+        let taken = assign(&mut overrides, "find", "ctrl-alt-j");
+        assert_eq!(taken, vec!["next_thread"]);
+        assert_eq!(command("find").unwrap().keys(&overrides), vec!["ctrl-alt-j"]);
+        assert!(command("next_thread").unwrap().keys(&overrides).is_empty());
 
         // Resetting gives the default back and takes it from whoever has it now.
-        assert_eq!(reset(&mut overrides, "next_project"), vec!["find"]);
-        assert!(command("next_project").unwrap().is_default(&overrides));
+        assert_eq!(reset(&mut overrides, "next_thread"), vec!["find"]);
+        assert!(command("next_thread").unwrap().is_default(&overrides));
         assert!(command("find").unwrap().keys(&overrides).is_empty());
 
         // A command given its own default again keeps no entry.

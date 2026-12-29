@@ -54,7 +54,7 @@
 //! out `*.lock` and `*.tmp`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -552,10 +552,13 @@ pub struct State {
     /// The sidebar is folded away (Ctrl+Shift+S, or the button at the left of the top bar).
     #[serde(default)]
     pub sidebar_collapsed: bool,
-    /// The ecosystems, by id, kept open in the sidebar. The others fold to one line while the
-    /// project on show isn't one of theirs.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub open_ecosystems: BTreeSet<String>,
+    /// The threads open in the sidebar, in its order. `None` until the sidebar first fills it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_threads: Option<Vec<String>>,
+    /// The projects and ecosystems pinned to the sidebar, in its order: a project's id, or
+    /// `ecosystem:` and the ecosystem's. `None` until the sidebar first fills it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<Vec<String>>,
     /// The status column at the right hidden by hand (`Some(false)`); `None` (or legacy
     /// `Some(true)`) shows it whenever the window is wide enough.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -624,8 +627,10 @@ struct LocalFile {
     selected_thread: Option<String>,
     #[serde(default)]
     sidebar_collapsed: bool,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    open_ecosystems: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_threads: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pinned: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status_choice: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -935,7 +940,8 @@ impl State {
                 order: legacy.projects.iter().map(|p| p.id.clone()).collect(),
                 selected_thread: legacy.selected_thread,
                 sidebar_collapsed: legacy.sidebar_collapsed,
-                open_ecosystems: legacy.open_ecosystems,
+                open_threads: legacy.open_threads,
+                pinned: legacy.pinned,
                 status_choice: legacy.status_choice,
                 reminders: legacy.reminders,
                 agent_models: legacy.agent_models,
@@ -968,7 +974,8 @@ impl State {
         }
         self.selected_thread = local.selected_thread;
         self.sidebar_collapsed = local.sidebar_collapsed;
-        self.open_ecosystems = local.open_ecosystems;
+        self.open_threads = local.open_threads;
+        self.pinned = local.pinned;
         self.status_choice = local.status_choice;
         self.reminders = local.reminders;
         self.agent_models = local.agent_models;
@@ -1173,7 +1180,8 @@ impl State {
             order: all().map(|p| p.id.clone()).collect(),
             selected_thread: self.selected_thread.clone(),
             sidebar_collapsed: self.sidebar_collapsed,
-            open_ecosystems: self.open_ecosystems.clone(),
+            open_threads: self.open_threads.clone(),
+            pinned: self.pinned.clone(),
             status_choice: self.status_choice,
             reminders: self.reminders.clone(),
             agent_models: self.agent_models.clone(),
@@ -1275,8 +1283,7 @@ impl State {
     }
 
     /// The user just messaged the thread: it was touched now and goes to the top of its
-    /// project, and the project to the top of the sidebar, so both lists lead with what was
-    /// used last.
+    /// project, and the project to the top of the list, so both lead with what was used last.
     pub fn touch_thread(&mut self, thread_id: &str) {
         let Some(px) = self.projects.iter().position(|p| p.threads.iter().any(|t| t.id == thread_id)) else {
             return;
@@ -1863,9 +1870,9 @@ mod tests {
         state.new_thread(&a);
         state.touch_thread(&state.project(&a).unwrap().threads[0].id.clone());
         state.sidebar_collapsed = true;
-        state.open_ecosystems.insert("eco".into());
+        state.pinned = Some(vec!["ecosystem:eco".into()]);
         state.save(&paths).unwrap();
-        assert_eq!(State::load(&paths).unwrap().open_ecosystems, state.open_ecosystems);
+        assert_eq!(State::load(&paths).unwrap().pinned, state.pinned);
         assert_eq!(stamp(&paths.project_file(&b)), b_before);
         let local = fs::read_to_string(paths.local_file()).unwrap();
         assert!(local.contains("\"sidebar_collapsed\": true"), "{local}");
