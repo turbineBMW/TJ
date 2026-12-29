@@ -6080,6 +6080,31 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn shortcuts_work_in_a_reattached_window_before_any_click(cx: &mut TestAppContext) {
+        let (window, workspace, _paths, _project) = open_quiet(cx);
+        cx.run_until_parked();
+        // The host closes its window and shows the same workspace in a new one.
+        cx.update(|cx| window.update(cx, |_, window, _| window.remove_window()).unwrap());
+        cx.run_until_parked();
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                workspace.update(cx, |w, cx| w.reattach(window, true, cx));
+                workspace.clone()
+            })
+            .unwrap()
+        });
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| window.render_frame(cx));
+        let project_id = workspace.read_with(cx, |w, _| w.state.projects[0].id.clone());
+        let github_open =
+            |cx: &mut VisualTestContext| workspace.read_with(cx, |w, cx| w.panes[&project_id].read(cx).has_github());
+        assert!(!github_open(cx));
+        cx.simulate_keystrokes("ctrl-shift-g");
+        cx.run_until_parked();
+        assert!(github_open(cx), "the shortcut reaches the workspace");
+    }
+
+    #[gpui_kit::test]
     fn other_repos_waits_under_the_github_menu_until_something_is_tracked(cx: &mut TestAppContext) {
         let (window, workspace, _paths, _project) = open_quiet(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
