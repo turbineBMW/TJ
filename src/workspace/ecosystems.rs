@@ -4,14 +4,13 @@
 use std::collections::HashMap;
 
 use gpui_kit::{
-    assets::IconName,
     base::{h_flex, v_flex},
     component::{
-        ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Input, InputEvent, InputState, MoveDown, MoveUp},
-        menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+        menu::{PopupMenu, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
     *,
@@ -120,7 +119,7 @@ impl Workspace {
 
     /// Show an ecosystem's page, in the tabs of the project on show if it's one of its own, else
     /// in those of its project used last.
-    pub(super) fn open_ecosystem(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_ecosystem(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_hover_overlay(cx);
         let active = self.active_project_id().filter(|p| self.ecosystem_for(p).as_deref() == Some(id));
         let project = match active {
@@ -276,78 +275,22 @@ impl Workspace {
         }
     }
 
-    /// An ecosystem's line in the sidebar, over its projects. A click opens its page, and the
-    /// chevron folds it to this line, which then says what its sessions are up to.
-    pub(super) fn ecosystem_header(
-        &self,
-        id: &str,
-        folded: bool,
-        groups: &[(&Project, Vec<Checkout>)],
-        color: Hsla,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let eco = self.ecosystems.read(cx).get(id)?;
-        let going = eco.changes.iter().filter(|c| c.finished.is_none()).count();
-        let summary = folded.then(|| self.folded_summary(id, groups, cx));
-        // The project on show is inside.
-        let here = folded && self.folded_here.as_deref() == Some(id);
-        let kept_open = self.state.open_ecosystems.contains(id);
-        let fold = id.to_string();
-        let chevron = Button::new(SharedString::from(format!("fold-ecosystem-{id}")))
-            .ghost()
-            .xsmall()
-            .icon(if folded { IconName::ChevronRight } else { IconName::ChevronDown })
-            .tooltip(if folded { "Show its projects" } else { "Fold to one line" })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.fold_ecosystem(&fold, !folded, cx)
-            }));
-        let selected_bg = cx.theme().selection;
-        let (workspace, open, id) = (cx.entity(), id.to_string(), id.to_string());
-        let header = h_flex()
-            .id(SharedString::from(format!("ecosystem-{id}")))
-            .test_support()
-            .px_4()
-            .pt_2()
-            .pb_1()
-            .gap_2()
-            .cursor_pointer()
-            .text_color(color)
-            .when(here, |el| el.bg(selected_bg))
-            .child(chevron)
-            .child(Icon::new(IconName::Workflow).small())
-            .child(
-                div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(eco.name.clone()),
-            )
-            .children(summary)
-            .when(!folded && going > 0, |el| {
-                let sets = if going == 1 { "change set" } else { "change sets" };
-                el.child(div().flex_none().text_xs().opacity(0.7).child(format!("{going} {sets}")))
-            })
-            .on_click(cx.listener(move |this, _, window, cx| this.open_ecosystem(&open, window, cx)))
-            .context_menu(move |menu, window, menu_cx| {
-                let entity = menu_cx.entity();
-                workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&entity, window, cx));
-                let (w1, w2, w3, w4) = (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
-                let (i1, i2, i3, i4) = (id.clone(), id.clone(), id.clone(), id.clone());
-                menu.item(
-                    PopupMenuItem::new("Open")
-                        .on_click(move |_, window, cx| w1.update(cx, |w, cx| w.open_ecosystem(&i1, window, cx))),
-                )
-                .item(PopupMenuItem::new("Edit…").on_click(move |_, window, cx| {
-                    w2.update(cx, |w, cx| w.open_ecosystem_dialog(Some(i2.clone()), None, window, cx))
-                }))
-                .item(
-                    PopupMenuItem::new("Keep open in the sidebar")
-                        .checked(kept_open)
-                        .on_click(move |_, _, cx| w4.update(cx, |w, cx| w.keep_ecosystem_open(&i4, !kept_open, cx))),
-                )
-                .separator()
-                .item(PopupMenuItem::new("Delete ecosystem…").on_click(move |_, window, cx| {
-                    w3.update(cx, |w, cx| w.confirm_delete_ecosystem(i3.clone(), window, cx))
-                }))
-            });
-        Some(header.into_any_element())
+    /// What can be done with an ecosystem, from its row in the sidebar.
+    pub(super) fn ecosystem_menu(menu: PopupMenu, id: &str, workspace: &Entity<Self>) -> PopupMenu {
+        let (w1, w2, w3) = (workspace.clone(), workspace.clone(), workspace.clone());
+        let (i1, i2, i3) = (id.to_string(), id.to_string(), id.to_string());
+        menu.item(
+            PopupMenuItem::new("Open its page")
+                .on_click(move |_, window, cx| w1.update(cx, |w, cx| w.open_ecosystem(&i1, window, cx))),
+        )
+        .item(PopupMenuItem::new("Edit…").on_click(move |_, window, cx| {
+            w2.update(cx, |w, cx| w.open_ecosystem_dialog(Some(i2.clone()), None, window, cx))
+        }))
+        .item(
+            PopupMenuItem::new("Delete ecosystem…").on_click(move |_, window, cx| {
+                w3.update(cx, |w, cx| w.confirm_delete_ecosystem(i3.clone(), window, cx))
+            }),
+        )
     }
 
     /// Name an ecosystem and pick its projects: a new one, with `start` picked, or an existing one.
@@ -624,6 +567,7 @@ impl EcosystemDialog {
             window.close_dialog(cx);
             w.sync_ecosystems(cx);
             if new {
+                w.pin_ecosystem(&saved);
                 w.open_ecosystem(&saved, window, cx);
             }
         });
@@ -757,7 +701,7 @@ mod tests {
     use crate::ecosystem::{ChangeSet, Ecosystem, Step, tests::repo};
     use crate::store::{State, TabState};
     use crate::workspace::tests::open_quiet;
-    use gpui_kit::{Entity, SharedString, TestAppContext, VisualTestContext, test::TestWindowExt as _};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext, test::TestWindowExt as _};
 
     /// The demo project with two more beside it, `ios` in the ecosystem with it.
     fn open_group(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Workspace>, crate::store::Paths, String) {
@@ -784,7 +728,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_sidebar_keeps_an_ecosystem_together_and_its_header_opens_the_page(cx: &mut TestAppContext) {
+    fn an_ecosystem_is_listed_together_and_opens_its_page(cx: &mut TestAppContext) {
         let (mut cx, workspace, paths, id) = open_group(cx);
         let cx = &mut cx;
         workspace.read_with(cx, |w, _| {
@@ -793,7 +737,7 @@ mod tests {
         });
         cx.update(|window, cx| {
             window.render_frame(cx);
-            window.click(SharedString::from(format!("ecosystem-{id}")), cx);
+            workspace.update(cx, |w, cx| w.open_ecosystem(&id, window, cx));
             window.render_frame(cx);
         });
         workspace.update(cx, |w, cx| {

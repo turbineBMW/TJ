@@ -39,9 +39,10 @@ use gpui_kit::assets::IconName;
 
 pub(crate) mod council_view;
 mod ecosystems;
+mod places;
 mod publish;
 mod rewind;
-mod sidebar;
+pub(crate) mod sidebar;
 mod watching;
 mod worktrees;
 use publish::Page as ProjectPage;
@@ -99,10 +100,9 @@ gpui_kit::actions!(
     [
         ToggleSidebar,
         ToggleStatus,
-        NextProject,
-        PreviousProject,
-        NextCheckout,
-        PreviousCheckout,
+        NextSession,
+        PreviousSession,
+        CloseSession,
         NextWaiting,
         AddProject,
         NewThread,
@@ -125,7 +125,18 @@ gpui_kit::actions!(
         FocusAgent
     ]
 );
-/// The agent mark at the end of a thread's row in the sidebar.
+/// Go to the session with this number in the sidebar (Ctrl+1 to Ctrl+9).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = workspace, no_json)]
+pub struct GoToSession(pub usize);
+
+/// Its nine keys stay out of the Keybindings tab, where they'd fill a page.
+pub fn number_bindings() -> Vec<KeyBinding> {
+    let keys = ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9"];
+    keys.into_iter().zip(1..).map(|(key, n)| KeyBinding::new(key, GoToSession(n), Some(CONTEXT))).collect()
+}
+
+/// The agent mark at the end of a thread's row.
 const MARK_SIZE: f32 = 14.0;
 /// An idle thread's Claude process (about 300 MB) is stopped after this long; the next
 /// message resumes the session in a new one.
@@ -327,12 +338,8 @@ pub struct Workspace {
     /// Per project: its uncommitted changes, kept fresh.
     changes: HashMap<String, Entity<ProjectChanges>>,
     checkouts: HashMap<PathBuf, Vec<Checkout>>,
-    /// Most recently visited checkout last, independent of sidebar order and Git discovery.
-    visited_checkouts: Vec<PathBuf>,
-    /// The ecosystem of the project on show, folded by hand. It opens again on the next move.
-    folded_here: Option<String>,
-    /// Projects, by id, whose idle worktrees are listed.
-    unfolded_worktrees: HashSet<String>,
+    /// The threads shown since TJ started, the latest last.
+    visited_threads: Vec<String>,
     dirty_checking: bool,
     /// Each project's last check, which sets when its next one is due.
     dirty_checked: HashMap<String, DirtyChecked>,
@@ -503,9 +510,7 @@ impl Workspace {
             problem,
             changes: HashMap::new(),
             checkouts: HashMap::new(),
-            visited_checkouts: Vec::new(),
-            folded_here: None,
-            unfolded_worktrees: HashSet::new(),
+            visited_threads: Vec::new(),
             dirty_checking: false,
             dirty_checked: HashMap::new(),
             dirty_nudged: HashSet::new(),
@@ -598,6 +603,7 @@ impl Workspace {
         }
 
         this.sync_ecosystems(cx);
+        this.first_lists(cx);
 
         // A prompt or a canned session gets a fresh thread; otherwise reopen where the user was.
         let wants_new = this.scripted.is_some() || launch.prompt.is_some();
@@ -975,6 +981,7 @@ impl Workspace {
             self._subscriptions.push(cx.subscribe(&thread, move |this, _, _: &ThreadSent, cx| {
                 this.mobile_events.remove(&id);
                 this.state.touch_thread(&id);
+                this.keep_open(&id);
                 this.save();
                 cx.notify();
             }));
@@ -1409,7 +1416,7 @@ impl Workspace {
     pub(crate) fn open_thread(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.ensure_thread(thread_id, window, cx) else { return };
         let Some(project_id) = self.state.thread(thread_id).map(|(p, _)| p.id.clone()) else { return };
-        self.select_thread(&project_id, thread_id);
+        self.select_thread(thread_id, cx);
         if view.read(cx).council.is_none() {
             self.mark_seen(thread_id);
         }
@@ -1523,6 +1530,7 @@ impl Workspace {
             a.kind == event.kind && a.kind != AttentionKind::Finished || a.kind.is_waiting() && event.kind.is_waiting()
         });
         meta.unseen = Some(Attention { kind: event.kind, detail: event.detail.clone(), at: store::now() });
+        self.keep_open(thread_id);
         if !again {
             // A reminder about what it wanted before is out of date now.
             self.state.reminders.retain(|r| r.thread_id != thread_id);
@@ -1719,6 +1727,7 @@ impl Workspace {
                 self.active = None;
                 self.pick_active(thread_id, window, cx);
             }
+            self.state.open_threads.iter_mut().for_each(|open| open.retain(|id| id != thread_id));
         }
         self.save();
         cx.notify();
@@ -1909,8 +1918,9 @@ impl Workspace {
         }
     }
 
-    /// After the active thread (`gone`) went away: the next thread in its project, else the
-    /// first in any other project (archived ones aside), else nothing.
+    /// After the active thread (`gone`) went away: the one beside it in the sidebar, else the next
+    /// thread in its project, else the first in any other project (archived ones aside), else
+    /// nothing.
     fn pick_active(&mut self, gone: &str, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.state.thread(gone).map(|(p, _)| p.id.clone());
         let candidates = |same: bool| {
@@ -1922,7 +1932,7 @@ impl Workspace {
                 .find(|t| !t.archived && t.id != gone)
                 .map(|t| t.id.clone())
         };
-        let next = candidates(true).or_else(|| candidates(false));
+        let next = self.beside(gone).or_else(|| candidates(true)).or_else(|| candidates(false));
         match next {
             Some(id) => self.open_thread(&id, window, cx),
             None => {
@@ -2029,6 +2039,7 @@ impl Workspace {
         let id = self.state.add_project_with_default(path, Some(default.agent), account).id.clone();
         if self.state.projects.len() > known {
             self.inherit_checkout_settings(&id);
+            self.pin_added(&id);
         }
         id
     }
@@ -3150,86 +3161,18 @@ impl Workspace {
         }
     }
 
-    fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open the switcher, looking inside `place` if it's given.
+    fn open_switcher(&mut self, place: Option<sidebar::Place>, window: &mut Window, cx: &mut Context<Self>) {
         self.close_hover_overlay(cx);
         let workspace = cx.entity().downgrade();
-        // Start on the session to switch to, if there is one.
-        let session = self.active_sessions(cx).iter().position(|s| !s.current);
-        let view = cx.new(|cx| crate::switcher::SwitcherView::new(workspace, session, window, cx));
+        let view = cx.new(|cx| crate::switcher::SwitcherView::new(workspace, place, window, cx));
         let shown = view.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             // Enter is the view's: letting the dialog confirm too schedules a deferred focus
             // restore to whatever was focused before, stealing focus back to an unmounted thread.
-            dialog.w(px(620.)).margin_top(px(90.)).close_button(false).on_ok(|_, _, _| false).child(shown.clone())
+            dialog.w(px(680.)).margin_top(px(90.)).close_button(false).on_ok(|_, _, _| false).child(shown.clone())
         });
         view.update(cx, |v, cx| v.focus(window, cx));
-    }
-
-    /// The sessions in use, in the sidebar's order, for the switcher: working, waiting for you, not
-    /// looked at since they finished, or idle with their agent still running.
-    pub(crate) fn active_sessions(&self, cx: &App) -> Vec<crate::switcher::Session> {
-        let mut sessions = Vec::new();
-        for (header, trees) in self.sidebar_groups() {
-            for tree in &trees {
-                let Some(project) = self.state.projects.iter().find(|p| p.path == tree.path) else { continue };
-                let (_, label) = tree.sidebar_entry(&header.path);
-                sessions.extend(project.threads.iter().filter(|t| !t.archived).filter_map(|t| {
-                    let thread = self.threads.get(&t.id).map(|v| v.read(cx));
-                    let status = thread.map_or(Status::Idle, |v| v.status);
-                    let unseen = t.unseen.as_ref().map(|a| a.kind);
-                    let in_use = status != Status::Idle || unseen.is_some() || thread.is_some_and(|v| v.has_agent());
-                    in_use.then(|| crate::switcher::Session {
-                        thread_id: t.id.clone(),
-                        project_id: header.id.clone(),
-                        project_name: header.name.clone(),
-                        label: label.clone(),
-                        title: t.title.clone().unwrap_or_else(|| "New thread".into()),
-                        status,
-                        unseen,
-                        current: self.active.as_ref() == Some(&t.id),
-                    })
-                }));
-            }
-        }
-        sessions
-    }
-
-    /// Every project, each followed by its checkouts (the main branch, then linked worktrees),
-    /// grouped as the sidebar groups them, for the switcher.
-    pub(crate) fn switcher_entries(&self) -> Vec<crate::switcher::Entry> {
-        use crate::switcher::{Entry, EntryKind};
-        let active = self.active_project().map(|p| p.path.clone());
-        let mut entries = Vec::new();
-        for (project, trees) in self.sidebar_groups() {
-            entries.push(Entry {
-                kind: EntryKind::Project,
-                id: project.id.clone(),
-                project_id: project.id.clone(),
-                title: project.name.clone(),
-                detail: display_path(&project.path, &self.home),
-                project_name: project.name.clone(),
-                path: None,
-                icon: IconName::Folder,
-                status: CheckoutStatus::Clean,
-                current: false,
-            });
-            entries.extend(trees.iter().map(|tree| {
-                let (icon, label) = tree.sidebar_entry(&project.path);
-                Entry {
-                    kind: EntryKind::Checkout,
-                    id: tree.path.display().to_string(),
-                    project_id: project.id.clone(),
-                    title: label,
-                    detail: display_path(&tree.path, &self.home),
-                    project_name: project.name.clone(),
-                    path: Some(tree.path.clone()),
-                    icon,
-                    status: tree.status,
-                    current: active.as_ref() == Some(&tree.path),
-                }
-            }));
-        }
-        entries
     }
 
     pub(crate) fn project_by_id(&self, project_id: &str) -> Option<&store::Project> {
@@ -3269,27 +3212,17 @@ impl Workspace {
         self.gather_ecosystems(groups)
     }
 
-    fn scroll_to_project(&self, project_id: &str) {
-        if let Some(project) = self.state.project(project_id)
-            && let Some(ix) =
-                self.sidebar_groups().iter().position(|(_, trees)| trees.iter().any(|t| t.path == project.path))
-        {
-            self.sidebar_scroll.scroll_to_item(ix);
-        }
-    }
-
     /// Show the project as it was left: the thread its agent tab last showed, with its panes
     /// and tabs untouched. A project not opened yet shows its newest thread, or a new one.
     pub(crate) fn open_project(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.state.project(project_id) else { return };
-        self.scroll_to_project(project_id);
         let last_shown = self
             .agents
             .get(project_id)
             .and_then(|a| a.read(cx).thread_id().map(str::to_string))
             .filter(|id| self.state.thread(id).is_some());
         if let (Some(thread_id), Some(panes)) = (last_shown, self.panes.get(project_id).cloned()) {
-            self.select_thread(project_id, &thread_id);
+            self.select_thread(&thread_id, cx);
             self.save();
             panes.update(cx, |p, cx| p.focus_active(window, cx));
             // Coming back to it by keyboard is looking at it, as a click on its row is.
@@ -3304,16 +3237,10 @@ impl Workspace {
         }
     }
 
-    fn select_thread(&mut self, project_id: &str, thread: &str) {
-        self.active = Some(thread.to_owned());
+    fn select_thread(&mut self, thread: &str, cx: &App) {
+        let before = self.active.replace(thread.to_owned());
         self.state.selected_thread = self.active.clone();
-        self.folded_here = None;
-        if let Some(project) = self.state.project(project_id)
-            && self.visited_checkouts.last() != Some(&project.path)
-        {
-            self.visited_checkouts.retain(|path| path != &project.path);
-            self.visited_checkouts.push(project.path.clone());
-        }
+        self.moved_to(before, thread, cx);
     }
 
     pub(crate) fn open_checkout(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -3813,7 +3740,7 @@ impl Workspace {
                     this.save();
                 }
                 PaneEvent::ThreadFocused(thread) => {
-                    this.select_thread(&id, thread);
+                    this.select_thread(thread, cx);
                     this.mark_shown_seen(cx);
                     this.sync_github_polling(cx);
                     this.save();
@@ -3879,24 +3806,9 @@ impl Workspace {
             )
     }
 
-    fn idle_provider(&self, project: &store::Project, cx: &App) -> Option<AgentKind> {
-        let shown = self.agents.get(&project.id).and_then(|slot| slot.read(cx).thread_id());
-        project
-            .threads
-            .iter()
-            .filter(|t| !t.archived && t.unseen.is_none())
-            .filter_map(|t| {
-                let thread = self.threads.get(&t.id)?.read(cx);
-                (thread.status == Status::Idle && thread.has_agent()).then_some((t, thread.agent_kind))
-            })
-            .max_by_key(|(t, _)| (shown == Some(t.id.as_str()), t.updated_at))
-            .map(|(_, agent)| agent)
-    }
-
     fn thread_row(
         &self,
         meta: &store::ThreadMeta,
-        checkout: Option<(&Checkout, &Path)>,
         hover_bg: Hsla,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3922,13 +3834,7 @@ impl Workspace {
         let dot = (status == Status::AwaitingApproval && unseen.is_none()).then_some(waiting);
         let tint = if meta.archived { muted } else { fg };
         let running = status == Status::Running;
-        let phase = if running {
-            crate::working::phase(window, cx, false)
-        } else if checkout.is_some() && unseen.is_some() {
-            crate::working::sidebar_phase(window, cx)
-        } else {
-            0
-        };
+        let phase = if running { crate::working::phase(window, cx, false) } else { 0 };
         // The mark keeps the accent and fades to half on the off beat (`bright`).
         let bright = !running || phase.is_multiple_of(2);
         let tint = if running { cx.theme().primary } else { tint };
@@ -3938,17 +3844,6 @@ impl Workspace {
             .filter(|(target, _)| matches!(target, RenameTarget::Thread(id) if *id == meta.id))
             .map(|(_, input)| input.clone());
         let title = meta.title.as_deref().unwrap_or("New thread");
-        let entry = checkout.map(|(tree, root)| {
-            let (icon, branch) = tree.sidebar_entry(root);
-            let tip = format!("{branch} · {title}\n{}", display_path(&tree.path, &self.home));
-            (icon, branch, tip)
-        });
-        let alert = unseen.map(|kind| kind.title(meta.agent.label()));
-        let text = match &entry {
-            Some((_, branch, _)) if crate::working::show_checkout(phase) => branch.as_str(),
-            Some(_) => alert.as_deref().unwrap_or(title),
-            _ => title,
-        };
         let label = div()
             .flex_1()
             .min_w_0()
@@ -3958,7 +3853,7 @@ impl Workspace {
             .text_sm()
             .text_color(if meta.archived { muted } else { fg })
             .when(unseen.is_some(), |el| el.font_weight(FontWeight::SEMIBOLD))
-            .child(text.to_owned());
+            .child(title.to_owned());
         let menu = {
             let (workspace, id, archived) = (workspace, meta.id.clone(), meta.archived);
             move |menu: gpui_kit::component::menu::PopupMenu, window: &mut Window, menu_cx: &mut Context<_>| {
@@ -4003,11 +3898,6 @@ impl Workspace {
                     this.open_thread(&id, window, cx);
                 }
             }))
-            .when_some(entry, |el, (icon, _, tip)| {
-                el.child(Icon::new(icon).xsmall()).tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                })
-            })
             .map(|el| match editing {
                 Some(input) => el.child(
                     div()
@@ -4062,11 +3952,11 @@ impl Workspace {
         let archived_rows = archived
             .iter()
             .filter(|_| showing_archived)
-            .map(|t| self.thread_row(t, None, hover_bg, window, cx))
+            .map(|t| self.thread_row(t, hover_bg, window, cx))
             .collect::<Vec<_>>();
         let (shown, history) = store::recent_threads(&project.threads, Some(current));
         let history = history.len();
-        let open = shown.into_iter().map(|t| self.thread_row(t, None, hover_bg, window, cx)).collect::<Vec<_>>();
+        let open = shown.into_iter().map(|t| self.thread_row(t, hover_bg, window, cx)).collect::<Vec<_>>();
         if open.is_empty() && archived.is_empty() {
             return None;
         }
@@ -4162,8 +4052,7 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, window, cx| this.open_update_modal(window, cx)))
         });
         let theme = cx.theme();
-        let (muted, accent_bg, fg) =
-            (theme.sidebar_foreground.opacity(0.6), theme.sidebar_accent, theme.sidebar_foreground);
+        let (accent_bg, fg) = (theme.sidebar_accent, theme.sidebar_foreground);
 
         // Floating over the content, the sidebar paints opaque so text behind it doesn't bleed through.
         let alpha = if overlay { 1.0 } else { crate::settings::sidebar_alpha(cx) };
@@ -4171,235 +4060,10 @@ impl Workspace {
         // The selected thread is tinted like selected text, with the theme's accent. A hovered row
         // is a faint card like the status column's sections; on a light theme a card reads
         // lighter than a see-through frame, so it is shaded with the ink instead.
-        let selected_bg = theme.selection;
         let card_alpha = if overlay { 0.5 } else { crate::settings::card_alpha(cx) };
         let hover_bg = if theme.is_dark() { accent_bg.opacity(card_alpha * 0.6) } else { fg.opacity(0.06) };
 
-        let workspace = cx.entity();
-        let renaming = self.renaming.clone();
-
-        let mut projects = Vec::new();
-        let mut ecosystem_above: Option<String> = None;
-        let active_path = self.active_project().map(|p| &p.path);
-        let groups = self.sidebar_groups();
-        for (project, trees) in &groups {
-            // The ecosystem's own line is part of its first project's entry, and a folded project
-            // keeps an empty one, so an entry's place in the list is still its project's place.
-            let ecosystem = self.group_ecosystem(trees).map(str::to_string);
-            let folded = ecosystem.as_deref().is_some_and(|id| self.ecosystem_folded(id));
-            let ecosystem_line = ecosystem
-                .as_deref()
-                .filter(|id| ecosystem_above.as_deref() != Some(*id))
-                .and_then(|id| self.ecosystem_header(id, folded, &groups, fg, cx));
-            let grouped = ecosystem.is_some();
-            ecosystem_above = ecosystem;
-            if folded {
-                projects.push(v_flex().children(ecosystem_line));
-                continue;
-            }
-            let mut project_id = project.id.clone();
-            let mut open = Vec::new();
-            for tree in self.visible_checkouts(project, trees, cx) {
-                let known = self.state.projects.iter().find(|p| p.path == tree.path);
-                let selected = active_path == Some(&tree.path);
-                if selected && let Some(p) = known {
-                    project_id = p.id.clone();
-                }
-                // Give unseen requests the branch row, even if another session is running.
-                let combined = known.and_then(|p| {
-                    let status = |t: &store::ThreadMeta| self.threads.get(&t.id).map(|v| v.read(cx).status);
-                    let mut sessions = p.threads.iter().filter(|t| !t.archived);
-                    sessions
-                        .clone()
-                        .find(|t| t.unseen.as_ref().is_some_and(|a| a.kind.is_waiting()))
-                        .or_else(|| sessions.clone().find(|t| t.unseen.is_some()))
-                        .or_else(|| {
-                            sessions.clone().find(|t| {
-                                self.active.as_ref() == Some(&t.id) && status(t).is_some_and(|s| s != Status::Idle)
-                            })
-                        })
-                        .or_else(|| sessions.find(|t| status(t) == Some(Status::Running)))
-                });
-                if let Some(t) = combined {
-                    open.push(self.thread_row(t, Some((tree, &project.path)), hover_bg, window, cx));
-                } else {
-                    let path = tree.path.clone();
-                    let tip = display_path(&path, &self.home);
-                    let (icon, label) = tree.sidebar_entry(&project.path);
-                    let provider = known.and_then(|p| self.idle_provider(p, cx));
-                    let row = h_flex()
-                        .id(SharedString::from(format!("checkout-{}", path.display())))
-                        .test_support()
-                        .mx_2()
-                        .px_2()
-                        .py_1()
-                        .gap_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_sm()
-                        .text_color(if selected { fg } else { muted })
-                        .map(|el| if selected { el.bg(selected_bg) } else { el.hover(|el| el.bg(hover_bg)) })
-                        .child(Icon::new(icon).xsmall().map(|icon| match tree.indicator(selected) {
-                            CheckoutStatus::Clean => icon,
-                            CheckoutStatus::Dirty => icon.text_color(cx.theme().danger),
-                            CheckoutStatus::Unpushed => icon.text_color(cx.theme().warning),
-                        }))
-                        .child(div().flex_1().min_w_0().truncate().child(label))
-                        .when_some(provider, |row, agent| {
-                            row.child(Self::provider_mark(
-                                format!("checkout-agent-{}", path.display()),
-                                agent,
-                                fg,
-                                true,
-                            ))
-                        })
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_checkout(&path, window, cx);
-                        }));
-                    open.push(row.into_any_element());
-                }
-                if let Some(p) = known {
-                    for t in &p.threads {
-                        if !t.archived
-                            && combined.is_none_or(|session| session.id != t.id)
-                            // Additional alerts take the branch row as earlier ones are seen.
-                            && (matches!(&renaming, Some((RenameTarget::Thread(id), _)) if id == &t.id)
-                                || (t.unseen.is_none()
-                                    && self.threads.get(&t.id).is_some_and(|v| v.read(cx).status != Status::Idle)))
-                        {
-                            open.push(self.thread_row(t, None, hover_bg, window, cx));
-                        }
-                    }
-                }
-            }
-            open.extend(self.idle_checkouts_row(project, trees, cx));
-            let image_choices = self.image_choices(&project.id, cx);
-            let editing_project = renaming
-                .as_ref()
-                .filter(|(target, _)| matches!(target, RenameTarget::Project(id) if *id == project.id))
-                .map(|(_, input)| input.clone());
-            let header_menu = {
-                let (workspace, id) = (workspace.clone(), project.id.clone());
-                let selected = project_id.clone();
-                move |menu: PopupMenu, window: &mut Window, menu_cx: &mut Context<_>| {
-                    let menu_entity = menu_cx.entity();
-                    workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&menu_entity, window, cx));
-                    let (w1, w2, w3, w4) = (workspace.clone(), workspace.clone(), workspace.clone(), workspace.clone());
-                    let (i1, i2, i3, i4) = (selected.clone(), id.clone(), selected.clone(), id.clone());
-                    let menu = menu
-                        .item(
-                            PopupMenuItem::new("New thread")
-                                .on_click(move |_, window, cx| w1.update(cx, |w, cx| w.new_thread(&i1, window, cx))),
-                        )
-                        .item(PopupMenuItem::new("Notes").on_click(move |_, window, cx| {
-                            w3.update(cx, |w, cx| w.open_project_notes(&i3, window, cx))
-                        }))
-                        .separator()
-                        .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-                            w4.update(cx, |w, cx| w.start_rename_project(&i4, window, cx))
-                        }));
-                    let (owner, project) = (workspace.clone(), selected.clone());
-                    let menu = menu.item(PopupMenuItem::new("Project commands…").on_click(move |_, window, cx| {
-                        owner.update(cx, |w, cx| w.open_project_dialog(&project, ProjectPage::Commands, window, cx))
-                    }));
-                    let menu = workspace.read(menu_cx).worktree_items(menu, &selected, &workspace);
-                    let menu = workspace.read(menu_cx).ecosystem_items(menu, &selected, &workspace);
-                    let (owner, project) = (workspace.clone(), selected.clone());
-                    let menu = menu.item(PopupMenuItem::new("Create PR…").on_click(move |_, window, cx| {
-                        owner.update(cx, |w, cx| {
-                            w.focus_project_agent(&project, window, cx);
-                            w.open_project_dialog(&project, ProjectPage::PullRequest, window, cx);
-                        })
-                    }));
-                    image_choices.add_to(menu).separator().item(PopupMenuItem::new("Remove from TJ…").on_click(
-                        move |_, window, cx| w2.update(cx, |w, cx| w.confirm_remove_project(&i2, window, cx)),
-                    ))
-                }
-            };
-            let notes_id = project_id.clone();
-            let pending_notes = self.notes.read(cx).pending(&project_id);
-            projects.push(
-                v_flex().children(ecosystem_line).child(
-                    v_flex()
-                        .pb_2()
-                        .when(grouped, |el| el.ml_4().border_l_1().border_color(cx.theme().border))
-                        .child(
-                            h_flex()
-                                .id(SharedString::from(format!("project-{}", project.id)))
-                                .test_support()
-                                .px_4()
-                                .pt_2()
-                                .pb_1()
-                                .gap_2()
-                                .child(self.project_avatar(project, 18., cx))
-                                .map(|el| match editing_project {
-                                    Some(input) => el.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .capture_action(cx.listener(
-                                                |this, _: &gpui_kit::component::input::Escape, _, cx| {
-                                                    this.finish_rename(false, cx);
-                                                    cx.stop_propagation();
-                                                },
-                                            ))
-                                            .child(Input::new(&input).xsmall())
-                                            .child(crate::caret::overlay(&input)),
-                                    ),
-                                    None => el
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(muted)
-                                                .child(project.name.to_uppercase()),
-                                        )
-                                        .when(pending_notes > 0, |el| {
-                                            el.child(
-                                                Button::new(SharedString::from(format!(
-                                                    "project-notes-{}",
-                                                    project.id
-                                                )))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::StickyNote)
-                                                .label(pending_notes.to_string())
-                                                .tooltip(format!(
-                                                    "{pending_notes} note{} to do",
-                                                    if pending_notes == 1 { "" } else { "s" }
-                                                ))
-                                                .on_click(
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.open_project_notes(&notes_id, window, cx)
-                                                    }),
-                                                ),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new(SharedString::from(format!("new-thread-{}", project.id)))
-                                                .ghost()
-                                                .xsmall()
-                                                .label("+")
-                                                .tooltip("New thread")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.new_thread(&project_id, window, cx)
-                                                })),
-                                        ),
-                                })
-                                .context_menu(header_menu),
-                        )
-                        .children(open),
-                ),
-            );
-        }
+        let rows = self.sidebar_rows(hover_bg, window, cx);
 
         v_flex()
             .id("sidebar")
@@ -4446,12 +4110,14 @@ impl Workspace {
             )
             .child(
                 div()
-                    .id("projects")
+                    .id("sidebar-list")
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.sidebar_scroll)
-                    .children(projects),
+                    .children(rows),
             )
     }
 
@@ -4825,21 +4491,6 @@ impl Checkout {
             status: crate::changes::checkout_status(path),
         })
     }
-
-    fn indicator(&self, selected: bool) -> CheckoutStatus {
-        if selected { CheckoutStatus::Clean } else { self.status }
-    }
-
-    fn sidebar_entry(&self, project: &Path) -> (IconName, String) {
-        match &self.branch {
-            None => (IconName::Folder, "Local folder".into()),
-            Some(branch) if self.path == project => (IconName::GitBranch, branch.clone()),
-            Some(branch) => {
-                let folder = self.path.file_name().unwrap_or_default().to_string_lossy();
-                (IconName::GitFork, format!("{branch} · {folder}"))
-            }
-        }
-    }
 }
 
 /// Resolve `(git_dir, common_dir)` for a repository checkout or linked worktree.
@@ -5106,16 +4757,20 @@ impl Render for Workspace {
             .key_context(CONTEXT)
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleStatus, window, cx| this.toggle_status(window, cx)))
-            .on_action(cx.listener(|this, _: &NextProject, window, cx| this.step_project(1, window, cx)))
-            .on_action(cx.listener(|this, _: &PreviousProject, window, cx| this.step_project(-1, window, cx)))
-            .on_action(cx.listener(|this, _: &NextCheckout, window, cx| this.step_checkout(1, window, cx)))
-            .on_action(cx.listener(|this, _: &PreviousCheckout, window, cx| this.step_checkout(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &NextSession, window, cx| this.step_session(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousSession, window, cx| this.step_session(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseSession, window, cx| {
+                if let Some(id) = this.active.clone() {
+                    this.close_session(&id, window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, to: &GoToSession, window, cx| this.open_numbered(to.0, window, cx)))
             .on_action(cx.listener(|this, _: &NextWaiting, window, cx| this.open_next_waiting(window, cx)))
             .on_action(cx.listener(|this, _: &AddProject, window, cx| this.add_project_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| this.new_thread_here(window, cx)))
             .on_action(cx.listener(|this, _: &NewWorktree, window, cx| this.new_worktree_here(window, cx)))
             .on_action(cx.listener(|this, _: &RemoveWorktree, window, cx| this.remove_worktree_here(window, cx)))
-            .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| this.open_switcher(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| this.open_switcher(None, window, cx)))
             .on_action(cx.listener(|this, _: &SearchThreads, window, cx| this.open_search(window, cx)))
             .on_action(cx.listener(|this, _: &ProjectCommands, window, cx| {
                 this.project_dialog(ProjectPage::Commands, window, cx)
@@ -5359,7 +5014,7 @@ mod tests {
 
         cx.update(|window, cx| {
             window.render_frame(cx);
-            window.click(SharedString::from(format!("new-thread-{project_id}")), cx);
+            workspace.update(cx, |w, cx| w.new_thread(&project_id, window, cx));
         });
         let second = workspace.read_with(cx, |w, _| w.active.clone().unwrap());
         assert_ne!(second, first);
@@ -7187,125 +6842,11 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn checkout_shows_a_provider_only_while_an_idle_harness_is_live(cx: &mut TestAppContext) {
-        let (window, workspace, _, root) = open_quiet(cx);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
-        let check = |expected: bool, cx: &mut VisualTestContext| {
-            cx.update(|window, cx| {
-                window.render_frame(cx);
-                assert!(window.try_find(SharedString::from(format!("checkout-{}", root.display()))).is_some());
-                let mark = SharedString::from(format!("checkout-agent-{}", root.display()));
-                assert_eq!(window.try_find(mark).is_some(), expected);
-            });
-        };
-        check(false, cx);
-        thread.update(cx, |t, cx| {
-            t.attach_scripted(crate::agent::ScriptedAgent::start(Vec::new()).0);
-            cx.emit(super::ThreadChanged);
-        });
-        check(true, cx);
-        let other = root.with_file_name("other-project");
-        std::fs::create_dir_all(&other).unwrap();
-        workspace.update_in(cx, |w, window, cx| w.add_project(&other, window, cx));
-        check(true, cx);
-        thread.update(cx, |t, cx| t.handle(super::AgentEvent::Exited { code: Some(0), stderr: String::new() }, cx));
-        check(false, cx);
-    }
-
-    #[gpui_kit::test]
-    fn running_session_replaces_its_checkout_row_until_idle(cx: &mut TestAppContext) {
-        let (window, workspace, _, root) = open_quiet(cx);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let (id, thread) = workspace.read_with(cx, |w, _| (w.active.clone().unwrap(), w.active_thread().unwrap()));
-        for (running, switch_project) in [(false, false), (true, false), (true, true), (false, false)] {
-            if switch_project {
-                let other = root.with_file_name("other-project");
-                std::fs::create_dir_all(&other).unwrap();
-                workspace.update_in(cx, |w, window, cx| w.add_project(&other, window, cx));
-                workspace.read_with(cx, |w, _| assert_ne!(w.active.as_ref(), Some(&id)));
-            }
-            thread.update(cx, |t, cx| {
-                t.status = if running { super::Status::Running } else { super::Status::Idle };
-                cx.notify();
-            });
-            workspace.update(cx, |_, cx| cx.notify());
-            cx.update(|window, cx| {
-                window.render_frame(cx);
-                let checkout = SharedString::from(format!("checkout-{}", root.display()));
-                assert_eq!(window.try_find(checkout).is_some(), !running);
-                assert_eq!(window.try_find(SharedString::from(format!("thread-{id}"))).is_some(), running);
-            });
-        }
-    }
-
-    #[gpui_kit::test]
-    fn a_question_and_completion_on_one_branch_share_one_row(cx: &mut TestAppContext) {
-        let (window, workspace, _, root) = open_quiet(cx);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let (_, first, second) = two_threads(&workspace, cx);
-        let other = root.with_file_name("other-project");
-        std::fs::create_dir_all(&other).unwrap();
-        workspace.update_in(cx, |w, window, cx| {
-            w.add_project(&other, window, cx);
-            for (id, kind) in [(&first, super::AttentionKind::Question), (&second, super::AttentionKind::Finished)] {
-                w.needs_you(id, &crate::thread::ThreadNeedsYou { kind, detail: String::new() }, cx);
-            }
-            w.window_active = true;
-        });
-        let question = SharedString::from(format!("thread-{first}"));
-        let completion = SharedString::from(format!("thread-{second}"));
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            assert!(window.within("sidebar").try_find(completion.clone()).is_none());
-            window.within("sidebar").click(question, cx);
-            window.render_frame(cx);
-            assert!(window.within("sidebar").try_find(completion).is_some());
-        });
-    }
-
-    #[gpui_kit::test]
-    fn unread_completion_shares_checkout_until_opened(cx: &mut TestAppContext) {
-        check_unseen_checkout(cx, super::AttentionKind::Finished);
-    }
-
-    #[gpui_kit::test]
-    fn unread_question_shares_checkout_until_opened(cx: &mut TestAppContext) {
-        check_unseen_checkout(cx, super::AttentionKind::Question);
-    }
-
-    fn check_unseen_checkout(cx: &mut TestAppContext, kind: super::AttentionKind) {
-        let (window, workspace, _, root) = open_quiet(cx);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let (first, view) = workspace.read_with(cx, |w, _| (w.active.clone().unwrap(), w.active_thread().unwrap()));
-        let other = root.with_file_name("other-project");
-        std::fs::create_dir_all(&other).unwrap();
-        workspace.update_in(cx, |w, window, cx| {
-            w.window_active = true;
-            w.add_project(&other, window, cx);
-        });
-        view.update(cx, |_, cx| cx.emit(crate::thread::ThreadNeedsYou { kind, detail: "Alert".into() }));
-        let checkout = SharedString::from(format!("checkout-{}", root.display()));
-        let session = SharedString::from(format!("thread-{first}"));
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find(checkout.clone()).is_none());
-            window.click(session.clone(), cx);
-        });
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find(checkout).is_some());
-            assert!(window.try_find(session).is_none());
-        });
-    }
-
-    #[gpui_kit::test]
     fn worktrees_share_a_sidebar_header_and_keep_separate_sessions(cx: &mut TestAppContext) {
         let (window, workspace, _, root) = open_quiet(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         workspace.read_with(cx, |w, _| {
-            let groups = w.sidebar_groups();
-            assert!(matches!(groups[0].1[0].sidebar_entry(&root), (super::IconName::Folder, _)));
+            assert_eq!(w.sidebar_groups()[0].1[0].branch, None);
         });
         let linked = root.with_file_name("side tree");
         for args in [
@@ -7329,56 +6870,31 @@ mod tests {
         std::fs::write(linked.join("untracked"), "change").unwrap();
         let trees = super::git_checkouts(&root);
         use super::CheckoutStatus::*;
-        assert_eq!(trees[0].indicator(false), Unpushed);
-        assert_eq!(trees[1].indicator(false), Dirty);
-        assert_eq!(trees[0].indicator(true), Clean);
-        assert_eq!(trees[1].indicator(true), Clean);
+        assert_eq!((trees[0].status, trees[1].status), (Unpushed, Dirty));
         assert_eq!(trees, super::git_checkouts(&linked));
-        assert!(matches!(trees[0].sidebar_entry(&root), (super::IconName::GitBranch, label) if label == "main"));
-        assert!(
-            matches!(trees[1].sidebar_entry(&root), (super::IconName::GitFork, label) if label == "feature/topic · side tree")
-        );
+        let branches: Vec<_> = trees.iter().map(|t| t.branch.as_deref()).collect();
+        assert_eq!(branches, [Some("main"), Some("feature/topic")]);
         let first = workspace.update(cx, |w, cx| {
             w.checkouts.insert(root.clone(), trees);
             cx.notify();
             w.active.clone()
         });
-        let click = |path: &std::path::Path, cx: &mut VisualTestContext| {
-            cx.update(|window, cx| {
-                window.render_frame(cx);
-                window.click(SharedString::from(format!("checkout-{}", path.display())), cx);
-            });
+        // The switcher opens a worktree found by its branch, and goes back to the main checkout.
+        let go = |typed: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("ctrl-space");
+            cx.update(|window, cx| window.render_frame(cx));
+            cx.simulate_input(typed);
+            cx.simulate_keystrokes("enter");
+            cx.update(|window, cx| window.render_frame(cx));
         };
-        click(&linked, cx);
+        go("topic", cx);
         workspace.read_with(cx, |w, _| {
             assert_eq!(w.active_project().unwrap().path, linked);
             assert_ne!(w.active, first);
             assert_eq!(w.sidebar_groups().len(), 1);
         });
-        let header = workspace.read_with(cx, |w, _| w.sidebar_groups()[0].0.id.clone());
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            window.click(SharedString::from(format!("new-thread-{header}")), cx);
-        });
-        assert_eq!(workspace.read_with(cx, |w, _| w.active_project().unwrap().path.clone()), linked);
-        click(&root, cx);
+        go("main", cx);
         assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), first);
-
-        // The switcher lists the same rows under the same header, and opens a worktree as its row does.
-        let rows = workspace.read_with(cx, |w, _| {
-            w.switcher_entries().into_iter().map(|e| (e.kind, e.title, e.current)).collect::<Vec<_>>()
-        });
-        use crate::switcher::EntryKind;
-        assert_eq!(rows.len(), 3, "{rows:?}");
-        assert_eq!(rows[0].0, EntryKind::Project);
-        assert_eq!(rows[1], (EntryKind::Checkout, "main".to_string(), true));
-        assert_eq!(rows[2], (EntryKind::Checkout, "feature/topic · side tree".to_string(), false));
-        cx.simulate_keystrokes("ctrl-space");
-        cx.update(|window, cx| window.render_frame(cx));
-        cx.simulate_input("topic");
-        cx.simulate_keystrokes("enter");
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(workspace.read_with(cx, |w, _| w.active_project().unwrap().path.clone()), linked);
     }
 
     #[test]
@@ -7470,31 +6986,33 @@ mod tests {
         })
     }
 
+    /// List a session of each project in the sidebar, the first's on show.
+    fn list_both(workspace: &Entity<Workspace>, second: &str, cx: &mut VisualTestContext) {
+        let first = workspace.update_in(cx, |w, window, cx| {
+            let first = w.active.clone().unwrap();
+            w.state.thread_mut(&first).unwrap().title = Some("First".into());
+            w.new_thread(second, window, cx);
+            let id = w.active.clone().unwrap();
+            w.state.thread_mut(&id).unwrap().title = Some("Second".into());
+            first
+        });
+        cx.update(|window, cx| window.render_frame(cx));
+        workspace.update_in(cx, |w, window, cx| w.open_thread(&first, window, cx));
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
     fn shown_project(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
         workspace.read_with(cx, |w, _| w.active_project_id())
     }
 
     #[gpui_kit::test]
-    fn ctrl_alt_n_and_p_move_between_projects_and_ctrl_shift_o_starts_a_thread(cx: &mut TestAppContext) {
+    fn ctrl_shift_o_starts_a_thread_unless_a_new_one_is_focused(cx: &mut TestAppContext) {
         let (window, workspace, _, _) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
-        let (first, second) = two_projects(&workspace, cx);
+        let (_, second) = two_projects(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| w.open_project(&second, window, cx));
         cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first));
-
-        cx.simulate_keystrokes("ctrl-alt-n");
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "down to the next project");
         let second_thread = workspace.read_with(cx, |w, _| w.active.clone().unwrap());
-        assert_eq!(workspace.read_with(cx, |w, _| w.state.project(&second).unwrap().threads.len()), 1);
-        cx.simulate_keystrokes("ctrl-alt-n");
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "and round to the top");
-        cx.simulate_keystrokes("ctrl-alt-p");
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "up wraps to the bottom");
-        assert_eq!(
-            workspace.read_with(cx, |w, _| w.active.clone()),
-            Some(second_thread.clone()),
-            "coming back shows the thread it was left on"
-        );
 
         let view = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
         cx.simulate_keystrokes("ctrl-shift-o");
@@ -7513,123 +7031,6 @@ mod tests {
             .read_with(cx, |w, _| (w.active.clone().unwrap(), w.state.project(&second).unwrap().threads.len()));
         assert_ne!(active, second_thread, "a new thread is shown");
         assert_eq!(threads, 2, "in the project on show");
-    }
-
-    #[gpui_kit::test]
-    fn checkout_keys_follow_sidebar_rows_and_project_keys_skip_sibling_worktrees(cx: &mut TestAppContext) {
-        let (window, workspace, _, root) = open_quiet(cx);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let (first, second) = two_projects(&workspace, cx);
-        let original = workspace.update(cx, |w, _| {
-            w.state.new_thread(&first);
-            w.active.clone()
-        });
-        cx.update(|window, cx| window.render_frame(cx));
-        cx.simulate_keystrokes("ctrl-alt-j");
-        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), original);
-
-        let a = root.with_file_name("a");
-        let b = root.with_file_name("b");
-        for path in [&a, &b] {
-            std::fs::create_dir_all(path).unwrap();
-        }
-        workspace.update(cx, |w, _| {
-            // Keep the fixture stable when opening a previously unknown worktree.
-            w.dirty_checking = true;
-            let trees = [&root, &b, &a]
-                .into_iter()
-                .map(|path| super::Checkout {
-                    path: path.clone(),
-                    branch: Some("topic".into()),
-                    status: super::CheckoutStatus::Clean,
-                })
-                .collect();
-            w.checkouts.insert(root.clone(), trees);
-            // List the ones not used yet too.
-            w.unfolded_worktrees.insert(first.clone());
-        });
-        for (key, expected) in [
-            ("ctrl-alt-j", &b),
-            ("ctrl-alt-j", &a),
-            ("ctrl-alt-j", &root),
-            ("ctrl-alt-l", &root),
-            ("ctrl-alt-k", &a),
-            ("ctrl-alt-k", &b),
-        ] {
-            cx.simulate_keystrokes(key);
-            cx.update(|window, cx| window.render_frame(cx));
-            workspace.read_with(cx, |w, _| assert_eq!(&w.active_project().unwrap().path, expected));
-        }
-        let linked = workspace.read_with(cx, |w, _| w.active.clone());
-        cx.simulate_keystrokes("ctrl-alt-n");
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx), Some(second));
-        cx.simulate_keystrokes("ctrl-alt-p");
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), linked);
-        cx.simulate_keystrokes("ctrl-alt-k");
-        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), original);
-    }
-
-    #[gpui_kit::test]
-    fn stepping_between_projects_scrolls_the_active_project_into_view(cx: &mut TestAppContext) {
-        let (window, workspace, _, _) = open(cx);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let root = std::env::temp_dir().join(format!("tj-ws-scroll-{}", new_id()));
-        let ids: Vec<String> = workspace.update(cx, |w, _| {
-            for i in 0..20 {
-                let dir = root.join(format!("project-{i:02}"));
-                std::fs::create_dir_all(&dir).unwrap();
-                let id = w.state.add_project(&dir).id.clone();
-                w.state.new_thread(&id);
-            }
-            w.state.projects.iter().map(|p| p.id.clone()).collect()
-        });
-        cx.update(|window, cx| window.render_frame(cx));
-
-        let in_view = |ix: usize, cx: &mut VisualTestContext| {
-            workspace.read_with(cx, |w, _| {
-                let viewport = w.sidebar_scroll.bounds();
-                let item = w.sidebar_scroll.bounds_for_item(ix).expect("project item bounds");
-                let offset = w.sidebar_scroll.offset().y;
-                let top = item.top() + offset;
-                let bottom = item.bottom() + offset;
-                top >= viewport.top() - px(0.5) && bottom <= viewport.bottom() + px(0.5)
-            })
-        };
-
-        let last = ids.len() - 1;
-        assert!(workspace.read_with(cx, |w, _| w.sidebar_scroll.max_offset().y > px(0.)), "list overflows sidebar");
-        assert!(!in_view(last, cx), "last project starts off screen");
-
-        // Wrapping up from the first project brings the last project into view.
-        cx.simulate_keystrokes("ctrl-alt-p");
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&ids[last]));
-        assert!(in_view(last, cx), "wrapping to the last project scrolls it into view");
-        assert!(!in_view(0, cx), "first project is now scrolled above the viewport");
-
-        // Wrapping down from the last project scrolls back up to the first.
-        cx.simulate_keystrokes("ctrl-alt-n");
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&ids[0]));
-        assert!(in_view(0, cx), "wrapping back to the first project scrolls it into view");
-
-        // Stepping forward through every project keeps each one on screen.
-        for (ix, id) in ids.iter().enumerate().skip(1) {
-            cx.simulate_keystrokes("ctrl-alt-n");
-            cx.update(|window, cx| window.render_frame(cx));
-            assert_eq!(shown_project(&workspace, cx).as_ref(), Some(id));
-            assert!(in_view(ix, cx), "project {ix} should be in view after ctrl-alt-n");
-        }
-
-        // Stepping backward keeps each one on screen too.
-        for (ix, id) in ids.iter().enumerate().rev().skip(1) {
-            cx.simulate_keystrokes("ctrl-alt-p");
-            cx.update(|window, cx| window.render_frame(cx));
-            assert_eq!(shown_project(&workspace, cx).as_ref(), Some(id));
-            assert!(in_view(ix, cx), "project {ix} should be in view after ctrl-alt-p");
-        }
     }
 
     #[gpui_kit::test]
@@ -7684,18 +7085,15 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn moving_to_a_project_by_keyboard_takes_its_threads_mark_off(cx: &mut TestAppContext) {
+    fn moving_to_a_session_by_keyboard_takes_its_mark_off(cx: &mut TestAppContext) {
         use crate::attention::AttentionKind;
         use crate::thread::ThreadNeedsYou;
         let (window, workspace, _, _) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         let (_, second) = two_projects(&workspace, cx);
-        cx.update(|window, cx| window.render_frame(cx));
+        list_both(&workspace, &second, cx);
         workspace.update(cx, |w, _| w.window_active = true);
-        // Open the second project once, so coming back to it shows the thread it was left on.
-        cx.simulate_keystrokes("ctrl-alt-n");
-        let thread = workspace.read_with(cx, |w, _| w.active.clone().unwrap());
-        cx.simulate_keystrokes("ctrl-alt-p");
+        let thread = workspace.read_with(cx, |w, _| w.state.project(&second).unwrap().threads[0].id.clone());
 
         let view = workspace.read_with(cx, |w, _| w.threads[&thread].clone());
         view.update(cx, |_, cx| cx.emit(ThreadNeedsYou { kind: AttentionKind::Question, detail: String::new() }));
@@ -7704,9 +7102,9 @@ mod tests {
         };
         assert_eq!(unseen(cx), Some(AttentionKind::Question), "marked while another project is on show");
 
-        cx.simulate_keystrokes("ctrl-alt-n");
+        cx.simulate_keystrokes("ctrl-alt-j");
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second));
-        assert_eq!(unseen(cx), None, "looked at once its project is shown again");
+        assert_eq!(unseen(cx), None, "looked at once it's shown again");
     }
 
     #[gpui_kit::test]
@@ -7714,19 +7112,19 @@ mod tests {
         let (window, workspace, paths, _) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         let (first, second) = two_projects(&workspace, cx);
-        cx.update(|window, cx| window.render_frame(cx));
+        list_both(&workspace, &second, cx);
         workspace.update(cx, |w, cx| {
             w.update_settings(cx, |s| {
-                crate::keybindings::assign(&mut s.keybindings, "next_project", "ctrl-alt-y");
+                crate::keybindings::assign(&mut s.keybindings, "next_thread", "ctrl-alt-y");
             })
         });
-        cx.simulate_keystrokes("ctrl-alt-n");
+        cx.simulate_keystrokes("ctrl-alt-j");
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "the old key does nothing now");
         cx.simulate_keystrokes("ctrl-alt-y");
         assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "the new one moves on");
         let saved = crate::settings::Settings::load(&paths);
-        assert_eq!(saved.keybindings.get("next_project"), Some(&vec!["ctrl-alt-y".to_string()]));
-        let tip = cx.update(|_, cx| crate::keybindings::tooltip("Next", "next_project", cx));
+        assert_eq!(saved.keybindings.get("next_thread"), Some(&vec!["ctrl-alt-y".to_string()]));
+        let tip = cx.update(|_, cx| crate::keybindings::tooltip("Next", "next_thread", cx));
         assert_eq!(tip, "Next (Ctrl+Alt+Y)");
     }
 
@@ -7760,19 +7158,19 @@ mod tests {
         let view = workspace.read_with(cx, |w, _| w.settings_view.clone()).and_then(|v| v.upgrade()).unwrap();
         // Keybindings is tab 4 (General -> Accounts -> Models -> Appearance -> Keybindings).
         cx.simulate_keystrokes("ctrl-pagedown ctrl-pagedown ctrl-pagedown ctrl-pagedown");
-        // The first row is "Next project"; Enter waits for its new key.
+        // The first row is "Next session"; Enter waits for its new key.
         cx.simulate_keystrokes("enter");
-        assert_eq!(view.read_with(cx, |v, _| v.recording()), Some("next_project"));
+        assert_eq!(view.read_with(cx, |v, _| v.recording()), Some("next_thread"));
         cx.simulate_keystrokes("shift-k");
         assert_eq!(
             view.read_with(cx, |v, _| v.recording()),
-            Some("next_project"),
+            Some("next_thread"),
             "a key without Ctrl or Alt is refused"
         );
         cx.simulate_keystrokes("ctrl-alt-z");
         assert_eq!(view.read_with(cx, |v, _| v.recording()), None);
         let saved = crate::settings::Settings::load(&paths);
-        assert_eq!(saved.keybindings.get("next_project"), Some(&vec!["ctrl-alt-z".to_string()]));
+        assert_eq!(saved.keybindings.get("next_thread"), Some(&vec!["ctrl-alt-z".to_string()]));
         assert!(
             cx.update(gpui_kit::component::WindowExt::has_active_dialog),
             "the key went to the recorder, not the app"
@@ -7780,35 +7178,6 @@ mod tests {
         // R gives the default back.
         cx.simulate_keystrokes("r");
         assert!(crate::settings::Settings::load(&paths).keybindings.is_empty());
-    }
-
-    #[gpui_kit::test]
-    fn ctrl_space_finds_a_project_or_a_checkout(cx: &mut TestAppContext) {
-        let (window, workspace, _, _) = open(cx);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let (project_id, _, second) = two_threads(&workspace, cx);
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(second.clone()));
-
-        // The list: the project, then its checkouts, as the sidebar lists them; no sessions.
-        let kinds =
-            workspace.read_with(cx, |w, _| w.switcher_entries().into_iter().map(|e| e.kind).collect::<Vec<_>>());
-        assert_eq!(kinds, [crate::switcher::EntryKind::Project, crate::switcher::EntryKind::Checkout]);
-        // Picking the checkout comes back to the session it last showed.
-        cx.simulate_keystrokes("ctrl-space");
-        assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog));
-        cx.simulate_keystrokes("down enter");
-        assert!(!cx.update(gpui_kit::component::WindowExt::has_active_dialog), "opening closes it");
-        assert_eq!(workspace.read_with(cx, |w, _| w.active.clone()), Some(second), "the session on show stays");
-        let threads = workspace.read_with(cx, |w, _| w.state.project(&project_id).unwrap().threads.len());
-        assert_eq!(threads, 2, "no new thread");
-
-        // Picking the project starts a new thread in it.
-        cx.simulate_keystrokes("ctrl-space");
-        cx.simulate_input("demo");
-        cx.simulate_keystrokes("enter");
-        let threads = workspace.read_with(cx, |w, _| w.state.project(&project_id).unwrap().threads.len());
-        assert_eq!(threads, 3);
     }
 
     #[gpui_kit::test]
@@ -8343,138 +7712,11 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn switching_project_from_switcher_keeps_keybindings_working(cx: &mut TestAppContext) {
-        let (window, workspace, _, _) = open_quiet(cx);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let (first, second) = two_projects(&workspace, cx);
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first));
-
-        // Open the switcher, move down past first project and its checkout to the second project, press Enter.
-        cx.simulate_keystrokes("ctrl-space");
-        cx.update(|window, cx| window.render_frame(cx));
-        // Entries: [project 0, checkout 0, project 1]
-        cx.simulate_keystrokes("down down enter");
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "switched to second project");
-
-        // Let any dialog exit animation and deferred focus timers finish.
-        cx.background_executor.advance_clock(std::time::Duration::from_millis(500));
-        cx.run_until_parked();
-        cx.update(|window, cx| window.render_frame(cx));
-
-        let second_thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
-        let focused = cx.update(|window, cx| second_thread.read(cx).prompt_focus(cx).is_focused(window));
-        assert!(focused, "focus must stay on the new project's prompt after the switcher closes");
-
-        // Keybindings must still work without clicking anywhere.
-        cx.simulate_keystrokes("ctrl-alt-n");
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "ctrl-alt-n works after switching");
-
-        // Also test opening another project's checkout via Enter in the switcher: it comes back
-        // to the session that project last showed.
-        cx.simulate_keystrokes("ctrl-space");
-        cx.update(|window, cx| window.render_frame(cx));
-        // Entries: [project 0, checkout 0, project 1, checkout 1]
-        cx.simulate_keystrokes("down down down enter");
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "switched to second project's checkout");
-        assert_eq!(workspace.read_with(cx, |w, _| w.active_thread().unwrap()), second_thread, "no new thread");
-
-        cx.background_executor.advance_clock(std::time::Duration::from_millis(500));
-        cx.run_until_parked();
-        cx.update(|window, cx| window.render_frame(cx));
-
-        let focused = cx.update(|window, cx| second_thread.read(cx).prompt_focus(cx).is_focused(window));
-        assert!(focused, "focus must stay on the chosen thread's prompt after the switcher closes");
-
-        cx.simulate_keystrokes("ctrl-alt-n");
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "ctrl-alt-n works after thread switch");
-    }
-
-    #[gpui_kit::test]
-    fn the_switcher_lists_active_sessions_by_arrow_and_number_and_closes_from_the_keyboard(cx: &mut TestAppContext) {
-        use gpui_kit::component::WindowExt as _;
-        let (window, workspace, _, _) = open_quiet(cx);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let (first, second) = two_projects(&workspace, cx);
-        let is_open = |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
-        let settle = |cx: &mut VisualTestContext| {
-            cx.background_executor.advance_clock(std::time::Duration::from_millis(500));
-            cx.run_until_parked();
-            cx.update(|window, cx| window.render_frame(cx));
-        };
-        let active = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.active.clone().unwrap());
-        settle(cx);
-        let shown = active(cx);
-        let made =
-            workspace.update(cx, |w, _| [w.state.new_thread(&second).unwrap(), w.state.new_thread(&second).unwrap()]);
-        for id in made.iter().chain([&shown]) {
-            workspace.update_in(cx, |w, window, cx| w.open_thread(id, window, cx));
-            settle(cx);
-        }
-        let ids = workspace.update(cx, |w, cx| {
-            assert!(w.active_sessions(cx).is_empty(), "an idle thread without an agent isn't in use");
-            for id in &made {
-                w.threads[id].update(cx, |t, _| t.status = crate::thread::Status::Running);
-            }
-            w.active_sessions(cx).into_iter().map(|s| s.thread_id).collect::<Vec<_>>()
-        });
-        assert_eq!(ids.len(), 2);
-
-        // Its own shortcut, Ctrl+Enter and Escape close it, opening nothing.
-        let before = active(cx);
-        for close in ["ctrl-space", "ctrl-enter", "escape"] {
-            cx.simulate_keystrokes("ctrl-space");
-            settle(cx);
-            assert!(is_open(cx), "it opens, to be closed with {close}");
-            cx.simulate_keystrokes(close);
-            settle(cx);
-            assert!(!is_open(cx), "{close} closes it");
-            assert_eq!(active(cx), before);
-        }
-
-        // It starts on the first session; Right goes to the next.
-        cx.simulate_keystrokes("ctrl-space right enter");
-        settle(cx);
-        assert_eq!((is_open(cx), active(cx)), (false, ids[1].clone()));
-
-        // Down leaves the row for the list, and Up from the list's top comes back to it.
-        cx.simulate_keystrokes("ctrl-space down up enter");
-        settle(cx);
-        assert_eq!(active(cx), ids[0]);
-        cx.simulate_keystrokes("ctrl-space down enter");
-        settle(cx);
-        assert_eq!(shown_project(&workspace, cx), Some(first));
-
-        // Ctrl shows the numbers while it's held, and picks by them.
-        cx.simulate_keystrokes("ctrl-space");
-        let number = |cx: &mut VisualTestContext| {
-            cx.update(|window, cx| {
-                window.render_frame(cx);
-                window.try_find(SharedString::from("switcher-number-2")).is_some()
-            })
-        };
-        cx.simulate_modifiers_change(gpui_kit::Modifiers::default());
-        assert!(!number(cx));
-        cx.simulate_modifiers_change(gpui_kit::Modifiers::control());
-        assert!(number(cx));
-        cx.simulate_keystrokes("ctrl-2");
-        settle(cx);
-        assert_eq!((is_open(cx), active(cx)), (false, ids[1].clone()));
-        cx.update(|window, cx| {
-            let thread = workspace.read(cx).active_thread().unwrap();
-            assert!(thread.read(cx).prompt_focus(cx).is_focused(window), "the session has the keyboard");
-        });
-    }
-
-    #[gpui_kit::test]
     fn opening_thread_from_history_by_enter_keeps_keybindings_working(cx: &mut TestAppContext) {
         let (window, workspace, _, _) = open_quiet(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         let (first, second) = two_projects(&workspace, cx);
+        list_both(&workspace, &second, cx);
         let first_thread_id = workspace.read_with(cx, |w, _| w.active.clone().unwrap());
         // Five previous sessions plus the current draft push the original into history.
         workspace.update(cx, |w, _| {
@@ -8503,38 +7745,9 @@ mod tests {
         let focused = cx.update(|window, cx| active_thread.read(cx).prompt_focus(cx).is_focused(window));
         assert!(focused, "focus must stay on the chosen thread's prompt after history closes");
 
-        cx.simulate_keystrokes("ctrl-alt-n");
+        cx.simulate_keystrokes("ctrl-alt-j");
         cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "ctrl-alt-n works after history switch");
-    }
-
-    #[gpui_kit::test]
-    fn clicking_project_in_switcher_keeps_keybindings_working(cx: &mut TestAppContext) {
-        let (window, workspace, _, _) = open_quiet(cx);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let (first, second) = two_projects(&workspace, cx);
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first));
-
-        cx.simulate_keystrokes("ctrl-space");
-        cx.update(|window, cx| window.render_frame(cx));
-        cx.update(|window, cx| {
-            window.click(SharedString::from(format!("switcher-{second}")), cx);
-        });
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "switched to second project");
-
-        cx.background_executor.advance_clock(std::time::Duration::from_millis(500));
-        cx.run_until_parked();
-        cx.update(|window, cx| window.render_frame(cx));
-
-        let second_thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
-        let focused = cx.update(|window, cx| second_thread.read(cx).prompt_focus(cx).is_focused(window));
-        assert!(focused, "focus must stay on the new project's prompt after clicking in switcher");
-
-        cx.simulate_keystrokes("ctrl-alt-n");
-        cx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&first), "ctrl-alt-n works after click-switching");
+        assert_eq!(shown_project(&workspace, cx).as_ref(), Some(&second), "ctrl-alt-j works after history switch");
     }
 
     #[gpui_kit::test]

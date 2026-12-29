@@ -95,7 +95,7 @@ impl Workspace {
         self.threads.get(&id)?.read(cx).is_fresh().then_some(id)
     }
 
-    fn open_worktree_dialog(&mut self, project: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_worktree_dialog(&mut self, project: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_hover_overlay(cx);
         let main = self.main_checkout_path(project);
         if !main.join(".git").exists() {
