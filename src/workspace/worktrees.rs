@@ -13,7 +13,6 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
-        menu::{PopupMenu, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
     *,
@@ -56,23 +55,11 @@ impl Workspace {
         project.github_pull_after_merge = main.github_pull_after_merge;
     }
 
-    pub(super) fn worktree_items(&self, menu: PopupMenu, id: &str, workspace: &Entity<Self>) -> PopupMenu {
-        let Some(project) = self.state.project(id) else { return menu };
-        if !project.path.join(".git").exists() {
-            return menu;
-        }
-        let linked = self.main_checkout_path(id) != project.path;
-        let (owner, project_id) = (workspace.clone(), id.to_string());
-        let menu =
-            menu.item(PopupMenuItem::new("New thread in worktree…").on_click(move |_, window, cx| {
-                owner.update(cx, |w, cx| w.open_worktree_dialog(&project_id, window, cx))
-            }));
-        let (owner, project_id) = (workspace.clone(), id.to_string());
-        menu.when(linked, |menu| {
-            menu.item(PopupMenuItem::new("Remove worktree…").on_click(move |_, window, cx| {
-                owner.update(cx, |w, cx| w.open_remove_worktree(&project_id, window, cx))
-            }))
-        })
+    /// Whether a project is a Git checkout, and whether it's a worktree linked to another.
+    pub(super) fn git_checkout(&self, id: &str) -> (bool, bool) {
+        let Some(project) = self.state.project(id) else { return (false, false) };
+        let git = project.path.join(".git").exists();
+        (git, git && self.main_checkout_path(id) != project.path)
     }
 
     pub(super) fn new_worktree_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -177,7 +164,7 @@ impl Workspace {
         }
     }
 
-    fn open_remove_worktree(&mut self, project: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_remove_worktree(&mut self, project: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.close_hover_overlay(cx);
         let Some(path) = self.state.project(project).map(|p| p.path.clone()) else { return };
         let saved = self.commands(project).worktree_remove;
@@ -845,7 +832,8 @@ git worktree remove --force "../Site-${2//\//-}"
             w.open_thread(&thread, window, cx);
         });
         std::fs::write(tree.join("unsaved"), "work").unwrap();
-        press(cx, "ctrl-alt-x");
+        cx.dispatch_action(crate::workspace::RemoveWorktree);
+        press(cx, "");
         press(cx, "alt-enter");
         assert!(tree.exists(), "uncommitted work needs a yes of its own");
         press(cx, "alt-d");
