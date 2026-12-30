@@ -33,7 +33,7 @@ fn source(kind: AgentKind) -> (ImageFormat, &'static [u8]) {
 }
 
 /// `color` as `#rrggbb`, with alpha ignored.
-fn hex(color: Hsla) -> String {
+pub(crate) fn hex(color: Hsla) -> String {
     let rgb = color.to_rgb();
     let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
     format!("#{:02x}{:02x}{:02x}", byte(rgb.r), byte(rgb.g), byte(rgb.b))

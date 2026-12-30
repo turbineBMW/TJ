@@ -10,6 +10,7 @@ mod attention;
 mod box_drawing;
 mod caret;
 mod changes;
+mod clawd;
 mod composer;
 mod council;
 mod delivery;

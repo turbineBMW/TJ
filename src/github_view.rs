@@ -234,6 +234,9 @@ pub struct GitHubView {
     prs_loading: bool,
     loaded_at: Option<Instant>,
     selected: Option<u64>,
+    /// Set after a merge, which goes back to the list: reloading it doesn't open the first pull
+    /// request until one is picked.
+    stay_on_list: bool,
     detail: Option<PrDetail>,
     bodies: FormattedBodies,
     detail_loading: bool,
@@ -358,6 +361,7 @@ impl GitHubView {
             prs_loading: false,
             loaded_at: None,
             selected: None,
+            stay_on_list: false,
             detail: None,
             bodies: FormattedBodies::default(),
             detail_loading: false,
@@ -508,6 +512,19 @@ impl GitHubView {
         self.set_detail(detail);
         self.list_page = false;
         cx.notify();
+    }
+
+    /// As if `number` had just been merged, and the list then read again as `prs`.
+    #[cfg(test)]
+    pub fn pretend_merged(&mut self, number: u64, prs: Vec<PullRequest>, cx: &mut Context<Self>) {
+        self.leave_merged(number, cx);
+        self.show_prs(prs, cx);
+    }
+
+    /// The pull request picked, and whether a narrow tab shows the list.
+    #[cfg(test)]
+    pub fn picked(&self) -> (Option<u64>, bool) {
+        (self.selected, self.list_page)
     }
 
     /// The comment picked on the conversation, and how far down it's scrolled (and can be).
@@ -724,16 +741,7 @@ impl GitHubView {
                 this.prs_loading = false;
                 this.loaded_at = Some(Instant::now());
                 match result {
-                    Ok(prs) => {
-                        this.want_avatars(prs.iter().map(|p| p.author.clone()), cx);
-                        this.prs = prs;
-                        // Open the first one, so the page is never empty when there's something.
-                        if this.selected.is_none_or(|n| !this.prs.iter().any(|p| p.number == n))
-                            && let Some(first) = this.prs.first().map(|p| p.number)
-                        {
-                            this.select(first, cx);
-                        }
-                    }
+                    Ok(prs) => this.show_prs(prs, cx),
                     Err(err) => this.say(false, format!("Couldn't load pull requests: {err:#}")),
                 }
                 cx.notify();
@@ -741,6 +749,19 @@ impl GitHubView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Show the pull requests just read, opening the first when the one picked isn't among them,
+    /// so the page is never empty when there's something. After a merge the list is left alone.
+    fn show_prs(&mut self, prs: Vec<PullRequest>, cx: &mut Context<Self>) {
+        self.want_avatars(prs.iter().map(|p| p.author.clone()), cx);
+        self.prs = prs;
+        if !self.stay_on_list
+            && self.selected.is_none_or(|n| !self.prs.iter().any(|p| p.number == n))
+            && let Some(first) = self.prs.first().map(|p| p.number)
+        {
+            self.select(first, cx);
+        }
     }
 
     fn load_detail(&mut self, number: u64, cx: &mut Context<Self>) {
@@ -1216,20 +1237,43 @@ impl GitHubView {
     }
 
     fn select(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.stay_on_list = false;
         if self.selected != Some(number) {
             self.selected = Some(number);
-            self.mergeable_retries = 0;
-            self.clear_detail();
-            self.drafts.clear();
-            self.compose = None;
-            self.current_file = 0;
-            self.file_pinned = false;
-            self.sticky_file = None;
-            self.diff.update(cx, |d, cx| d.set_files(Vec::new(), cx));
+            self.reset_detail(cx);
         }
         self.load_detail(number, cx);
         if let Some(ix) = self.prs.iter().position(|p| p.number == number) {
             self.list_scroll.scroll_to_item(ix);
+        }
+        cx.notify();
+    }
+
+    /// Drop what's kept for the pull request that was open.
+    fn reset_detail(&mut self, cx: &mut Context<Self>) {
+        self.mergeable_retries = 0;
+        self.clear_detail();
+        self.drafts.clear();
+        self.compose = None;
+        self.current_file = 0;
+        self.file_pinned = false;
+        self.sticky_file = None;
+        self.diff.update(cx, |d, cx| d.set_files(Vec::new(), cx));
+    }
+
+    /// Go back to the list once `number` is merged, unless another pull request was picked
+    /// while it was merging.
+    fn leave_merged(&mut self, number: u64, cx: &mut Context<Self>) {
+        if self.selected != Some(number) {
+            return;
+        }
+        self.selected = None;
+        self.stay_on_list = true;
+        self.detail_loading = false;
+        self.checks_loading = false;
+        self.reset_detail(cx);
+        if self.page == Page::PullRequests {
+            self.list_page = true;
         }
         cx.notify();
     }
@@ -1331,6 +1375,7 @@ impl GitHubView {
             self.list_page = true;
             self.prs.clear();
             self.selected = None;
+            self.stay_on_list = false;
             self.clear_detail();
             self.load_prs(cx);
         }
@@ -1350,6 +1395,7 @@ impl GitHubView {
         cx.emit(GitHubEvent::AccountChosen(login));
         self.prs.clear();
         self.selected = None;
+        self.stay_on_list = false;
         self.clear_detail();
         self.runs.clear();
         self.run_selected = None;
@@ -1652,7 +1698,7 @@ impl GitHubView {
             },
             move |this, (ok, text), cx| {
                 this.say(ok, text);
-                this.load_detail(number, cx);
+                this.leave_merged(number, cx);
                 this.load_prs(cx);
                 this.load_local(cx);
             },

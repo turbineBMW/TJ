@@ -15,6 +15,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
+use crate::agent::AgentKind;
 use crate::store::ThreadMeta;
 use crate::workspace::Workspace;
 
@@ -141,10 +142,15 @@ impl Render for HistoryView {
                             .hover(|el| el.bg(hover))
                             .on_click(move |_, window, cx| open(&workspace, &id, window, cx))
                             .child(
-                                img(crate::agent_icon::icon(meta.agent, fg))
-                                    .size(px(MARK_SIZE))
+                                div().flex_none().w(px(crate::clawd::SIZE)).flex().justify_center().child(
+                                    match meta.agent {
+                                        AgentKind::Claude => img(crate::clawd::icon(crate::clawd::Pose::Idle, 0, fg))
+                                            .size(px(crate::clawd::SIZE)),
+                                        agent => img(crate::agent_icon::icon(agent, fg)).size(px(MARK_SIZE)),
+                                    }
                                     .flex_none()
                                     .object_fit(ObjectFit::Contain),
+                                ),
                             )
                             .child(
                                 div()
