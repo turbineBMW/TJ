@@ -5,8 +5,6 @@
 //! subagents, the project's changed files and the agent's numbers), which the workspace shows at
 //! the right of the window, whichever pane is focused.
 
-use std::path::PathBuf;
-
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, button::Button, button::ButtonVariants as _,
@@ -14,22 +12,17 @@ use gpui_kit::component::{
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use crate::activity::{Kind, State};
-use crate::changes::{ChangeKind, ProjectChanges};
+use crate::changes::ProjectChanges;
 use crate::thread::ThreadView;
 
 /// How wide the status column is: as wide as the sidebar, so the two sides match.
 pub const STATUS_WIDTH: f32 = crate::workspace::SIDEBAR_WIDTH;
 
-/// A changed file's row height, in rems: room for a line of small text and a little air.
-const CHANGE_ROW: f32 = 1.75;
-
 pub enum AgentSlotEvent {
-    /// Open the review, scrolled to this file if given.
-    OpenReview(Option<String>),
+    /// Open the Changes tab.
+    OpenChanges,
     /// Refresh the active thread's account usage now.
     RefreshUsage,
-    Commit,
-    PullRequest,
 }
 
 impl EventEmitter<AgentSlotEvent> for AgentSlot {}
@@ -39,21 +32,19 @@ pub struct AgentSlot {
     /// Last [`ThreadView::status_signature`] seen; skips notifying the workspace on text-only
     /// deltas and transcript scrolls that don't change the status column.
     last_status_sig: u64,
-    project_dir: PathBuf,
     changes: Entity<ProjectChanges>,
     _thread_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl AgentSlot {
-    pub fn new(project_dir: PathBuf, changes: Entity<ProjectChanges>, cx: &mut Context<Self>) -> Self {
+    pub fn new(changes: Entity<ProjectChanges>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&changes, |_, _, cx| cx.notify());
         let usage = cx.observe_global::<crate::usage::Usage>(|_, cx| cx.notify());
         let guard = cx.observe_global::<crate::accounts::AccountGuard>(|_, cx| cx.notify());
         Self {
             thread: None,
             last_status_sig: 0,
-            project_dir,
             changes,
             _thread_subscription: None,
             _subscriptions: vec![observe, usage, guard],
@@ -123,7 +114,7 @@ impl AgentSlot {
                         .min_h_0()
                         .child(self.overview(&view, cx).flex_1().min_h_0().test_support())
                         .children(self.activity_list(&view, cx).map(section))
-                        .children(self.changes_list(&view, cx).map(section)),
+                        .children(self.changes_line(cx).map(section)),
                 )
                 .child(section(self.metrics(&view, cx)).test_support())
                 .into_any_element(),
@@ -494,110 +485,40 @@ impl AgentSlot {
         )
     }
 
-    /// The project's uncommitted changes; a dot marks files this thread edited. A file opens
-    /// the review of just that file; **View all** (with more than one) opens all of them.
-    fn changes_list(&self, view: &Entity<ThreadView>, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let touched = crate::changes::touched_relative(&self.project_dir, &view.read(cx).touched);
+    /// How much is uncommitted in the project, in a line that opens the Changes tab.
+    fn changes_line(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let model = self.changes.read(cx);
         if !model.changes.is_repo || model.changes.files.is_empty() {
             return None;
         }
         let theme = cx.theme();
-        let (muted, accent, hover) = (theme.muted_foreground, theme.primary, theme.list_hover);
-        let (added, deleted, modified) = (theme.success, theme.danger, theme.warning);
-        let mono = theme.mono_font_family.clone();
-        let rows = model.changes.files.iter().enumerate().map(|(ix, file)| {
-            let path = file.path.clone();
-            let (dir, name) = match path.rsplit_once('/') {
-                Some((dir, name)) => (format!("{dir}/"), name.to_string()),
-                None => (String::new(), path.clone()),
-            };
-            let color = match file.kind {
-                ChangeKind::Added => added,
-                ChangeKind::Deleted => deleted,
-                ChangeKind::Modified => modified,
-                ChangeKind::Renamed => accent,
-            };
-            h_flex()
-                .id(SharedString::from(format!("change-{ix}")))
-                .test_support()
-                .gap_2()
-                .px_3()
-                .h(rems(CHANGE_ROW))
-                .flex_none()
-                .cursor_pointer()
-                .hover(|el| el.bg(hover))
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(AgentSlotEvent::OpenReview(Some(path.clone())))))
-                .child(div().w_3().text_xs().font_family(mono.clone()).text_color(color).child(file.kind.letter()))
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_sm()
-                        .child(div().text_color(muted).child(dir))
-                        .child(div().child(name)),
-                )
-                .when(touched.contains(&file.path), |el| el.child(div().size_1p5().rounded_full().bg(accent)))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .text_xs()
-                        .font_family(mono.clone())
-                        .child(div().text_color(added).child(format!("+{}", file.additions)))
-                        .child(div().text_color(deleted).child(format!("−{}", file.deletions))),
-                )
-        });
+        let (muted, hover, added, deleted) = (theme.muted_foreground, theme.list_hover, theme.success, theme.danger);
+        let count = match model.changes.files.len() {
+            1 => "1 file changed".to_string(),
+            n => format!("{n} files changed"),
+        };
+        let tip = crate::keybindings::tooltip("Review, commit and publish", "open_changes", cx);
         Some(
-            v_flex()
-                .id("changes")
-                .max_h(relative(0.36))
-                .child(
-                    h_flex().flex_none().px_3().py_1().gap_2().child(
-                        h_flex()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("Changes · {} files ·", model.changes.files.len()))
-                            .child(div().text_color(added).child(format!("+{}", model.changes.additions())))
-                            .child(div().text_color(deleted).child(format!("−{}", model.changes.deletions()))),
-                    ),
-                )
-                .child(div().id("changes-list").test_support().pb_1().min_h_0().overflow_y_scroll().children(rows))
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .px_2()
-                        .pb_1()
-                        .gap_1()
-                        .when(model.changes.files.len() > 1, |bar| {
-                            bar.child(
-                                Button::new("review-changes")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("View all")
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentSlotEvent::OpenReview(None)))),
-                            )
-                        })
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("commit-changes")
-                                .xsmall()
-                                .ghost()
-                                .label("Commit…")
-                                .tooltip(crate::keybindings::tooltip("Select files to commit", "commit_changes", cx))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentSlotEvent::Commit))),
-                        )
-                        .child(
-                            Button::new("create-pr")
-                                .xsmall()
-                                .ghost()
-                                .label("Create PR…")
-                                .tooltip(crate::keybindings::tooltip("Publish committed changes", "create_pr", cx))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentSlotEvent::PullRequest))),
-                        ),
-                ),
+            div().id("changes").flex_none().child(
+                h_flex()
+                    .id("open-changes")
+                    .test_support()
+                    .flex_none()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|el| el.bg(hover))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AgentSlotEvent::OpenChanges)))
+                    .child(div().flex_1().child(count))
+                    .child(div().text_xs().text_color(added).child(format!("+{}", model.changes.additions())))
+                    .child(div().text_xs().text_color(deleted).child(format!("−{}", model.changes.deletions())))
+                    .child(Icon::new(gpui_kit::assets::IconName::ChevronRight).xsmall().text_color(muted)),
+            ),
         )
     }
 }
@@ -648,9 +569,8 @@ mod tests {
         use std::rc::Rc;
 
         cx.update(gpui_kit::init);
-        let dir = PathBuf::from("/tmp");
-        let changes = cx.new(|cx| crate::changes::ProjectChanges::new(dir.clone(), cx));
-        let slot = cx.new(|cx| super::AgentSlot::new(dir.clone(), changes, cx));
+        let changes = cx.new(|cx| crate::changes::ProjectChanges::new(PathBuf::from("/tmp"), cx));
+        let slot = cx.new(|cx| super::AgentSlot::new(changes, cx));
         let thread = cx
             .add_window(|window, cx| {
                 crate::thread::ThreadView::new(crate::thread::Backend::Scripted(Vec::new()), window, cx)

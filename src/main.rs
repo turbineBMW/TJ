@@ -90,7 +90,7 @@ struct Args {
     type_text: Option<String>,
     /// Open this project folder (added if new).
     project: Option<PathBuf>,
-    /// Open the review of the project's changes.
+    /// Open the project's Changes tab on its Review step.
     review: bool,
     /// Open the project's GitHub tab.
     github: bool,

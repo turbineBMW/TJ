@@ -37,15 +37,16 @@ use crate::thread::{
 };
 use gpui_kit::assets::IconName;
 
+pub mod changes_view;
 pub(crate) mod council_view;
 mod ecosystems;
 mod places;
-mod publish;
+mod project_commands;
 mod rewind;
 pub(crate) mod sidebar;
 mod watching;
 mod worktrees;
-use publish::Page as ProjectPage;
+use changes_view::{ChangesEvent, ChangesView, Step};
 
 /// How wide the sidebar is. The status column on the other side matches it.
 pub const SIDEBAR_WIDTH: f32 = 302.0;
@@ -115,6 +116,7 @@ gpui_kit::actions!(
         ProjectCommands,
         RunProject,
         CheckProject,
+        OpenChanges,
         CommitChanges,
         CreatePullRequest,
         OpenNotes,
@@ -310,6 +312,8 @@ pub struct Workspace {
     agents: HashMap<String, Entity<AgentSlot>>,
     /// Per project: the review of its changes, shown in a tab.
     reviews: HashMap<String, Entity<ReviewView>>,
+    /// Each project's Changes tab.
+    change_views: HashMap<String, Entity<ChangesView>>,
     /// Per project: its GitHub page, shown in a tab.
     githubs: HashMap<String, Entity<GitHubView>>,
     /// Every project's notes, kept in step with their files.
@@ -494,6 +498,7 @@ impl Workspace {
             panes: HashMap::new(),
             agents: HashMap::new(),
             reviews: HashMap::new(),
+            change_views: HashMap::new(),
             githubs: HashMap::new(),
             notes,
             notes_views: HashMap::new(),
@@ -626,7 +631,7 @@ impl Workspace {
             }
         }
         if launch.review {
-            this.open_review(None, window, cx);
+            this.open_changes(Some(Step::Review), window, cx);
         }
         if launch.github {
             this.open_github(window, cx);
@@ -1831,6 +1836,7 @@ impl Workspace {
         self.panes.remove(project_id);
         self.agents.remove(project_id);
         self.reviews.remove(project_id);
+        self.change_views.remove(project_id);
         self.githubs.remove(project_id);
         // Its notes stay on disk, for the notes tab's cleanup page or adding the folder again.
         self.notes_views.remove(project_id);
@@ -3271,6 +3277,7 @@ impl Workspace {
     }
 
     /// The active project's changes, created (and first read) on demand.
+    #[cfg(test)]
     fn project_changes(&mut self, cx: &mut Context<Self>) -> Option<Entity<ProjectChanges>> {
         let project = self.active_project()?.clone();
         if let Some(changes) = self.changes.get(&project.id) {
@@ -3296,24 +3303,30 @@ impl Workspace {
             .map_or(Summarizer::Off, Summarizer::Model)
     }
 
-    /// Show the review tab with summaries being written: just `path`, if given, or every file.
-    fn open_review(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(changes) = self.project_changes(cx) else { return };
-        let account = self.review_account(cx);
-        let summarizer = self.review_summarizer(account.0, account.1.clone(), cx);
-        let requests = self.active_thread().map(|t| t.read(cx).recent_requests(3)).unwrap_or_default();
-        changes.update(cx, |c, cx| {
-            c.review_account = account;
-            // Focus first, so turning summaries on doesn't start on every file.
-            c.set_focus(path, cx);
-            c.set_auto_summarize(Some((summarizer, requests)), cx);
-            c.refresh(cx);
-        });
-        let Some(project_id) = self.active_project().map(|p| p.id.clone()) else { return };
-        if let Some(panes) = self.project_panes(&project_id, None, window, cx) {
-            panes.update(cx, |p, cx| p.show_review(window, cx));
+    /// Show the project's Changes tab, on `step` or on the one its branch has reached.
+    fn open_changes(&mut self, step: Option<Step>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_id) = self.active_project_id() else { return };
+        let Some(panes) = self.project_panes(&project_id, None, window, cx) else { return };
+        if let Some(changes) = self.changes.get(&project_id) {
+            changes.update(cx, |c, cx| {
+                c.set_focus(None, cx);
+                c.refresh(cx);
+            });
         }
+        if let Some(view) = self.change_views.get(&project_id) {
+            view.update(cx, |v, cx| v.open(step, window, cx));
+        }
+        panes.update(cx, |p, cx| p.show_changes(window, cx));
         cx.notify();
+    }
+
+    /// Have summaries written for the files the Changes tab shows, until it closes.
+    fn summarize_changes(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        let Some(changes) = self.changes.get(project_id).cloned() else { return };
+        let (agent, dir) = self.review_account(cx);
+        let summarizer = self.review_summarizer(agent, dir, cx);
+        let requests = self.active_thread().map(|t| t.read(cx).recent_requests(3)).unwrap_or_default();
+        changes.update(cx, |c, cx| c.set_auto_summarize(Some((summarizer, requests)), cx));
     }
 
     /// A pull request's file in the review modal: its diff and summary, with Previous and Next
@@ -3421,6 +3434,19 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Keep only the Changes tab on screen in a focused window reading git and GitHub.
+    fn sync_changes_reading(&self, cx: &mut App) {
+        let shown = self
+            .active_project_id()
+            .filter(|id| self.window_active && self.panes.get(id).is_some_and(|panes| panes.read(cx).shows_changes()));
+        for (id, view) in &self.change_views {
+            let visible = shown.as_ref() == Some(id);
+            if view.read(cx).is_visible() != visible {
+                view.update(cx, |v, cx| v.set_visible(visible, cx));
+            }
+        }
+    }
+
     /// Keep only the GitHub tab currently on screen in a focused window polling git and GitHub.
     fn sync_github_polling(&self, cx: &mut App) {
         let shown = self
@@ -3432,6 +3458,7 @@ impl Workspace {
             })
             .flatten();
         self.sync_ecosystem_polling(cx);
+        self.sync_changes_reading(cx);
         for (id, github) in &self.githubs {
             let visible = shown.as_deref() == Some(id.as_str());
             if github.read(cx).is_visible() != visible {
@@ -3587,6 +3614,35 @@ impl Workspace {
         });
     }
 
+    /// Something asked for in one of the project's GitHub views.
+    fn on_github(
+        &mut self,
+        project_id: &str,
+        root: &Path,
+        event: &GitHubEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            GitHubEvent::ExpandFile(file) => {
+                return self.open_pr_file(project_id, root.to_path_buf(), file.clone(), window, cx);
+            }
+            GitHubEvent::SendToThread { icon, label, text } => {
+                return self.quote_to_agent(project_id, *icon, label.clone(), text.clone(), window, cx);
+            }
+            _ => {}
+        }
+        if let Some(project) = self.state.project_mut(project_id) {
+            match event {
+                GitHubEvent::AccountChosen(login) => project.github_account = login.clone(),
+                GitHubEvent::MergeMethodChosen(method) => project.github_merge_method = Some(*method),
+                GitHubEvent::PullAfterMergeChosen(on) => project.github_pull_after_merge = *on,
+                _ => {}
+            }
+        }
+        self.save();
+    }
+
     /// A project's panes, restored from its saved layout on first use. `start` is the thread
     /// to show in the agent tab.
     fn project_panes(
@@ -3645,6 +3701,7 @@ impl Workspace {
             PrsEvent::OpenThread { thread, prompt } => this.open_thread_at(thread, *prompt, window, cx),
         }));
         self.prs_views.insert(project.id.clone(), prs.clone());
+        let (prs_for_changes, workspace_for_changes) = (prs.clone(), cx.entity().downgrade());
         let github = cx.new(|cx| {
             GitHubView::new(
                 project.path.clone(),
@@ -3656,36 +3713,50 @@ impl Workspace {
                 cx,
             )
         });
-        let github_project = project.id.clone();
-        let github_root = project.path.clone();
-        self._subscriptions.push(cx.subscribe_in(&github, window, move |this, _, event: &GitHubEvent, window, cx| {
-            match event {
-                GitHubEvent::AccountChosen(login) => {
-                    if let Some(project) = this.state.project_mut(&github_project) {
-                        project.github_account = login.clone();
-                    }
-                    this.save();
+        // The Changes tab's own, which shows the checked-out branch's pull request alone.
+        let branch_pr = cx.new(|cx| {
+            GitHubView::new(
+                project.path.clone(),
+                prs_for_changes,
+                project.github_account.clone(),
+                project.github_merge_method,
+                project.github_pull_after_merge,
+                window,
+                cx,
+            )
+            .for_branch()
+        });
+        for (view, other) in [(&github, &branch_pr), (&branch_pr, &github)] {
+            let (id, root, other) = (project.id.clone(), project.path.clone(), other.downgrade());
+            self._subscriptions.push(cx.subscribe_in(view, window, move |this, _, event: &GitHubEvent, window, cx| {
+                let _ = other.update(cx, |other, cx| other.follow(event, cx));
+                this.on_github(&id, &root, event, window, cx);
+            }));
+        }
+        let shipping = cx.new(|cx| {
+            ChangesView::new(
+                workspace_for_changes,
+                project.id.clone(),
+                project.path.clone(),
+                review.clone(),
+                branch_pr,
+                window,
+                cx,
+            )
+        });
+        let shipping_project = project.id.clone();
+        self._subscriptions.push(cx.subscribe_in(
+            &shipping,
+            window,
+            move |this, _, event: &ChangesEvent, window, cx| match event {
+                ChangesEvent::Summarize => this.summarize_changes(&shipping_project, cx),
+                ChangesEvent::Shipped => this.refresh_menus(cx),
+                ChangesEvent::SendToThread { icon, label, text } => {
+                    this.quote_to_agent(&shipping_project, *icon, label.clone(), text.clone(), window, cx)
                 }
-                GitHubEvent::MergeMethodChosen(method) => {
-                    if let Some(project) = this.state.project_mut(&github_project) {
-                        project.github_merge_method = Some(*method);
-                    }
-                    this.save();
-                }
-                GitHubEvent::PullAfterMergeChosen(on) => {
-                    if let Some(project) = this.state.project_mut(&github_project) {
-                        project.github_pull_after_merge = *on;
-                    }
-                    this.save();
-                }
-                GitHubEvent::ExpandFile(file) => {
-                    this.open_pr_file(&github_project, github_root.clone(), file.clone(), window, cx)
-                }
-                GitHubEvent::SendToThread { icon, label, text } => {
-                    this.quote_to_agent(&github_project, *icon, label.clone(), text.clone(), window, cx)
-                }
-            }
-        }));
+            },
+        ));
+        self.change_views.insert(project.id.clone(), shipping.clone());
         self.githubs.insert(project.id.clone(), github.clone());
         let workspace = cx.entity().downgrade();
         let store = self.notes.clone();
@@ -3700,12 +3771,10 @@ impl Workspace {
             }
         }));
         self.notes_views.insert(project.id.clone(), notes.clone());
-        let agent = cx.new(|cx| AgentSlot::new(project.path.clone(), changes.clone(), cx));
+        let agent = cx.new(|cx| AgentSlot::new(changes.clone(), cx));
         self._subscriptions.push(cx.subscribe_in(&agent, window, |this, _, event: &AgentSlotEvent, window, cx| {
             match event {
-                AgentSlotEvent::OpenReview(path) => this.open_review(path.clone(), window, cx),
-                AgentSlotEvent::Commit => this.project_dialog(ProjectPage::Commit, window, cx),
-                AgentSlotEvent::PullRequest => this.project_dialog(ProjectPage::PullRequest, window, cx),
+                AgentSlotEvent::OpenChanges => this.open_changes(None, window, cx),
                 AgentSlotEvent::RefreshUsage => this.refresh_active_usage(true, cx),
             }
         }));
@@ -3719,7 +3788,7 @@ impl Workspace {
                 project.path.clone(),
                 area.as_ref(),
                 agent,
-                review,
+                shipping,
                 github,
                 notes,
                 ecosystem,
@@ -3749,7 +3818,7 @@ impl Workspace {
                     this.save();
                     cx.notify();
                 }
-                PaneEvent::ReviewClosed => {
+                PaneEvent::ChangesClosed => {
                     if let Some(changes) = this.changes.get(&id).cloned() {
                         changes.update(cx, |c, cx| c.set_auto_summarize(None, cx));
                     }
@@ -4780,7 +4849,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenSwitcher, window, cx| this.open_switcher(None, window, cx)))
             .on_action(cx.listener(|this, _: &SearchThreads, window, cx| this.open_search(window, cx)))
             .on_action(cx.listener(|this, _: &ProjectCommands, window, cx| {
-                this.project_dialog(ProjectPage::Commands, window, cx)
+                if let Some(id) = this.active_project_id() {
+                    this.edit_commands(&id, window, cx);
+                }
             }))
             .on_action(
                 cx.listener(|this, _: &RunProject, window, cx| this.project_job(crate::delivery::Job::Run, window, cx)),
@@ -4788,11 +4859,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CheckProject, window, cx| {
                 this.project_job(crate::delivery::Job::Checks, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenChanges, window, cx| this.open_changes(None, window, cx)))
             .on_action(
-                cx.listener(|this, _: &CommitChanges, window, cx| this.project_dialog(ProjectPage::Commit, window, cx)),
+                cx.listener(|this, _: &CommitChanges, window, cx| this.open_changes(Some(Step::Commit), window, cx)),
             )
             .on_action(cx.listener(|this, _: &CreatePullRequest, window, cx| {
-                this.project_dialog(ProjectPage::PullRequest, window, cx)
+                this.open_changes(Some(Step::PullRequest), window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenGitHub, window, cx| this.open_github(window, cx)))
             .on_action(cx.listener(|this, _: &OpenUsage, window, cx| this.open_usage(window, cx)))
@@ -4905,8 +4977,8 @@ fn account_dirs(accounts: &Accounts, home: &std::path::Path, enabled: bool) -> c
 #[cfg(test)]
 mod tests {
     use super::{
-        DIRTY_CHECK, DIRTY_CHECK_POWER_SAVER, DIRTY_NUDGE_COOLDOWN, GitWatch, Launch, Workspace, dirty_nudge_wait,
-        dirty_wait, git_watch_dirs,
+        DIRTY_CHECK, DIRTY_CHECK_POWER_SAVER, DIRTY_NUDGE_COOLDOWN, GitWatch, Launch, Step, Workspace,
+        dirty_nudge_wait, dirty_wait, git_watch_dirs,
     };
     use crate::store::{Paths, State, new_id};
     use gpui_kit::test::TestWindowExt as _;
@@ -6584,95 +6656,139 @@ mod tests {
         cx.update(|window, cx| window.render_frame(cx));
     }
 
-    #[gpui_kit::test]
-    fn clicking_a_changed_file_opens_its_review_and_view_all_shows_every_file(cx: &mut TestAppContext) {
-        let (window, workspace, _, project) = open(cx);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let run = |args: &[&str]| {
-            assert!(
-                std::process::Command::new("git").arg("-C").arg(&project).args(args).output().unwrap().status.success()
-            )
+    /// Turn `dir` into a repository on `main` with one commit, and get a way to run git there.
+    pub(super) fn test_repo(dir: &std::path::Path) -> impl Fn(&[&str]) -> String + use<> {
+        let dir = dir.to_path_buf();
+        let git = move |args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
         };
-        run(&["init", "-q"]);
-        std::fs::write(project.join("notes.md"), "a new file\n").unwrap();
-        std::fs::write(project.join("todo.md"), "another\n").unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&["config", key, value]);
+        }
+        git
+    }
 
-        // Changes are read in the background; wait for them to arrive.
-        let changes = workspace.update(cx, |w, cx| w.project_changes(cx).unwrap());
-        cx.run_until_parked();
-        for _ in 0..200 {
-            if changes.read_with(cx, |c, _| c.changes.files.len() == 2) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+    /// Render, and let what that started finish.
+    pub(super) fn settle(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.update(|window, cx| window.render_frame(cx));
             cx.run_until_parked();
         }
-        assert_eq!(changes.read_with(cx, |c, _| c.changes.files[0].path.clone()), "notes.md");
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_changes_line_opens_the_tab_where_files_are_shown_one_at_a_time(cx: &mut TestAppContext) {
+        let (window, workspace, _, project) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let _git = test_repo(&project);
+        std::fs::write(project.join("notes.md"), "a new file\n").unwrap();
+        std::fs::write(project.join("todo.md"), "another\n").unwrap();
+        let changes = workspace.update(cx, |w, cx| w.project_changes(cx).unwrap());
+        changes.update(cx, |c, cx| c.refresh(cx));
+        settle(cx);
+        assert_eq!(changes.read_with(cx, |c, _| c.changes.files.len()), 2);
         let shown = |cx: &mut VisualTestContext| {
-            changes.read_with(cx, |c, cx| (c.focus.clone(), c.shown().count(), c.diff.read(cx).files().len()))
+            changes.read_with(cx, |c, cx| (c.focus.clone(), c.diff.read(cx).files().len()))
         };
 
-        // The status column (and its file list) shows even while the thread is on its intro.
-        // A file opens the review of just that file.
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            window.click(SharedString::from("change-0"), cx);
-        });
+        // The status column has a line for them all; it opens the tab on every file's diff.
+        cx.update(|window, cx| window.click(SharedString::from("open-changes"), cx));
+        settle(cx);
         let panes = workspace.read_with(cx, |w, _| w.panes.values().next().cloned().unwrap());
-        assert!(panes.read_with(cx, |p, _| p.review_is_showing()), "the review opens as a tab");
-        assert_eq!(shown(cx), (Some("notes.md".into()), 1, 1));
+        assert!(panes.read_with(cx, |p, _| p.changes_are_showing()), "opens as a tab");
+        let view = workspace.read_with(cx, |w, _| w.change_views.values().next().cloned().unwrap());
+        assert_eq!(view.read_with(cx, |v, cx| (v.step(), v.title(cx))), (Step::Review, "Changes · 2".into()));
+        assert_eq!(shown(cx), (None, 2));
 
-        // View all shows (and summarizes) every file.
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            window.click(SharedString::from("review-changes"), cx);
-        });
-        assert_eq!(shown(cx), (None, 2, 2));
+        // A file in the list, by mouse or key, shows that one; All files brings them all back.
+        cx.update(|window, cx| window.click(SharedString::from("change-1"), cx));
+        assert_eq!(shown(cx), (Some("todo.md".into()), 1));
+        cx.simulate_keystrokes("alt-up");
+        assert_eq!(shown(cx), (Some("notes.md".into()), 1));
+        cx.simulate_keystrokes("alt-up alt-up");
+        assert_eq!(shown(cx), (None, 2));
 
         // Ctrl+W closes it like any tab, and the conversation shows again.
         cx.update(|window, cx| {
             window.render_frame(cx);
             window.press("ctrl-w", cx);
         });
-        assert!(!panes.read_with(cx, |p, _| p.review_is_showing()));
+        assert!(!panes.read_with(cx, |p, _| p.changes_are_showing()));
         assert!(panes.read_with(cx, |p, cx| p.active_thread_id(cx).is_some()));
     }
 
     #[gpui_kit::test]
-    fn the_changed_files_list_adapts_to_the_remaining_height(cx: &mut TestAppContext) {
-        let (window, workspace, _, project) = open(cx);
+    fn the_changes_tab_opens_on_the_step_the_branch_has_reached(cx: &mut TestAppContext) {
+        use crate::github::{Check, ChecksState, PrState};
+        let (window, workspace, _, project) = open_quiet(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
-        assert!(
-            std::process::Command::new("git").arg("-C").arg(&project).args(["init", "-q"]).status().unwrap().success()
-        );
-        for ix in 0..30 {
-            std::fs::write(project.join(format!("file-{ix:02}.md")), "new\n").unwrap();
-        }
-        let changes = workspace.update(cx, |w, cx| w.project_changes(cx).unwrap());
-        cx.run_until_parked();
-        for _ in 0..200 {
-            if changes.read_with(cx, |c, _| c.changes.files.len() == 30) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            cx.run_until_parked();
-        }
-        assert_eq!(changes.read_with(cx, |c, _| c.changes.files.len()), 30);
-        let bounds_of = |cx: &mut VisualTestContext, id: &'static str| {
-            cx.update(|window, cx| {
-                window.render_frame(cx);
-                window.try_find(SharedString::from(id)).map(|el| el.bounds())
-            })
+        let git = test_repo(&project);
+        std::fs::write(project.join("a"), "one").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "First"]);
+        // What the remote's default branch is known to be at.
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        git(&["switch", "-qc", "feature"]);
+        settle(cx);
+        let reopened = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |w, window, cx| w.open_changes(None, window, cx));
+            settle(cx);
+            workspace.read_with(cx, |w, cx| w.change_views.values().next().unwrap().read(cx).step())
         };
-        cx.simulate_resize(size(px(1400.), px(640.)));
-        let row = bounds_of(cx, "change-0").unwrap().size.height;
-        let small = bounds_of(cx, "changes-list").unwrap().size.height;
-        assert!(small >= row * 2. && small < row * 8., "short list {small:?}, row {row:?}");
-        assert!(bounds_of(cx, "overview").unwrap().size.height > small);
-        cx.simulate_resize(size(px(1400.), px(1440.)));
-        let tall = bounds_of(cx, "changes-list").unwrap();
-        assert!(tall.size.height > row * 10., "tall list {tall:?}, row {row:?}");
-        assert!(bounds_of(cx, "change-29").unwrap().origin.y > tall.bottom());
+        assert_eq!(reopened(cx), Step::Review, "nothing yet");
+        std::fs::write(project.join("a"), "two").unwrap();
+        assert_eq!(reopened(cx), Step::Review, "files to look at");
+        git(&["commit", "-qam", "Second"]);
+        assert_eq!(reopened(cx), Step::PullRequest, "a commit to publish");
+
+        let view = workspace.read_with(cx, |w, _| w.change_views.values().next().cloned().unwrap());
+        let github = view.read_with(cx, |v, _| v.github().clone());
+        let sha = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let with_pr = |state: PrState, checks: ChecksState, sha: &str, cx: &mut VisualTestContext| {
+            let mut detail = crate::github::parse_detail(
+                &serde_json::json!({ "number": 7, "title": "Second", "headRefName": "feature", "baseRefName": "main" }),
+                &serde_json::json!([]),
+                String::new(),
+            );
+            detail.head_sha = sha.into();
+            detail.pr.state = state;
+            detail.pr.checks = vec![Check { name: "test".into(), state: checks, status: String::new(), url: None }];
+            github.update(cx, |g, cx| g.pretend_branch_pr("feature", Some(detail), cx));
+            settle(cx);
+            reopened(cx)
+        };
+        assert_eq!(with_pr(PrState::Open, ChecksState::Pending, &sha, cx), Step::Checks);
+        assert_eq!(with_pr(PrState::Open, ChecksState::Failing, &sha, cx), Step::Checks);
+        assert_eq!(with_pr(PrState::Open, ChecksState::Passing, &sha, cx), Step::Merge);
+        assert_eq!(with_pr(PrState::Draft, ChecksState::Passing, &sha, cx), Step::PullRequest);
+        assert_eq!(with_pr(PrState::Merged, ChecksState::Passing, &sha, cx), Step::Merge);
+        let before = git(&["rev-parse", "HEAD~1"]).trim().to_string();
+        assert_eq!(with_pr(PrState::Open, ChecksState::Passing, &before, cx), Step::PullRequest, "a commit to push");
+
+        // Keys move between the steps, and the main button goes on from Checks, never to a merge.
+        with_pr(PrState::Open, ChecksState::Failing, &sha, cx);
+        cx.simulate_keystrokes("alt-left");
+        assert_eq!(view.read_with(cx, |v, _| v.step()), Step::PullRequest);
+        cx.simulate_keystrokes("alt-right alt-enter");
+        assert_eq!(view.read_with(cx, |v, _| v.step()), Step::Merge);
+
+        // The failing check goes to the agent from its step.
+        cx.simulate_keystrokes("alt-left alt-a");
+        settle(cx);
+        let thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        let (labels, texts) = thread.read_with(cx, |t, _| t.quote_parts());
+        assert_eq!(labels, ["Failed check · test"]);
+        assert!(texts[0].contains("pull request #7"), "{}", texts[0]);
     }
 
     #[gpui_kit::test]
@@ -6693,7 +6809,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             cx.run_until_parked();
         }
-        workspace.update_in(cx, |w, window, cx| w.open_review(None, window, cx));
+        workspace.update_in(cx, |w, window, cx| w.open_changes(Some(Step::Review), window, cx));
         cx.update(|window, cx| window.render_frame(cx));
         let review = workspace.read_with(cx, |w, _| w.reviews.values().next().cloned().unwrap());
 
@@ -7369,36 +7485,38 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn commit_dialog_commits_selected_paths_from_the_keyboard(cx: &mut TestAppContext) {
-        use std::process::Command;
-        let (window, _, _, project) = open_quiet(cx);
-        let git = |args: &[&str]| {
-            let out = Command::new("git").current_dir(&project).args(args).output().unwrap();
-            assert!(out.status.success(), "{:?}", out.stderr);
-            String::from_utf8(out.stdout).unwrap()
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.name", "Test"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["config", "commit.gpgsign", "false"]);
-        git(&["config", "core.hooksPath", "/dev/null"]);
+    fn the_changes_tab_commits_ticked_files_from_the_keyboard(cx: &mut TestAppContext) {
+        let (window, workspace, _, project) = open_quiet(cx);
+        let git = test_repo(&project);
         std::fs::write(project.join("a"), "selected").unwrap();
         std::fs::write(project.join("b"), "excluded").unwrap();
         let cx = &mut VisualTestContext::from_window(window, cx);
-        cx.update(|window, cx| window.render_frame(cx));
+        settle(cx);
         cx.simulate_keystrokes("ctrl-alt-c");
-        cx.run_until_parked();
-        cx.update(|window, cx| window.render_frame(cx));
-        cx.simulate_keystrokes("alt-space alt-1");
-        cx.simulate_input("feature");
-        cx.simulate_keystrokes("alt-3");
+        settle(cx);
+        // New files start unticked, so there's nothing to commit yet.
         cx.simulate_input("Add selected file");
         cx.simulate_keystrokes("alt-enter");
-        cx.run_until_parked();
-        cx.update(|window, cx| window.render_frame(cx));
+        settle(cx);
+        assert_eq!(git(&["ls-files"]).trim(), "");
+        cx.simulate_keystrokes("alt-down alt-space alt-1");
+        cx.simulate_input("feature");
+        // A file that turns up while the message is written stays out, tracked or not.
+        std::fs::write(project.join("c"), "late").unwrap();
+        git(&["add", "c"]);
+        cx.simulate_keystrokes("alt-r");
+        settle(cx);
+        cx.simulate_keystrokes("alt-enter");
+        settle(cx);
         assert_eq!(git(&["branch", "--show-current"]).trim(), "feature");
-        assert_eq!(git(&["ls-files"]).trim(), "a");
+        assert_eq!(git(&["ls-tree", "--name-only", "HEAD"]).trim(), "a");
         assert_eq!(git(&["log", "-1", "--format=%s"]).trim(), "Add selected file");
+        // The next commit starts afresh.
+        let view = workspace.read_with(cx, |w, _| w.change_views.values().next().cloned().unwrap());
+        cx.simulate_keystrokes("alt-enter");
+        settle(cx);
+        assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
+        assert_eq!(view.read_with(cx, |v, _| v.step()), Step::Commit, "no GitHub remote to publish to");
     }
 
     #[gpui_kit::test]

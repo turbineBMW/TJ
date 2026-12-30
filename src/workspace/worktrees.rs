@@ -489,7 +489,7 @@ impl NewWorktreeView {
     fn edit_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.owner.update(cx, |w, cx| {
             window.close_dialog(cx);
-            w.open_project_dialog(&self.project, super::ProjectPage::Commands, window, cx);
+            w.edit_commands(&self.project, window, cx);
         });
     }
 
@@ -894,13 +894,13 @@ git worktree remove --force "../Site-${2//\//-}"
         let (mut cx, workspace, _, _) = open_repo(cx);
         let cx = &mut cx;
         let main = workspace.read_with(cx, |w, _| w.active_project_id().unwrap());
-        workspace.update(cx, |w, _| {
+        workspace.update(cx, |w, cx| {
             let commands = crate::delivery::Commands {
                 run: "make run".into(),
                 worktree_create: Some("make tree-{name}".into()),
                 ..Default::default()
             };
-            w.save_project_commands(&main, commands);
+            w.save_project_commands(&main, commands, cx);
         });
         workspace.update(cx, |w, _| {
             w.state.commands.get_mut(&main).unwrap().worktree_create = Some(String::new());
@@ -908,14 +908,14 @@ git worktree remove --force "../Site-${2//\//-}"
         press(cx, "ctrl-alt-w");
         cx.simulate_input("side");
         press(cx, "enter");
-        workspace.update(cx, |w, _| {
+        workspace.update(cx, |w, cx| {
             let side = w.active_project_id().unwrap();
             assert_ne!(side, main);
             let mut commands = w.commands(&side);
             assert_eq!(commands.run, "make run");
             commands.run = "make side".into();
             commands.worktree_create = Some("other {branch}".into());
-            w.save_project_commands(&side, commands);
+            w.save_project_commands(&side, commands, cx);
             assert_eq!(w.commands(&main).run, "make run");
             assert_eq!(w.commands(&main).worktree_create.as_deref(), Some("other {branch}"));
         });

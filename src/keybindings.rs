@@ -119,6 +119,14 @@ pub static COMMANDS: &[Command] = &[
     command!("project_commands", "Edit project commands", Projects, WS, ["ctrl-alt-u"], workspace::ProjectCommands),
     command!("run_project", "Run project", Projects, WS, ["ctrl-alt-r"], workspace::RunProject),
     command!("check_project", "Run project checks", Projects, WS, ["ctrl-alt-b"], workspace::CheckProject),
+    command!(
+        "open_changes",
+        "Open the project's changes, on the step its branch has reached",
+        Projects,
+        WS,
+        ["ctrl-shift-r"],
+        workspace::OpenChanges
+    ),
     command!("commit_changes", "Commit selected changes", Projects, WS, ["ctrl-alt-c"], workspace::CommitChanges),
     command!("create_pr", "Create pull request", Projects, WS, ["ctrl-alt-g"], workspace::CreatePullRequest),
     command!("open_notes", "Open the project's notes", Projects, WS, ["ctrl-shift-n"], workspace::OpenNotes),

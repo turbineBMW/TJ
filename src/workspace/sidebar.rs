@@ -24,7 +24,8 @@ use gpui_kit::{
     *,
 };
 
-use super::{Checkout, ProjectPage, RenameTarget, Workspace};
+use super::changes_view::Step;
+use super::{Checkout, RenameTarget, Workspace};
 use crate::agent::AgentKind;
 use crate::attention::AttentionKind;
 use crate::clawd::Pose;
@@ -698,14 +699,12 @@ impl Workspace {
             .item(item("Notes", id, |w, id, window, cx| w.open_project_notes(id, window, cx)))
             .separator()
             .item(item("Rename", &main, |w, id, window, cx| w.start_rename_project(id, window, cx)))
-            .item(item("Project commands…", id, |w, id, window, cx| {
-                w.open_project_dialog(id, ProjectPage::Commands, window, cx)
-            }));
+            .item(item("Project commands…", id, |w, id, window, cx| w.edit_commands(id, window, cx)));
         let menu = workspace.read(cx).worktree_items(menu, id, workspace);
         let menu = workspace.read(cx).ecosystem_items(menu, id, workspace);
         let menu = menu.item(item("Create PR…", id, |w, id, window, cx| {
             w.focus_project_agent(id, window, cx);
-            w.open_project_dialog(id, ProjectPage::PullRequest, window, cx);
+            w.open_changes(Some(Step::PullRequest), window, cx);
         }));
         images
             .add_to(menu)

@@ -127,6 +127,38 @@ impl Head {
     }
 }
 
+/// How far the checked-out branch has got, besides its uncommitted files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reach {
+    pub head: Option<Head>,
+    /// The remote's default branch ("origin/main"), when it's known.
+    pub base: Option<String>,
+    /// Commits the default branch doesn't have.
+    pub ahead: usize,
+    /// Commits the branch's pull request doesn't have.
+    pub unpushed: usize,
+}
+
+impl Reach {
+    /// Blocking. `pushed` is the commit the branch's pull request is at.
+    pub fn read(root: &Path, pushed: Option<&str>) -> Self {
+        let Ok(head) = Head::read(root) else { return Self::default() };
+        let count = |from: &str| {
+            git(root, &["rev-list", "--count", &format!("{from}..HEAD"), "--"])
+                .ok()
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        let base = crate::changes::default_base(root).ok().filter(|b| !b.is_empty() && !head.sha.is_empty());
+        Self {
+            ahead: base.as_deref().map_or(0, count),
+            unpushed: pushed.filter(|sha| !sha.is_empty()).map_or(0, count),
+            base: base.map(|b| crate::changes::branch_name(&b).to_owned()),
+            head: Some(head),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub status: String,

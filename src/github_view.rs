@@ -165,6 +165,37 @@ enum Section {
     Commits,
 }
 
+/// The part of the checked-out branch's pull request that a step of the Changes tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchPart {
+    /// Its conversation, files and commits.
+    PullRequest,
+    Checks,
+    Merge,
+}
+
+/// The checked-out branch's pull request, as far as it's known.
+pub enum BranchPr<'a> {
+    /// Still asking GitHub.
+    Looking,
+    /// GitHub can't be asked: no remote, no `gh`, no account.
+    Off,
+    Missing,
+    Found(&'a PullRequest),
+}
+
+/// For [`GitHubView::for_branch`]: what the view keeps besides a GitHub tab's own state.
+struct BranchOnly {
+    part: BranchPart,
+    /// The branch GitHub was last asked about; `None` until it answers.
+    looked_for: Option<String>,
+    /// Bumped with every question, so only the latest answer counts.
+    lookup: u64,
+    /// Keep the pull request picked although the branch has none: it was just made (GitHub's
+    /// lists lag) or just merged.
+    hold: bool,
+}
+
 /// A line comment or reply being written on the diff.
 struct Compose {
     path: String,
@@ -214,6 +245,8 @@ impl FormattedBodies {
 
 pub struct GitHubView {
     root: PathBuf,
+    /// Set in the Changes tab, which shows the checked-out branch's pull request and nothing else.
+    branch: Option<BranchOnly>,
     /// The pull requests sent to other repositories: the Other repos page.
     tracked: Entity<PrsView>,
     /// With no GitHub remote: there are git repositories in the project's subfolders.
@@ -346,6 +379,7 @@ impl GitHubView {
         let diff = cx.new(|cx| DiffState::new(Vec::new(), cx));
         Self {
             root,
+            branch: None,
             tracked,
             nested_repos: false,
             tracked_wanted: false,
@@ -415,6 +449,208 @@ impl GitHubView {
         }
     }
 
+    /// Show the checked-out branch's pull request alone, a part at a time, for the Changes tab.
+    pub fn for_branch(mut self) -> Self {
+        self.branch = Some(BranchOnly { part: BranchPart::PullRequest, looked_for: None, lookup: 0, hold: false });
+        self.list_page = false;
+        self
+    }
+
+    pub fn show_part(&mut self, part: BranchPart, cx: &mut Context<Self>) {
+        if let Some(branch) = self.branch.as_mut().filter(|b| b.part != part) {
+            branch.part = part;
+            cx.notify();
+        }
+    }
+
+    pub fn branch_pr(&self) -> BranchPr<'_> {
+        let Some(branch) = &self.branch else { return BranchPr::Off };
+        match self.phase {
+            Phase::Idle | Phase::Loading => return BranchPr::Looking,
+            Phase::Ready => {}
+            _ => return BranchPr::Off,
+        }
+        let Some(name) = &branch.looked_for else { return BranchPr::Looking };
+        let picked =
+            self.detail.as_ref().map(|d| &d.pr).or(self.prs.first()).filter(|p| Some(p.number) == self.selected);
+        match picked {
+            Some(pr) if pr.head == *name => BranchPr::Found(pr),
+            None if self.selected.is_some() => BranchPr::Looking,
+            _ => BranchPr::Missing,
+        }
+    }
+
+    /// Whether what's known of the branch's pull request may be about to change.
+    pub fn looking(&self) -> bool {
+        // The branch may have been found at a commit whose details are still on their way.
+        let moved = match (&self.detail, self.prs.first()) {
+            (Some(detail), Some(pr)) => {
+                detail.pr.number == pr.number && !pr.head_sha.is_empty() && detail.head_sha != pr.head_sha
+            }
+            _ => false,
+        };
+        self.prs_loading || (moved && self.detail_loading) || matches!(self.branch_pr(), BranchPr::Looking)
+    }
+
+    /// The pull request on show was merged from here, and the tab hasn't been opened again since.
+    pub fn just_merged(&self) -> bool {
+        self.branch.as_ref().is_some_and(|b| b.hold)
+            && self.detail.as_ref().is_some_and(|d| d.pr.state == PrState::Merged)
+    }
+
+    /// The commit the branch's pull request is at.
+    pub fn pushed_sha(&self) -> Option<String> {
+        let BranchPr::Found(pr) = self.branch_pr() else { return None };
+        let detail = self.detail.as_ref().map(|d| d.head_sha.clone()).filter(|sha| !sha.is_empty());
+        detail.or_else(|| Some(pr.head_sha.clone()).filter(|sha| !sha.is_empty()))
+    }
+
+    /// What it's doing, if anything ("Merging…").
+    pub fn busy(&self) -> Option<&'static str> {
+        self.busy
+    }
+
+    /// Look for the branch's pull request again: the branch or its commits changed, or the tab
+    /// was opened anew (`forget` one merged earlier).
+    pub fn look_again(&mut self, forget: bool, cx: &mut Context<Self>) {
+        if let Some(branch) = self.branch.as_mut().filter(|_| forget) {
+            branch.hold = false;
+        }
+        match self.phase {
+            Phase::Idle => self.load(cx),
+            Phase::Ready => {
+                self.load_local(cx);
+                self.load_prs(cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the merge button would do something.
+    pub fn can_merge(&self) -> bool {
+        self.busy.is_none() && self.info.can_push && self.detail.as_ref().is_some_and(|d| d.pr.state == PrState::Open)
+    }
+
+    pub fn merge_now(&mut self, cx: &mut Context<Self>) {
+        if self.can_merge() {
+            self.merge(cx);
+        }
+    }
+
+    pub fn push_branch(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_none() {
+            self.push(cx);
+        }
+    }
+
+    /// Follow a choice made in the project's other GitHub view, without saving it again.
+    pub fn follow(&mut self, event: &GitHubEvent, cx: &mut Context<Self>) {
+        match event {
+            GitHubEvent::AccountChosen(login) if self.chosen != *login => self.use_account(login.clone(), cx),
+            GitHubEvent::MergeMethodChosen(method) => {
+                self.last_merge_method = Some(*method);
+                self.merge_method = *method;
+                cx.notify();
+            }
+            GitHubEvent::PullAfterMergeChosen(on) => {
+                self.pull_after_merge = *on;
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Ask GitHub for the checked-out branch's pull request.
+    fn find_branch_pr(&mut self, cx: &mut Context<Self>) {
+        let (Some(remote), Some(token)) = (self.remote.clone(), self.token()) else { return };
+        let Some(branch) = &mut self.branch else { return };
+        if cfg!(test) {
+            return;
+        }
+        branch.lookup += 1;
+        let (lookup, generation, root) = (branch.lookup, self.generation, self.root.clone());
+        self.prs_loading = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let head = crate::delivery::Head::read(&root)?;
+                    let pr = github::branch_pull_request(&token, &remote, &head.branch, &head.sha)?;
+                    anyhow::Ok((head.branch, pr))
+                })
+                .await;
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                if this.generation != generation || this.branch.as_ref().is_none_or(|b| b.lookup != lookup) {
+                    return;
+                }
+                this.prs_loading = false;
+                this.loaded_at = Some(Instant::now());
+                match result {
+                    Ok((name, pr)) => this.show_branch_pr(name, pr, cx),
+                    Err(err) => {
+                        if let Some(branch) = &mut this.branch {
+                            branch.looked_for.get_or_insert_default();
+                        }
+                        this.say(false, format!("Couldn't look for the pull request: {err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn show_branch_pr(&mut self, name: String, pr: Option<PullRequest>, cx: &mut Context<Self>) {
+        let Some(branch) = &mut self.branch else { return };
+        branch.looked_for = Some(name);
+        match pr {
+            Some(pr) => {
+                branch.hold &= pr.state == PrState::Merged;
+                let number = pr.number;
+                // The step to open on follows from these, so they don't wait for the rest.
+                let mut moved = true;
+                if let Some(detail) = self.detail.as_mut().filter(|d| d.pr.number == number) {
+                    moved = detail.head_sha != pr.head_sha
+                        || detail.pr.state != pr.state
+                        || detail.pr.checks != pr.checks
+                        || detail.pr.review_decision != pr.review_decision;
+                    detail.pr = pr.clone();
+                }
+                self.prs = vec![pr];
+                if self.selected != Some(number) || (moved && !self.detail_loading) {
+                    self.select(number, cx);
+                }
+            }
+            None if branch.hold => {}
+            None => {
+                self.prs.clear();
+                self.selected = None;
+                self.detail_loading = false;
+                self.checks_loading = false;
+                self.reset_detail(cx);
+            }
+        }
+    }
+
+    /// As if GitHub had said this is the checked-out branch's pull request.
+    #[cfg(test)]
+    pub fn pretend_branch_pr(&mut self, name: &str, detail: Option<PrDetail>, cx: &mut Context<Self>) {
+        self.pretend_ready(cx);
+        self.info.can_push = true;
+        if let Some(branch) = &mut self.branch {
+            branch.looked_for = Some(name.into());
+        }
+        match detail {
+            Some(detail) => self.pretend_pr(detail, cx),
+            None => {
+                self.selected = None;
+                self.clear_detail();
+            }
+        }
+        cx.notify();
+    }
+
     /// The tab's title, with how many pull requests are open: the repository's, or with no
     /// remote, the ones on other repositories.
     pub fn title(&self, cx: &App) -> String {
@@ -436,7 +672,8 @@ impl GitHubView {
     /// No GitHub remote, but pull requests on other repositories to show (or repositories in
     /// subfolders to send them from): the tab is the Other repos page alone.
     fn tracked_only(&self, cx: &App) -> bool {
-        self.phase == Phase::NotGitHub
+        self.branch.is_none()
+            && self.phase == Phase::NotGitHub
             && (self.nested_repos || self.tracked_wanted || self.tracked.read(cx).count(cx) > 0)
     }
 
@@ -568,11 +805,17 @@ impl GitHubView {
             return;
         }
         self.visible = visible;
-        let tracked_visible = visible && self.showing_tracked(cx);
-        self.tracked.update(cx, |t, cx| t.set_visible(tracked_visible, cx));
+        if self.branch.is_none() {
+            let tracked_visible = visible && self.showing_tracked(cx);
+            self.tracked.update(cx, |t, cx| t.set_visible(tracked_visible, cx));
+        }
         if !visible {
             self._poll = None;
             return;
+        }
+        // The steps before the pull request need to know of it too, without drawing this.
+        if self.branch.is_some() && self.phase == Phase::Idle {
+            self.load(cx);
         }
         if self.phase == Phase::Ready {
             self.start_polling(cx);
@@ -653,7 +896,7 @@ impl GitHubView {
                             this.want_avatars([login], cx);
                         }
                         if this.phase == Phase::Ready {
-                            this.refresh(true, cx);
+                            this.refresh(this.branch.is_none(), cx);
                             this.last_polled = Some(Instant::now());
                             if this.visible {
                                 this.start_polling(cx);
@@ -672,6 +915,10 @@ impl GitHubView {
     fn poll_once(&mut self, cx: &mut Context<Self>) {
         self.last_polled = Some(Instant::now());
         self.load_local(cx);
+        if self.branch.is_some() && self.detail.is_none() && !self.prs_loading {
+            // The agent may have made one.
+            self.load_prs(cx);
+        }
         self.poll_runs(cx);
         self.poll_detail(cx);
     }
@@ -728,6 +975,9 @@ impl GitHubView {
     }
 
     fn load_prs(&mut self, cx: &mut Context<Self>) {
+        if self.branch.is_some() {
+            return self.find_branch_pr(cx);
+        }
         let (Some(remote), Some(token)) = (self.remote.clone(), self.token()) else { return };
         self.prs_loading = true;
         let (filter, generation) = (self.filter, self.generation);
@@ -789,6 +1039,7 @@ impl GitHubView {
                         if let Some(row) = this.prs.iter_mut().find(|p| p.number == number) {
                             row.checks = detail.pr.checks.clone();
                             row.state = detail.pr.state;
+                            row.head_sha = detail.head_sha.clone();
                         }
                         let people: Vec<String> = detail
                             .timeline
@@ -939,8 +1190,15 @@ impl GitHubView {
                 if let Ok((status, branches)) = result
                     && (this.local.as_ref() != Some(&status) || this.branches != branches)
                 {
+                    let switched = this
+                        .branch
+                        .as_ref()
+                        .is_some_and(|b| b.looked_for.is_some() && b.looked_for.as_deref() != status.branch.as_deref());
                     this.local = Some(status);
                     this.branches = branches;
+                    if switched {
+                        this.load_prs(cx);
+                    }
                     cx.notify();
                 }
             });
@@ -1155,7 +1413,12 @@ impl GitHubView {
             return;
         }
         if let Some(number) = self.selected
-            && self.detail.as_ref().is_some_and(|d| d.pr.number == number && d.pr.checks_running())
+            && self.detail.as_ref().is_some_and(|d| {
+                // The Changes tab follows its one pull request: new commits, reviews, a merge.
+                let follow =
+                    self.branch.is_some() && !cfg!(test) && matches!(d.pr.state, PrState::Open | PrState::Draft);
+                d.pr.number == number && (follow || d.pr.checks_running())
+            })
         {
             self.load_checks(number, cx);
         }
@@ -1227,6 +1490,10 @@ impl GitHubView {
         self.tracked_wanted = false;
         self.page = Page::PullRequests;
         self.filter = PrFilter::Open;
+        if let Some(branch) = &mut self.branch {
+            branch.hold = true;
+            branch.looked_for = None;
+        }
         self.select(number, cx);
         if self.phase == Phase::Ready {
             self.load_prs(cx);
@@ -1265,6 +1532,14 @@ impl GitHubView {
     /// while it was merging.
     fn leave_merged(&mut self, number: u64, cx: &mut Context<Self>) {
         if self.selected != Some(number) {
+            return;
+        }
+        if let Some(branch) = &mut self.branch {
+            branch.hold = true;
+            if let Some(detail) = &mut self.detail {
+                detail.pr.state = PrState::Merged;
+            }
+            cx.notify();
             return;
         }
         self.selected = None;
@@ -1339,7 +1614,7 @@ impl GitHubView {
 
     /// Whether the tab is too narrow for the list beside the pull request.
     fn narrow(&self) -> bool {
-        self.width.is_some_and(|w| w < px(NARROW_WIDTH))
+        self.branch.is_none() && self.width.is_some_and(|w| w < px(NARROW_WIDTH))
     }
 
     /// The button back to the list, when the pull request has the narrow tab to itself.
@@ -1391,8 +1666,15 @@ impl GitHubView {
     }
 
     fn choose_account(&mut self, login: Option<String>, cx: &mut Context<Self>) {
-        self.chosen = login.clone();
-        cx.emit(GitHubEvent::AccountChosen(login));
+        cx.emit(GitHubEvent::AccountChosen(login.clone()));
+        self.use_account(login, cx);
+    }
+
+    fn use_account(&mut self, login: Option<String>, cx: &mut Context<Self>) {
+        self.chosen = login;
+        if let Some(branch) = &mut self.branch {
+            branch.looked_for = None;
+        }
         self.prs.clear();
         self.selected = None;
         self.stay_on_list = false;
@@ -1991,6 +2273,41 @@ impl GitHubView {
     }
 
     /// The band across the top: repository, account, page tabs, branch, and sync buttons.
+    /// What the last action did, or what went wrong.
+    fn render_flash(&self, c: &Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let flash = self.flash.clone().filter(|f| !f.ok || f.at.elapsed() < Duration::from_secs(8))?;
+        let color = if flash.ok { c.green } else { c.red };
+        let bar = h_flex()
+            .id("github-flash")
+            .gap_2()
+            .px_3()
+            .py_1()
+            .rounded_lg()
+            .bg(color.opacity(0.12))
+            .border_1()
+            .border_color(color.opacity(0.35))
+            .text_xs()
+            .child(
+                Icon::new(if flash.ok { IconName::CircleCheck } else { IconName::CircleAlert })
+                    .xsmall()
+                    .text_color(color),
+            )
+            .child(div().flex_1().min_w_0().child(flash.text))
+            .child(
+                div()
+                    .id("github-flash-close")
+                    .cursor_pointer()
+                    .text_color(c.muted)
+                    .hover(|el| el.text_color(c.fg))
+                    .child(Icon::new(IconName::X).xsmall())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.flash = None;
+                        cx.notify();
+                    })),
+            );
+        Some(bar.into_any_element())
+    }
+
     fn render_header(&self, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let remote = self.remote.clone();
         let slug_owner = remote.as_ref().map(|r| r.owner.clone()).unwrap_or_default();
@@ -2113,8 +2430,6 @@ impl GitHubView {
                 .on_click(cx.listener(|this, _, _, cx| this.push(cx)))
         });
         let web = remote.as_ref().map(Remote::web_url);
-
-        let flash = self.flash.clone().filter(|f| !f.ok || f.at.elapsed() < Duration::from_secs(8));
 
         let page = self.page;
         let page_tab = |id: &'static str, p: Page, icon: IconName, label: &'static str, count: Option<usize>| {
@@ -2276,39 +2591,7 @@ impl GitHubView {
                         )
                     }),
             )
-            .when_some(flash, |el, flash| {
-                let color = if flash.ok { c.green } else { c.red };
-                el.child(
-                    h_flex()
-                        .id("github-flash")
-                        .gap_2()
-                        .px_3()
-                        .py_1()
-                        .rounded_lg()
-                        .bg(color.opacity(0.12))
-                        .border_1()
-                        .border_color(color.opacity(0.35))
-                        .text_xs()
-                        .child(
-                            Icon::new(if flash.ok { IconName::CircleCheck } else { IconName::CircleAlert })
-                                .xsmall()
-                                .text_color(color),
-                        )
-                        .child(div().flex_1().min_w_0().child(flash.text))
-                        .child(
-                            div()
-                                .id("github-flash-close")
-                                .cursor_pointer()
-                                .text_color(c.muted)
-                                .hover(|el| el.text_color(c.fg))
-                                .child(Icon::new(IconName::X).xsmall())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.flash = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+            .children(self.render_flash(c, cx))
             .child(
                 h_flex().gap_2().items_center().child(tabs).child(div().flex_1()).child(
                     h_flex()
@@ -2707,6 +2990,35 @@ impl GitHubView {
             .into_any_element()
     }
 
+    /// The Changes tab's part of the checked-out branch's pull request.
+    fn render_branch(&self, window: &mut Window, c: &Colors, cx: &mut Context<Self>) -> AnyElement {
+        let part = self.branch.as_ref().map(|b| b.part);
+        let body = match (&self.detail, part) {
+            (Some(detail), Some(BranchPart::Checks | BranchPart::Merge)) => {
+                let title = format!("{} #{}", detail.pr.title, detail.pr.number);
+                div()
+                    .id("github-branch-part")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .max_w(px(920.))
+                            .p_4()
+                            .gap_3()
+                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .child(self.render_merge_box(detail, part, c, cx)),
+                    )
+                    .into_any_element()
+            }
+            _ => self.render_detail(window, c, cx),
+        };
+        v_flex()
+            .size_full()
+            .children(self.render_flash(c, cx).map(|el| div().px_4().pt_2().child(el)))
+            .child(div().flex_1().min_h_0().w_full().child(body))
+            .into_any_element()
+    }
+
     fn render_conversation(&self, detail: &PrDetail, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let now = chrono::Utc::now();
         let pr = &detail.pr;
@@ -2856,7 +3168,8 @@ impl GitHubView {
                     ),
                 )
         });
-        let merge_box = self.render_merge_box(detail, c, cx).into_any_element();
+        // The Changes tab has steps for it.
+        let merge_box = self.branch.is_none().then(|| self.render_merge_box(detail, None, c, cx).into_any_element());
         let nav = self.render_comment_nav(detail, c, cx);
         // Each is a child of its own of the scrolling box, so its place is known to scroll to.
         let row = |el: AnyElement, picked: bool| {
@@ -2892,7 +3205,7 @@ impl GitHubView {
                     }))
                     .child(row(description.into_any_element(), false))
                     .children(timeline.into_iter().enumerate().map(|(n, el)| row(el, pin == Some(n))))
-                    .child(row(merge_box, false))
+                    .children(merge_box.map(|el| row(el, false)))
                     .children(comment_form.map(|el| row(el.into_any_element(), false)))
                     // Room to scroll the last box clear of the bar floating over the bottom.
                     .child(div().flex_none().h(px(64.))),
@@ -3187,7 +3500,15 @@ impl GitHubView {
             .into_any_element()
     }
 
-    fn render_merge_box(&self, detail: &PrDetail, c: &Colors, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Checks and merging in one box, or the `only` part of it that a step of the Changes tab shows.
+    fn render_merge_box(
+        &self,
+        detail: &PrDetail,
+        only: Option<BranchPart>,
+        c: &Colors,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let checks_only = only == Some(BranchPart::Checks);
         let pr = &detail.pr;
         let checks = &pr.checks;
         let rollup = pr.checks_state();
@@ -3265,6 +3586,7 @@ impl GitHubView {
                 .child(div().text_xs().text_color(c.muted).child(check.status.clone()))
         });
         let summary = match rollup {
+            ChecksState::None if checks_only => Some("No checks have reported on this pull request".to_string()),
             ChecksState::None => None,
             ChecksState::Passing => Some(format!("All {} checks passed", checks.len())),
             ChecksState::Pending => Some(format!(
@@ -3444,20 +3766,24 @@ impl GitHubView {
                                 .children(checks_icon(rollup, c))
                                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(summary)),
                         )
-                        .children(check_rows)
+                        .when(only != Some(BranchPart::Merge), |el| el.children(check_rows))
                     })
-                    .child(
-                        v_flex()
-                            .px_4()
-                            .py_2p5()
-                            .when(!checks.is_empty(), |el| el.border_t_1().border_color(c.border))
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(tone).child(headline))
-                            .when(!note.is_empty(), |el| el.child(div().text_sm().text_color(c.muted).child(note))),
-                    )
-                    .children(update)
-                    .children(stacked)
-                    .children(merge_controls)
-                    .children(ready),
+                    .when(!checks_only, |el| {
+                        el.child(
+                            v_flex()
+                                .px_4()
+                                .py_2p5()
+                                .when(!checks.is_empty(), |el| el.border_t_1().border_color(c.border))
+                                .child(
+                                    div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(tone).child(headline),
+                                )
+                                .when(!note.is_empty(), |el| el.child(div().text_sm().text_color(c.muted).child(note))),
+                        )
+                        .children(update)
+                        .children(stacked)
+                        .children(merge_controls)
+                        .children(ready)
+                    }),
             )
     }
 
@@ -4614,6 +4940,14 @@ impl Render for GitHubView {
                 cx,
             ),
             Phase::NotGitHub if self.tracked_only(cx) => self.tracked.clone().into_any_element(),
+            Phase::NotGitHub if self.branch.is_some() => self.render_message(
+                IconName::GitBranch,
+                "No GitHub remote",
+                "This project has no remote on GitHub. Add one (git remote add origin …) and try again.",
+                None,
+                &c,
+                cx,
+            ),
             Phase::NotGitHub => {
                 let other = Button::new("github-other-repos")
                     .small()
@@ -4645,6 +4979,7 @@ impl Render for GitHubView {
             Phase::Failed(err) => {
                 self.render_message(IconName::CircleAlert, "Couldn't reach GitHub", &err, None, &c, cx)
             }
+            Phase::Ready if self.branch.is_some() => self.render_branch(window, &c, cx),
             Phase::Ready if self.page == Page::Tracked => v_flex()
                 .size_full()
                 .child(self.render_header(&c, cx))
@@ -4694,7 +5029,8 @@ impl Render for GitHubView {
         .absolute()
         .size_full();
         div()
-            .id("github")
+            // The Changes tab's can be on screen beside the GitHub tab's.
+            .id(if self.branch.is_some() { "github-branch-pr" } else { "github" })
             .key_context(CONTEXT)
             .relative()
             .track_focus(&self.focus)
