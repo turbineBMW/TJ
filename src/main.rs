@@ -41,6 +41,7 @@ mod omarchy;
 mod overview;
 mod panes;
 mod power_profile;
+mod pr_draft;
 mod project_image;
 mod prs_view;
 mod remote;

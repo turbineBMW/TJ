@@ -21,7 +21,7 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState, MoveDown, MoveUp},
+    input::{Input, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     slider::{Slider, SliderEvent, SliderState, SliderValue},
     switch::Switch,
@@ -122,6 +122,8 @@ enum RowKind {
     CursorAnimation,
     /// A background job's model, by its index in [`Job::ALL`].
     Helper(usize),
+    /// How pull request drafts are written.
+    PullRequestStyle,
     /// A command, by its index in [`COMMANDS`].
     Key(usize),
 }
@@ -222,6 +224,8 @@ pub struct SettingsView {
     note: Option<SharedString>,
     fonts: Option<FontPicker>,
     account_editor: Option<AccountEditor>,
+    /// The guidance for pull request drafts being edited, in place of the Models rows.
+    style_editor: Option<Entity<TextareaState>>,
     pairing_host: Option<String>,
     /// This computer's Tailscale Serve address, once found: what the pairing QR code points the phone at.
     pairing_address: Option<String>,
@@ -280,6 +284,18 @@ impl SettingsView {
                 }
                 return;
             }
+            if view.read(cx).style_editor.is_some() {
+                let ks = &event.keystroke;
+                let done: fn(&mut Self, &mut Window, &mut Context<Self>) = match (ks.modifiers, ks.key.as_str()) {
+                    (m, "escape") if m == Modifiers::none() => Self::close_style_editor,
+                    (m, "enter") if m == Modifiers::control() => Self::save_style_editor,
+                    (m, "r") if m == Modifiers::alt() => Self::reset_style_editor,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                view.update(cx, |v, cx| done(v, window, cx));
+                return;
+            }
             if view.read(cx).account_editor.is_some() {
                 let ks = &event.keystroke;
                 if ks.modifiers == Modifiers::none() {
@@ -320,6 +336,7 @@ impl SettingsView {
             note: None,
             fonts: None,
             account_editor: None,
+            style_editor: None,
             opacity_slider,
             glide_slider,
             scroll: ScrollHandle::new(),
@@ -363,6 +380,7 @@ impl SettingsView {
             self.note = None;
             self.fonts = None;
             self.account_editor = None;
+            self.style_editor = None;
             self.scroll.set_offset(point(px(0.), px(0.)));
         }
         cx.notify();
@@ -390,7 +408,9 @@ impl SettingsView {
                 }
                 rows
             }
-            SettingsTab::Models => (0..Job::ALL.len()).map(RowKind::Helper).collect(),
+            SettingsTab::Models => {
+                (0..Job::ALL.len()).map(RowKind::Helper).chain([RowKind::PullRequestStyle]).collect()
+            }
             SettingsTab::Appearance => vec![
                 RowKind::FollowTheme,
                 RowKind::UiFont,
@@ -493,6 +513,7 @@ impl SettingsView {
             Some(RowKind::Opacity | RowKind::CursorAnimation) => self.step_value(1., window, cx),
             Some(RowKind::Key(ix)) => self.start_recording(COMMANDS[ix].id, cx),
             Some(RowKind::Helper(ix)) => self.step_helper(Job::ALL[ix], 1, cx),
+            Some(RowKind::PullRequestStyle) => self.open_style_editor(window, cx),
             None => {}
         }
     }
@@ -501,7 +522,7 @@ impl SettingsView {
     fn horizontal(&mut self, step: f32, window: &mut Window, cx: &mut Context<Self>) {
         let on = step > 0.;
         match self.current(cx) {
-            Some(RowKind::PairPhone) => {}
+            Some(RowKind::PairPhone | RowKind::PullRequestStyle) => {}
             Some(RowKind::NewProjectDefault) => self.step_project_default(step as isize, cx),
             Some(RowKind::EightyTwenty) => self.change(cx, |s| s.eighty_twenty = on),
             Some(RowKind::UsageRefresh) => self.step_usage_refresh(step as isize, false, cx),
@@ -945,6 +966,72 @@ impl SettingsView {
             .into(),
         );
         cx.notify();
+    }
+
+    // ---------- pull request guidance ----------
+
+    fn open_style_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let style = cx.try_global::<Settings>().and_then(|s| s.pull_request_style.clone());
+        let text = cx.new(|cx| TextareaState::new(window, cx).auto_grow(12, 12));
+        text.update(cx, |t, cx| {
+            t.set_value(style.unwrap_or_else(|| crate::pr_draft::GUIDANCE.into()), window, cx);
+            t.focus(window, cx);
+        });
+        self.note = None;
+        self.style_editor = Some(text);
+        cx.notify();
+    }
+
+    /// Back to the rows, without what was typed.
+    fn close_style_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.style_editor = None;
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Nothing, or TJ's own guidance, leaves it to TJ, also when a later version words it better.
+    fn save_style_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.style_editor else { return };
+        let text = editor.read(cx).value().trim().to_string();
+        let own = !text.is_empty() && text != crate::pr_draft::GUIDANCE;
+        self.change(cx, |s| s.pull_request_style = own.then_some(text));
+        self.close_style_editor(window, cx);
+        self.note = Some(if own { "Saved your pull request guidance." } else { "Using TJ's own guidance." }.into());
+    }
+
+    fn reset_style_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.style_editor {
+            editor.update(cx, |t, cx| t.set_value(crate::pr_draft::GUIDANCE, window, cx));
+        }
+    }
+
+    fn render_style_editor(&self, editor: &Entity<TextareaState>, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().foreground.opacity(0.6);
+        type Act = fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>);
+        let button = |id: &'static str, label: &'static str, act: Act, cx: &mut Context<Self>| {
+            Button::new(id).small().label(label).on_click(cx.listener(move |this, _, window, cx| act(this, window, cx)))
+        };
+        v_flex()
+            .id("style-editor")
+            .test_support()
+            .h(px(BODY_HEIGHT))
+            .gap_3()
+            .p_2()
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Pull request guidance"))
+            .child(div().text_xs().text_color(muted).child(
+                "What the model is told about writing a pull request: sections, tone, length, an example. It's used in \
+                 every project. A repository's own pull request template is followed as well.",
+            ))
+            .child(Textarea::new(editor))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(button("style-reset", "Use TJ's own", Self::reset_style_editor, cx).ghost())
+                    .child(button("style-cancel", "Cancel", Self::close_style_editor, cx).ghost())
+                    .child(button("style-save", "Save", Self::save_style_editor, cx).primary()),
+            )
+            .into_any_element()
     }
 
     fn render_account_editor(&self, editor: &AccountEditor, cx: &mut Context<Self>) -> AnyElement {
@@ -1635,6 +1722,24 @@ impl SettingsView {
                 .into_any_element();
             rows.push(self.row(RowKind::Helper(ix), picked, job.label(), Some(job.hint().into()), control, cx));
         }
+        let own = settings.pull_request_style.is_some();
+        let edit = Button::new("pull-request-style")
+            .small()
+            .outline()
+            .label(if own { "Yours · Edit" } else { "TJ's own · Edit" })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.pick(RowKind::PullRequestStyle, cx);
+                this.open_style_editor(window, cx);
+            }))
+            .into_any_element();
+        rows.push(self.row(
+            RowKind::PullRequestStyle,
+            picked,
+            "Pull request guidance",
+            Some("How the drafts are written: sections, tone and length.".into()),
+            edit,
+            cx,
+        ));
         rows
     }
 
@@ -1998,8 +2103,9 @@ impl Render for SettingsView {
         let picked = self.current(cx);
         let muted = cx.theme().foreground.opacity(0.6);
         let font_list = self.fonts.as_ref().map(|fonts| self.font_list(fonts, cx));
-        let account_form = self.account_editor.as_ref().map(|editor| self.render_account_editor(editor, cx));
-        let has_subview = font_list.is_some() || account_form.is_some();
+        let subform = self.account_editor.as_ref().map(|editor| self.render_account_editor(editor, cx));
+        let subform = subform.or(self.style_editor.as_ref().map(|editor| self.render_style_editor(editor, cx)));
+        let has_subview = font_list.is_some() || subform.is_some();
         let body = match self.tab {
             SettingsTab::General => self.general(picked, cx),
             SettingsTab::Accounts => self.accounts(picked, cx),
@@ -2010,7 +2116,8 @@ impl Render for SettingsView {
         };
         let hint = match self.tab {
             _ if font_list.is_some() => "Type to filter · ↑↓ pick · Enter uses it · Esc goes back",
-            _ if account_form.is_some() => "Tab switches field · Enter saves · Esc cancels",
+            _ if self.style_editor.is_some() => "Ctrl+Enter saves · Alt+R brings TJ's own back · Esc cancels",
+            _ if subform.is_some() => "Tab switches field · Enter saves · Esc cancels",
             SettingsTab::Accounts => {
                 "↑↓ pick · Enter edits or adds · Backspace removes · R rechecks logins & tools · Ctrl+PgUp/PgDn tabs · Esc closes"
             }
@@ -2056,7 +2163,7 @@ impl Render for SettingsView {
                     })
                     .children(SettingsTab::ALL.iter().map(|t| Tab::new().label(t.title()))),
             )
-            .map(|el| match (font_list, account_form) {
+            .map(|el| match (font_list, subform) {
                 (Some(list), _) => el.child(list),
                 (_, Some(form)) => el.child(form),
                 (None, None) => el.child(

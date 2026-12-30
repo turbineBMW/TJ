@@ -30,10 +30,11 @@ pub enum Job {
     Changes,
     Labels,
     Commit,
+    PullRequest,
 }
 
 impl Job {
-    pub const ALL: [Job; 5] = [Job::Overview, Job::Handoff, Job::Changes, Job::Labels, Job::Commit];
+    pub const ALL: [Job; 6] = [Job::Overview, Job::Handoff, Job::Changes, Job::Labels, Job::Commit, Job::PullRequest];
 
     /// Its name in `settings.toml`.
     pub fn id(self) -> &'static str {
@@ -43,6 +44,7 @@ impl Job {
             Job::Changes => "changes",
             Job::Labels => "labels",
             Job::Commit => "commit",
+            Job::PullRequest => "pull_request",
         }
     }
 
@@ -53,6 +55,7 @@ impl Job {
             Job::Changes => "Change summaries",
             Job::Labels => "Message labels",
             Job::Commit => "Commit message",
+            Job::PullRequest => "Pull request",
         }
     }
 
@@ -63,6 +66,7 @@ impl Job {
             Job::Changes => "Explains each changed file in the review.",
             Job::Labels => "Names each message you send in 3 or 4 words, for the message navigator.",
             Job::Commit => "Drafts a commit message for the changes shown in the local review.",
+            Job::PullRequest => "Drafts the branch name, title and description from everything the branch publishes.",
         }
     }
 }

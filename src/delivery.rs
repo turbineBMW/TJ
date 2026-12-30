@@ -80,7 +80,7 @@ pub fn shell(script: String) -> Shell {
     Shell::new("bash".into(), vec!["-c".into(), script])
 }
 
-fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
     let out = Command::new("git")
         .current_dir(root)
         .env("GIT_LITERAL_PATHSPECS", "1")
@@ -98,7 +98,7 @@ fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
     String::from_utf8(out.stdout).context("Git returned a non-UTF-8 path")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Head {
     pub branch: String,
     pub sha: String,

@@ -38,6 +38,9 @@ pub struct Settings {
     pub mono_font: Option<String>,
     /// Ask the agent to end finished work with an 80/20 summary (see `summary`); new sessions only.
     pub eighty_twenty: bool,
+    /// How pull request drafts are written, in Markdown; `None` for TJ's own (`pr_draft::GUIDANCE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_style: Option<String>,
     /// Refresh an account's usage in the background when the saved reading is older than this
     /// many minutes (`0` turns automatic refresh off).
     pub usage_refresh_minutes: u32,
@@ -63,6 +66,7 @@ impl Default for Settings {
             ui_font: None,
             mono_font: None,
             eighty_twenty: true,
+            pull_request_style: None,
             usage_refresh_minutes: Self::DEFAULT_USAGE_REFRESH_MINUTES,
             new_project_default: None,
             keybindings: BTreeMap::new(),
