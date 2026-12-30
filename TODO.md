@@ -23,7 +23,8 @@ TJ should work entirely from the keyboard (ROADMAP.md, "Keyboard rules"). Still 
 - [x] Searching every thread (Ctrl+Shift+F) and finding in the current one (F3).
 - [ ] Opening a project's history from the keyboard.
 - [ ] The account, mode and model menus under the prompt box.
-- [ ] Thread and project right-click menus (rename, archive, delete, remove, project picture).
+- [x] Thread and project right-click menus (rename, archive, delete, remove, project picture): commands in Ctrl+Space, for the session and project on show.
+- [ ] Moving a pin up or down in the sidebar.
 - [x] Commenting on lines of the review and sending the comments to the agent (Shift+↑/↓, Enter, Ctrl+Enter).
 - [ ] Opening and folding tool cards, opening a long Bash card ("Click to expand"), adding a card to the prompt, and opening the review from the changes list.
 - [x] Settings: a modal driven from the keyboard, with every app shortcut changeable.

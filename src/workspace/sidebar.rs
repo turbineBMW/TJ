@@ -24,7 +24,6 @@ use gpui_kit::{
     *,
 };
 
-use super::changes_view::Step;
 use super::{Checkout, RenameTarget, Workspace};
 use crate::agent::AgentKind;
 use crate::attention::AttentionKind;
@@ -521,8 +520,8 @@ impl Workspace {
             div()
                 .flex_1()
                 .min_w_0()
-                .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, _, cx| {
-                    this.finish_rename(false, cx);
+                .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
+                    this.finish_rename_by_key(false, window, cx);
                     cx.stop_propagation();
                 }))
                 .child(Input::new(input).xsmall())
@@ -677,39 +676,64 @@ impl Workspace {
                 .item(item("Archive", |w, id, window, cx| w.set_archived(id, true, window, cx)))
                 .item(item("Delete…", |w, id, window, cx| w.confirm_delete_thread(id, window, cx)))
                 .separator()
-                .submenu("Project", window, menu_cx, move |menu, _, cx| Self::project_menu(menu, &project, &owner, cx))
+                .submenu("Project", window, menu_cx, move |menu, window, cx| {
+                    Self::project_menu(menu, &project, &owner, window, cx)
+                })
         }
     }
 
-    /// What can be done with a project, or the worktree of one with this id.
-    fn project_menu(menu: PopupMenu, id: &str, workspace: &Entity<Self>, cx: &mut Context<PopupMenu>) -> PopupMenu {
+    /// What can be done with a project, or the worktree of one with this id. What's set once and left
+    /// is a level down.
+    fn project_menu(
+        menu: PopupMenu,
+        id: &str,
+        workspace: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
         type Act = fn(&mut Workspace, &str, &mut Window, &mut Context<Workspace>);
         let main = workspace.read(cx).main_checkout_id(id).unwrap_or_else(|| id.to_string());
-        let item = |label: &'static str, id: &str, act: Act| {
-            let (workspace, id) = (workspace.clone(), id.to_string());
+        let owner = workspace.clone();
+        let item = move |label: &'static str, id: &str, act: Act| {
+            let (workspace, id) = (owner.clone(), id.to_string());
             PopupMenuItem::new(label)
                 .on_click(move |_, window, cx| workspace.update(cx, |w, cx| act(w, &id, window, cx)))
         };
         let images = workspace.update(cx, |w, cx| w.image_choices(&main, cx));
+        let (git, linked) = workspace.read(cx).git_checkout(id);
+        let in_ecosystem = workspace.read(cx).ecosystem_for(id).is_some();
         let menu = menu
             .item(item("New thread", id, |w, id, window, cx| w.new_thread(id, window, cx)))
+            .when(git, |menu| {
+                menu.item(item("New thread in worktree…", id, |w, id, window, cx| {
+                    w.open_worktree_dialog(id, window, cx)
+                }))
+            })
             .item(item("Sessions and branches…", &main, |w, id, window, cx| {
                 w.open_switcher(Some(Place::Project(id.into())), window, cx)
             }))
             .item(item("Notes", id, |w, id, window, cx| w.open_project_notes(id, window, cx)))
+            .when(in_ecosystem, |menu| {
+                menu.item(item("Open ecosystem", id, |w, id, window, cx| w.open_ecosystem_of(id, window, cx)))
+            })
             .separator()
-            .item(item("Rename", &main, |w, id, window, cx| w.start_rename_project(id, window, cx)))
-            .item(item("Project commands…", id, |w, id, window, cx| w.edit_commands(id, window, cx)));
-        let menu = workspace.read(cx).worktree_items(menu, id, workspace);
-        let menu = workspace.read(cx).ecosystem_items(menu, id, workspace);
-        let menu = menu.item(item("Create PR…", id, |w, id, window, cx| {
-            w.focus_project_agent(id, window, cx);
-            w.open_changes(Some(Step::PullRequest), window, cx);
-        }));
-        images
-            .add_to(menu)
-            .separator()
-            .item(item("Remove from TJ…", &main, |w, id, window, cx| w.confirm_remove_project(id, window, cx)))
+            .item(item("Rename", &main, |w, id, window, cx| w.start_rename_project(id, window, cx)));
+        let (setup, project) = (item.clone(), id.to_string());
+        menu.submenu("Set up", window, cx, move |menu, _, _| {
+            let menu = menu
+                .item(setup("Project commands…", &project, |w, id, window, cx| w.edit_commands(id, window, cx)))
+                .when(!in_ecosystem, |menu| {
+                    menu.item(setup("New ecosystem…", &project, |w, id, window, cx| {
+                        w.open_ecosystem_of(id, window, cx)
+                    }))
+                })
+                .separator();
+            images.add_to(menu)
+        })
+        .when(linked, |menu| {
+            menu.item(item("Remove worktree…", id, |w, id, window, cx| w.open_remove_worktree(id, window, cx)))
+        })
+        .item(item("Remove from TJ…", &main, |w, id, window, cx| w.confirm_remove_project(id, window, cx)))
     }
 
     /// The items that move and unpin a place, or pin it, at the end of its menu.
@@ -823,7 +847,7 @@ impl Workspace {
                     workspace.update(menu_cx, |w, cx| w.watch_sidebar_menu(&entity, window, cx));
                     match &menu_place {
                         Place::Project(id) => {
-                            let menu = Self::project_menu(menu, id, &workspace, menu_cx).separator();
+                            let menu = Self::project_menu(menu, id, &workspace, window, menu_cx).separator();
                             Self::pin_items(menu, &menu_place, &workspace, menu_cx)
                         }
                         Place::Ecosystem(id) => {

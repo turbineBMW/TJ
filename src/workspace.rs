@@ -67,6 +67,13 @@ const LIVE_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 type UsageFetcher =
     std::sync::Arc<dyn Fn(AgentKind, &str) -> anyhow::Result<crate::agent::claude::UsageSnapshot> + Send + Sync>;
 
+/// How things were when a command started a renaming.
+struct RenamedFrom {
+    focus: Option<FocusHandle>,
+    /// The sidebar was folded away.
+    hidden: bool,
+}
+
 /// Which sidebar entry is currently being renamed in place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RenameTarget {
@@ -104,8 +111,16 @@ gpui_kit::actions!(
         NextSession,
         PreviousSession,
         CloseSession,
+        RenameSession,
+        ArchiveSession,
+        DeleteSession,
+        CouncilPlan,
+        CouncilReview,
         NextWaiting,
         AddProject,
+        RenameProject,
+        ProjectImage,
+        RemoveProject,
         NewThread,
         NewWorktree,
         RemoveWorktree,
@@ -382,6 +397,8 @@ pub struct Workspace {
     no_summaries: bool,
     /// The sidebar entry (thread or project) being renamed in place, and its editor.
     renaming: Option<(RenameTarget, Entity<InputState>)>,
+    /// What to put back once the name is typed, when a command started the renaming.
+    renaming_from: Option<RenamedFrom>,
     /// Projects whose archived threads are listed.
     show_archived: std::collections::HashSet<String>,
     /// Per project: the icon found in its folder, once looked for (`None` inside: there isn't one).
@@ -538,6 +555,7 @@ impl Workspace {
             commands_loading: Default::default(),
             usage_failed: HashMap::new(),
             renaming: None,
+            renaming_from: None,
             show_archived: Default::default(),
             found_icons: HashMap::new(),
             no_summaries: launch.no_summaries,
@@ -1629,6 +1647,46 @@ impl Workspace {
 
     // ---------- renaming, archiving, deleting ----------
 
+    /// Rename the session or project on show from the keyboard: bring the sidebar out if it's
+    /// hidden, and put it and the keyboard back afterwards.
+    fn rename_here(&mut self, project: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.active.clone() else { return };
+        let focus = window.focused(cx);
+        let layout = self.chrome_layout(window, cx);
+        let hidden = self.state.sidebar_collapsed && !layout.sidebar_auto_hidden;
+        if hidden || (layout.sidebar_auto_hidden && self.hover_overlay != Some(HoverOverlay::Sidebar)) {
+            self.toggle_sidebar(window, cx);
+        }
+        if project {
+            // The one the sidebar lists, for a worktree.
+            let Some(id) = self.active_project().map(|p| self.listed_as(p).id.clone()) else { return };
+            self.start_rename_project(&id, window, cx);
+        } else {
+            self.start_rename(&thread, window, cx);
+        }
+        self.renaming_from = Some(RenamedFrom { focus, hidden });
+    }
+
+    /// [`Self::finish_rename`] with Enter or Escape, which leaves the keyboard with nothing.
+    fn finish_rename_by_key(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let from = self.renaming_from.take();
+        self.finish_rename(keep, cx);
+        if let Some(focus) = from.as_ref().and_then(|from| from.focus.as_ref()) {
+            window.focus(focus, cx);
+        }
+        if from.is_some_and(|from| from.hidden) && !self.state.sidebar_collapsed {
+            self.toggle_sidebar(window, cx);
+        }
+    }
+
+    /// Open a council on the session on show, or go back to the one it has.
+    fn council_here(&mut self, kind: crate::council::Kind, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_agent(window, cx);
+        if let Some(id) = self.active.clone() {
+            self.open_council(&id, kind, "", window, cx);
+        }
+    }
+
     /// Edit a thread's title in place in the sidebar.
     fn start_rename(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, meta)) = self.state.thread(thread_id) else { return };
@@ -1657,14 +1715,18 @@ impl Workspace {
             i.select_all(window, cx);
         });
         let expected = target.clone();
-        self._subscriptions.push(cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
-                && this.renaming.as_ref().is_some_and(|(r, _)| *r == expected)
-            {
-                this.finish_rename(true, cx);
+        self._subscriptions.push(cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, window, cx| {
+            if this.renaming.as_ref().is_none_or(|(r, _)| *r != expected) {
+                return;
+            }
+            match event {
+                InputEvent::PressEnter { .. } => this.finish_rename_by_key(true, window, cx),
+                InputEvent::Blur => this.finish_rename(true, cx),
+                _ => {}
             }
         }));
         self.renaming = Some((target, input));
+        self.renaming_from = None;
         cx.notify();
     }
 
@@ -3990,8 +4052,8 @@ impl Workspace {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, _, cx| {
-                            this.finish_rename(false, cx);
+                        .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
+                            this.finish_rename_by_key(false, window, cx);
                             cx.stop_propagation();
                         }))
                         .child(Input::new(&input).xsmall())
@@ -4840,6 +4902,34 @@ impl Render for Workspace {
                     this.close_session(&id, window, cx)
                 }
             }))
+            .on_action(cx.listener(|this, _: &RenameSession, window, cx| this.rename_here(false, window, cx)))
+            .on_action(cx.listener(|this, _: &RenameProject, window, cx| this.rename_here(true, window, cx)))
+            .on_action(cx.listener(|this, _: &ArchiveSession, window, cx| {
+                if let Some(id) = this.active.clone() {
+                    this.set_archived(&id, true, window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DeleteSession, window, cx| {
+                if let Some(id) = this.active.clone() {
+                    this.confirm_delete_thread(&id, window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ProjectImage, window, cx| {
+                if let Some(id) = this.active_project().map(|p| this.listed_as(p).id.clone()) {
+                    this.choose_project_image(&id, window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RemoveProject, window, cx| {
+                if let Some(id) = this.active_project().map(|p| this.listed_as(p).id.clone()) {
+                    this.confirm_remove_project(&id, window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CouncilPlan, window, cx| {
+                this.council_here(crate::council::Kind::Plan, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CouncilReview, window, cx| {
+                this.council_here(crate::council::Kind::Review, window, cx)
+            }))
             .on_action(cx.listener(|this, to: &GoToSession, window, cx| this.open_numbered(to.0, window, cx)))
             .on_action(cx.listener(|this, _: &NextWaiting, window, cx| this.open_next_waiting(window, cx)))
             .on_action(cx.listener(|this, _: &AddProject, window, cx| this.add_project_dialog(window, cx)))
@@ -5641,6 +5731,68 @@ mod tests {
 
         assert!(workspace.read_with(cx, |w, _| w.renaming.is_none()));
         assert_eq!(State::load(&paths).unwrap().projects[0].name, "Renamed From Menu");
+    }
+
+    #[gpui_kit::test]
+    fn sessions_and_projects_are_renamed_archived_and_deleted_from_the_switcher(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (window, workspace, _, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (_, first, second) = two_threads(&workspace, cx);
+        workspace.update_in(cx, |w, window, cx| w.open_thread(&first, window, cx));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+            cx.run_until_parked();
+        };
+        let run = |command: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("ctrl-space");
+            draw(cx);
+            cx.simulate_input(&format!(">{command}"));
+            cx.simulate_keystrokes("enter");
+            draw(cx);
+        };
+        draw(cx);
+
+        // With the sidebar folded away it comes out for the name, then goes again.
+        workspace.update(cx, |w, _| w.state.sidebar_collapsed = true);
+        workspace.update_in(cx, |w, window, cx| w.focus_agent(window, cx));
+        draw(cx);
+        let before = cx.update(|window, cx| window.focused(cx));
+        assert!(before.is_some());
+        for (keys, name) in [("enter", "Named by key"), ("escape", "Named by key")] {
+            run("rename this session", cx);
+            assert!(!workspace.read_with(cx, |w, _| w.state.sidebar_collapsed));
+            cx.simulate_input(if keys == "enter" { name } else { "Dropped" });
+            cx.simulate_keystrokes(keys);
+            draw(cx);
+            workspace.read_with(cx, |w, _| {
+                assert!(w.renaming.is_none() && w.state.sidebar_collapsed);
+                assert_eq!(w.state.thread(&first).unwrap().1.title.as_deref(), Some(name));
+            });
+            assert!(cx.update(|window, cx| window.focused(cx)) == before, "the keyboard goes back where it was");
+        }
+
+        run("rename this project", cx);
+        cx.simulate_input("Shop");
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        workspace.read_with(cx, |w, _| assert_eq!(w.active_project().unwrap().name, "Shop"));
+
+        // A council opens on the session, also from another tab.
+        cx.simulate_keystrokes("ctrl-shift-t");
+        draw(cx);
+        run("council plan", cx);
+        assert!(cx.debug_bounds("session-council").is_some());
+        workspace.update_in(cx, |w, window, cx| w.open_thread(&second, window, cx));
+        draw(cx);
+
+        run("delete this session", cx);
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)), "deleting asks first");
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        run("archive this session", cx);
+        workspace.read_with(cx, |w, _| assert!(w.state.thread(&second).unwrap().1.archived));
     }
 
     #[gpui_kit::test]
@@ -7465,7 +7617,7 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(window, cx);
         let id = workspace.read_with(cx, |w, _| w.active_project_id().unwrap());
         cx.update(|window, cx| window.render_frame(cx));
-        cx.simulate_keystrokes("ctrl-alt-u");
+        cx.dispatch_action(super::ProjectCommands);
         cx.update(|window, cx| window.render_frame(cx));
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
         cx.simulate_input("cargo run");
@@ -7520,7 +7672,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn ctrl_shift_p_opens_the_add_project_dialog(cx: &mut TestAppContext) {
+    fn a_command_without_a_default_key_runs_with_the_one_it_is_given(cx: &mut TestAppContext) {
         use gpui_kit::component::WindowExt as _;
         let (window, workspace, _, project) = open(cx);
         let root = project.parent().unwrap().to_path_buf();
@@ -7528,7 +7680,12 @@ mod tests {
         cx.update(|window, cx| window.render_frame(cx));
 
         let tip = cx.update(|_, cx| crate::keybindings::tooltip("Add project", "add_project", cx));
-        assert_eq!(tip, "Add project (Ctrl+Shift+P)");
+        assert_eq!(tip, "Add project", "it has none of its own");
+        workspace.update(cx, |w, cx| {
+            w.update_settings(cx, |s| {
+                crate::keybindings::assign(&mut s.keybindings, "add_project", "ctrl-shift-p");
+            })
+        });
 
         cx.simulate_keystrokes("ctrl-shift-p");
         cx.update(|window, cx| window.render_frame(cx));

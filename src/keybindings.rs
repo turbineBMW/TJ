@@ -35,6 +35,8 @@ impl Group {
     }
 }
 
+/// One without default keys is for now and then: it's found in the switcher (Ctrl+Space), and can be
+/// given a key in settings.
 pub struct Command {
     /// Its name in `settings.toml`.
     pub id: &'static str,
@@ -94,10 +96,18 @@ pub static COMMANDS: &[Command] = &[
         ["ctrl-alt-q"],
         workspace::CloseSession
     ),
-    command!("add_project", "Add project", Projects, WS, ["ctrl-shift-p"], workspace::AddProject),
+    command!("rename_session", "Rename this session", Projects, WS, [], workspace::RenameSession),
+    command!("archive_session", "Archive this session", Projects, WS, [], workspace::ArchiveSession),
+    command!("delete_session", "Delete this session", Projects, WS, [], workspace::DeleteSession),
+    command!("council_plan", "Ask a council of models for a plan", Projects, WS, [], workspace::CouncilPlan),
+    command!("council_review", "Ask a council of models for a review", Projects, WS, [], workspace::CouncilReview),
+    command!("add_project", "Add project", Projects, WS, [], workspace::AddProject),
+    command!("rename_project", "Rename this project", Projects, WS, [], workspace::RenameProject),
+    command!("project_image", "Choose this project's image", Projects, WS, [], workspace::ProjectImage),
+    command!("remove_project", "Remove this project from TJ", Projects, WS, [], workspace::RemoveProject),
     command!("new_thread", "New thread in this project", Projects, WS, ["ctrl-shift-o"], workspace::NewThread),
     command!("new_worktree", "New thread in a new worktree", Projects, WS, ["ctrl-alt-w"], workspace::NewWorktree),
-    command!("remove_worktree", "Remove this worktree", Projects, WS, ["ctrl-alt-x"], workspace::RemoveWorktree),
+    command!("remove_worktree", "Remove this worktree", Projects, WS, [], workspace::RemoveWorktree),
     command!("focus_agent", "Focus the agent's prompt box", Projects, WS, ["ctrl-shift-l"], workspace::FocusAgent),
     command!(
         "find",
@@ -116,7 +126,7 @@ pub static COMMANDS: &[Command] = &[
         workspace::SearchThreads
     ),
     command!("open_github", "Open the project's GitHub tab", Projects, WS, ["ctrl-shift-g"], workspace::OpenGitHub),
-    command!("project_commands", "Edit project commands", Projects, WS, ["ctrl-alt-u"], workspace::ProjectCommands),
+    command!("project_commands", "Edit project commands", Projects, WS, [], workspace::ProjectCommands),
     command!("run_project", "Run project", Projects, WS, ["ctrl-alt-r"], workspace::RunProject),
     command!("check_project", "Run project checks", Projects, WS, ["ctrl-alt-b"], workspace::CheckProject),
     command!(
@@ -135,7 +145,7 @@ pub static COMMANDS: &[Command] = &[
         "Open the project's ecosystem, or start one",
         Projects,
         WS,
-        ["ctrl-shift-e"],
+        [],
         workspace::OpenEcosystem
     ),
     command!(
@@ -165,7 +175,7 @@ pub static COMMANDS: &[Command] = &[
         "Show what changed while a message was answered",
         Projects,
         THREAD,
-        ["ctrl-alt-t"],
+        [],
         thread::TurnChanges
     ),
     command!("find_next", "Find in this thread, then go to the next match", Projects, THREAD, ["f3"], thread::FindNext),
@@ -186,7 +196,7 @@ pub static COMMANDS: &[Command] = &[
         crate::terminal::SendToAgent
     ),
     command!("settings", "Open settings", Window, WS, ["ctrl-,"], workspace::OpenSettings),
-    command!("open_usage", "Open the usage history", Window, WS_OR_USAGE, ["ctrl-shift-h"], workspace::OpenUsage),
+    command!("open_usage", "Open the usage history", Window, WS_OR_USAGE, [], workspace::OpenUsage),
     command!("toggle_sidebar", "Show or hide the sidebar", Window, WS, ["ctrl-shift-s"], workspace::ToggleSidebar),
     command!(
         "toggle_status",

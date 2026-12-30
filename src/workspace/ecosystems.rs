@@ -142,10 +142,16 @@ impl Workspace {
 
     /// The ecosystem of the project on show; one that's in none starts one.
     pub(super) fn open_ecosystem_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.active_project_id() else { return };
-        match self.ecosystem_for(&project) {
+        if let Some(project) = self.active_project_id() {
+            self.open_ecosystem_of(&project, window, cx);
+        }
+    }
+
+    /// The ecosystem of `project`; one that's in none starts one.
+    pub(super) fn open_ecosystem_of(&mut self, project: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match self.ecosystem_for(project) {
             Some(id) => self.open_ecosystem(&id, window, cx),
-            None => self.open_ecosystem_dialog(None, Some(project), window, cx),
+            None => self.open_ecosystem_dialog(None, Some(project.to_string()), window, cx),
         }
     }
 
@@ -256,23 +262,6 @@ impl Workspace {
                     true
                 })
         });
-    }
-
-    /// The ecosystem items of a project's right-click menu.
-    pub(super) fn ecosystem_items(&self, menu: PopupMenu, project: &str, workspace: &Entity<Self>) -> PopupMenu {
-        let owner = workspace.clone();
-        match self.ecosystem_for(project) {
-            Some(id) => menu.item(
-                PopupMenuItem::new("Open ecosystem")
-                    .on_click(move |_, window, cx| owner.update(cx, |w, cx| w.open_ecosystem(&id, window, cx))),
-            ),
-            None => {
-                let project = project.to_string();
-                menu.item(PopupMenuItem::new("New ecosystem…").on_click(move |_, window, cx| {
-                    owner.update(cx, |w, cx| w.open_ecosystem_dialog(None, Some(project.clone()), window, cx))
-                }))
-            }
-        }
     }
 
     /// What can be done with an ecosystem, from its row in the sidebar.

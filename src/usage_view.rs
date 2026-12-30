@@ -1231,7 +1231,7 @@ mod tests {
         let view = cx.update(|_, cx| shared(cx).unwrap());
         assert!(view.read_with(cx, |v, _| v.scanned.is_none()), "nothing is read until it's opened");
 
-        cx.simulate_keystrokes("ctrl-shift-h");
+        cx.dispatch_action(crate::workspace::OpenUsage);
         cx.run_until_parked();
         cx.update(|window, cx| {
             window.render_frame(cx);
@@ -1283,9 +1283,10 @@ mod tests {
             (f32::from(shown.width) - 1120.).abs() < 4. && (f32::from(shown.height) - 720.).abs() < 4.,
             "{shown:?}"
         );
-        cx.simulate_keystrokes("ctrl-shift-h");
+        cx.dispatch_action(crate::workspace::OpenUsage);
         assert!(!open(cx));
-        cx.simulate_keystrokes("ctrl-shift-h alt-2");
+        cx.dispatch_action(crate::workspace::OpenUsage);
+        cx.simulate_keystrokes("alt-2");
         assert!(open(cx));
         assert_eq!(report(cx).days.len(), 30);
         cx.simulate_keystrokes("escape");
