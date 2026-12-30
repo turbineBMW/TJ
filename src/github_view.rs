@@ -2197,7 +2197,6 @@ impl GitHubView {
             .border_b_1()
             .border_color(c.border)
             // The content's rounded top corners, so the tint follows them like the other tabs.
-            .rounded_t(px(crate::panes::CONTENT_RADIUS))
             .bg(linear_gradient(
                 100.,
                 linear_color_stop(c.accent.opacity(0.10), 0.),
@@ -4700,7 +4699,6 @@ impl Render for GitHubView {
             .relative()
             .track_focus(&self.focus)
             .size_full()
-            .rounded_t(px(crate::panes::CONTENT_RADIUS))
             .overflow_hidden()
             .bg(c.bg)
             .text_color(c.fg)

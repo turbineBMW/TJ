@@ -1270,7 +1270,6 @@ impl Render for NotesView {
             .size_full()
             .flex()
             .flex_col()
-            .rounded_t(px(crate::panes::CONTENT_RADIUS))
             .overflow_hidden()
             .bg(c.bg)
             .text_color(c.fg)

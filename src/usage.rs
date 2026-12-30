@@ -201,23 +201,23 @@ fn order(id: &str) -> u8 {
     }
 }
 
-/// How the status column names a window, and its emoji.
-pub fn label(window: &UsageWindow) -> (&'static str, String) {
+/// How the status column names a window.
+pub fn label(window: &UsageWindow) -> String {
     let scoped = |name: &str| match &window.scope {
         Some(scope) => format!("{name} · {scope}"),
         None => name.to_string(),
     };
     match window.id.as_str() {
-        "five_hour" => ("⏱️", "5-hour".into()),
-        "seven_day" => ("📅", "Weekly".into()),
-        "spend_daily" => ("💸", "Daily spend".into()),
-        "spend_weekly" => ("💸", "Weekly spend".into()),
-        "spend_monthly" => ("💳", "Monthly spend".into()),
-        id if id.starts_with("five_hour") => ("⏱️", scoped("5-hour")),
-        id if id.starts_with("seven_day") || id.starts_with("weekly") => ("📅", scoped("Weekly")),
-        id if id.starts_with("monthly") => ("🗓️", scoped("Monthly")),
-        id if id.starts_with("spend_") => ("💸", format!("{} spend", capitalize(&id["spend_".len()..]))),
-        id => ("📊", scoped(&capitalize(&id.replace('_', " ")))),
+        "five_hour" => "5-hour".into(),
+        "seven_day" => "Weekly".into(),
+        "spend_daily" => "Daily spend".into(),
+        "spend_weekly" => "Weekly spend".into(),
+        "spend_monthly" => "Monthly spend".into(),
+        id if id.starts_with("five_hour") => scoped("5-hour"),
+        id if id.starts_with("seven_day") || id.starts_with("weekly") => scoped("Weekly"),
+        id if id.starts_with("monthly") => scoped("Monthly"),
+        id if id.starts_with("spend_") => format!("{} spend", capitalize(&id["spend_".len()..])),
+        id => scoped(&capitalize(&id.replace('_', " "))),
     }
 }
 
@@ -371,10 +371,10 @@ mod tests {
 
     #[test]
     fn labels_and_amounts() {
-        assert_eq!(label(&window("five_hour", 0.0)).1, "5-hour");
-        assert_eq!(label(&window("spend_monthly", 0.0)).1, "Monthly spend");
+        assert_eq!(label(&window("five_hour", 0.0)), "5-hour");
+        assert_eq!(label(&window("spend_monthly", 0.0)), "Monthly spend");
         assert_eq!(
-            label(&UsageWindow { scope: Some("Fable".into()), ..window("weekly_scoped:Fable", 0.0) }).1,
+            label(&UsageWindow { scope: Some("Fable".into()), ..window("weekly_scoped:Fable", 0.0) }),
             "Weekly · Fable"
         );
         assert_eq!(money(271.4, "USD"), "$271");

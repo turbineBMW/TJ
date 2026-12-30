@@ -4073,8 +4073,8 @@ impl Workspace {
         let alpha = if overlay { 1.0 } else { crate::settings::sidebar_alpha(cx) };
         let sidebar_bg = theme.sidebar.opacity(alpha);
         // The selected thread is tinted like selected text, with the theme's accent. A hovered row
-        // is a faint card like the status column's sections; on a light theme a card reads
-        // lighter than a see-through frame, so it is shaded with the ink instead.
+        // is a faint card; on a light theme a card reads
+        // lighter than a see-through sidebar, so it is shaded with the ink instead.
         let card_alpha = if overlay { 0.5 } else { crate::settings::card_alpha(cx) };
         let hover_bg = if theme.is_dark() { accent_bg.opacity(card_alpha * 0.6) } else { fg.opacity(0.06) };
 
@@ -4144,7 +4144,7 @@ impl Workspace {
         let is_left = side == HoverOverlay::Sidebar;
         let id = if is_left { "sidebar-overlay" } else { "status-overlay" };
         let theme = cx.theme();
-        let (border, bg) = (theme.border, theme.sidebar);
+        let (border, bg) = (theme.border, if is_left { theme.sidebar } else { theme.background });
         let panel = v_flex()
             .flex_1()
             .w_full()
@@ -4152,13 +4152,7 @@ impl Workspace {
             .overflow_hidden()
             .bg(bg)
             .shadow_lg()
-            .map(|el| {
-                if is_left {
-                    el.border_r_1().border_t_1().rounded_tr(px(crate::panes::CONTENT_RADIUS))
-                } else {
-                    el.border_l_1().border_t_1().rounded_tl(px(crate::panes::CONTENT_RADIUS))
-                }
-            })
+            .map(|el| if is_left { el.border_r_1().border_t_1() } else { el.border_l_1().border_t_1() })
             .border_color(border)
             .child(inner);
 
@@ -4196,7 +4190,7 @@ impl Workspace {
     fn content_header(&self, layout: ChromeLayout, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (waiting, muted, fg) = (theme.warning, theme.muted_foreground, theme.foreground);
-        let (tab, tab_fg, shown) = (theme.tab, theme.tab_foreground, theme.tab_active);
+        let shown = theme.tab;
         let thread = self.active_thread().map(|t| t.read(cx));
         let title = thread.and_then(|t| t.title.clone()).unwrap_or_else(|| "New thread".into());
         // Work in progress shows in the sidebar and the composer; only a question for the user
@@ -4224,7 +4218,7 @@ impl Workspace {
 
         let in_ecosystem = self.active_project().is_some_and(|p| self.ecosystem_for(&p.id).is_some());
 
-        // Every action is its own round chip.
+        // Every action is a plain icon, filled only under the pointer.
         let danger = theme.danger;
         let notes_off =
             !self.active_project().and_then(|p| self.notes.read(cx).book(&p.id)).is_some_and(|b| b.notes_enabled);
@@ -4236,17 +4230,17 @@ impl Workspace {
                 .size(px(FLOAT_HEIGHT))
                 // In the middle of the bar, on the same line as the tabs.
                 .mb(px(FLOAT_INSET))
-                .rounded_full()
+                .rounded_md()
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                // Solid, like the tabs not on show; highlighted while a hover overlay is open.
+                // Highlighted while a hover overlay is open.
                 .map(|el| {
                     if active {
                         el.bg(shown).text_color(fg)
                     } else {
-                        el.bg(tab).text_color(tab_fg).hover(|el| el.bg(shown).text_color(fg))
+                        el.text_color(muted).hover(|el| el.bg(shown).text_color(fg))
                     }
                 })
                 .when_some(tip, |el, tip| {
@@ -4720,14 +4714,7 @@ impl Render for Workspace {
         let panes = self.active_project().and_then(|p| self.panes.get(&p.id)).cloned();
         let theme = cx.theme();
         let (bg, fg, danger) = (theme.background, theme.foreground, theme.danger);
-        // Around the content is the window's frame, like a browser's: the sidebar's colour,
-        // see-through with it. The top bar is part of it, with the tabs floating on it, and the
-        // content below is the theme's own background.
-        let alpha = crate::settings::sidebar_alpha(cx);
-        let frame = theme.sidebar.opacity(alpha);
-        let card_alpha = crate::settings::card_alpha(cx);
-        let card = theme.sidebar_accent.opacity(card_alpha);
-        let overlay_card = theme.sidebar_accent.opacity(0.5);
+        let border = theme.border;
 
         let layout = self.chrome_layout(window, cx);
         // Clear any stale hover overlay once its sidebar docks back in or disappears.
@@ -4745,15 +4732,15 @@ impl Render for Workspace {
             }
         }
 
-        // The thread's status sits in the frame at the right, under the top bar, mirroring the
-        // sidebar on the left, for whichever pane is focused.
+        // The thread's status sits at the right, under the top bar, for whichever pane is focused.
         let status = self
             .active_agent()
             .filter(|_| layout.status_docked)
-            .and_then(|agent| agent.update(cx, |a, cx| a.status_column(card, cx)));
+            .and_then(|agent| agent.update(cx, |a, cx| a.status_column(cx)))
+            .map(|column| div().flex_none().h_full().border_l_1().border_color(border).child(column));
 
-        // The window itself is transparent: only the content under the top bar paints an
-        // opaque background, so the sidebar and the frame can be see-through.
+        // The window itself is transparent, so the sidebar can be see-through. Everything beside
+        // it is painted opaque, in the theme's own background.
         let sidebar = layout.sidebar_docked.then(|| self.sidebar(false, window, cx).into_any_element());
         let overlay = match self.hover_overlay {
             Some(HoverOverlay::Sidebar) if layout.sidebar_auto_hidden => Some(self.hover_overlay_layer(
@@ -4763,7 +4750,7 @@ impl Render for Workspace {
             )),
             Some(HoverOverlay::Status) if layout.status_auto_hidden => self
                 .active_agent()
-                .and_then(|agent| agent.update(cx, |a, cx| a.status_column(overlay_card, cx)))
+                .and_then(|agent| agent.update(cx, |a, cx| a.status_column(cx)))
                 .map(|el| self.hover_overlay_layer(HoverOverlay::Status, el, cx)),
             _ => None,
         };
@@ -4822,21 +4809,19 @@ impl Render for Workspace {
             .text_color(fg)
             .children(sidebar)
             .child(
-                v_flex().flex_1().min_w_0().h_full().bg(frame).child(self.content_header(layout, cx)).child(
+                v_flex().flex_1().min_w_0().h_full().bg(bg).child(self.content_header(layout, cx)).child(
                     h_flex()
                         .flex_1()
                         .min_h_0()
                         .min_w_0()
+                        .border_t_1()
+                        .border_color(border)
                         .child(
                             v_flex()
                                 .flex_1()
                                 .h_full()
                                 .min_w_0()
-                                // Rounded at the top like a browser's page, so it sits in the
-                                // frame. The views in it round their own backgrounds to match.
-                                .rounded_t(px(crate::panes::CONTENT_RADIUS))
                                 .overflow_hidden()
-                                .bg(bg)
                                 .when_some(crate::accounts::cached_block_reason(cx, AgentKind::Claude), |el, reason| {
                                     el.child(
                                         h_flex()
@@ -5615,7 +5600,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_status_column_sits_in_the_frame_and_folds_when_the_window_is_narrow(cx: &mut TestAppContext) {
+    fn the_status_column_folds_when_the_window_is_narrow(cx: &mut TestAppContext) {
         let (window, workspace, paths, _) = open(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
         let thread = workspace.read_with(cx, |w, _| w.active_thread().unwrap());

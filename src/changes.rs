@@ -1237,7 +1237,6 @@ impl Render for ReviewView {
                         }
                     }))
             })
-            .rounded_t(px(crate::panes::CONTENT_RADIUS))
             .bg(bg)
             .child(
                 h_flex()
