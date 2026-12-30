@@ -6338,6 +6338,41 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(window, cx);
         let problem = workspace.read_with(cx, |w, _| w.problem.clone()).unwrap();
         assert!(problem.contains("the old file is kept as"), "{problem}");
+    #[gpui_kit::test]
+    fn merging_a_pull_request_goes_back_to_the_list(cx: &mut TestAppContext) {
+        let (window, workspace, _paths, _project) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|window, cx| window.render_frame(cx));
+        let project_id = workspace.read_with(cx, |w, _| w.state.projects[0].id.clone());
+        cx.simulate_keystrokes("ctrl-shift-g");
+        cx.run_until_parked();
+        let github = workspace.read_with(cx, |w, _| w.githubs.get(&project_id).cloned().unwrap());
+        let detail = |number: u64| {
+            crate::github::parse_detail(
+                &serde_json::json!({
+                    "number": number, "title": "Add a cache", "headRefName": "cache", "author": { "login": "me" },
+                    "body": "", "comments": [], "reviews": []
+                }),
+                &serde_json::json!([]),
+                String::new(),
+            )
+        };
+        let next = detail(13).pr;
+        github.update(cx, |g, cx| {
+            g.pretend_ready(cx);
+            g.pretend_pr(detail(12), cx);
+        });
+
+        // Another one picked while #11 was merging stays open.
+        github.update(cx, |g, cx| g.pretend_merged(11, vec![detail(12).pr, next.clone()], cx));
+        assert_eq!(github.read_with(cx, |g, _| g.picked()), (Some(12), false));
+
+        // Merging the open one shows the list, and the next one isn't opened in its place.
+        github.update(cx, |g, cx| g.pretend_merged(12, vec![next.clone()], cx));
+        assert_eq!(github.read_with(cx, |g, _| g.picked()), (None, true));
+        cx.update(|window, cx| window.render_frame(cx));
+    }
+
         let kept: Vec<_> = std::fs::read_dir(&paths.data_dir)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
