@@ -310,6 +310,8 @@ pub struct Card<'a> {
     pub took: Option<Duration>,
     /// The body's scroll position.
     pub scroll: &'a ScrollHandle,
+    /// Something to know about the call, shown even when the card is folded.
+    pub warning: Option<AnyElement>,
 }
 
 /// The tallest a terminal card's command and output are drawn; the rest opens in a dialog. The
@@ -579,7 +581,7 @@ pub struct Actions<T, E, Q> {
     pub quote: Q,
 }
 
-pub fn render<T, E, Q>(card: Card, window: &Window, cx: &App, actions: Actions<T, E, Q>) -> AnyElement
+pub fn render<T, E, Q>(mut card: Card, window: &Window, cx: &App, actions: Actions<T, E, Q>) -> AnyElement
 where
     T: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     E: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -678,6 +680,7 @@ where
         )
         .child(div().flex_shrink_0().child(mark));
 
+    let warning = card.warning.take();
     let body = if !card.expanded {
         None
     } else if let Some(details) = card.details {
@@ -692,7 +695,7 @@ where
         .flatten()
         .map(clean);
     // The border's corners are round, so the parts that touch them are too.
-    let header_ends = card.now.is_none() && why.is_none() && body.is_none();
+    let header_ends = card.now.is_none() && why.is_none() && warning.is_none() && body.is_none();
 
     v_flex()
         .rounded_md()
@@ -727,6 +730,16 @@ where
                     .text_sm()
                     .text_color(look.subtle)
                     .child(why),
+            )
+        })
+        .when_some(warning, |el, warning| {
+            el.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .bg(theme.warning.opacity(0.1))
+                    .when(body.is_none(), |el| el.rounded_b(INNER_RADIUS))
+                    .child(warning),
             )
         })
         .when_some(body, |el, body| {

@@ -578,6 +578,10 @@ pub struct State {
     /// The pull requests threads watch, by thread. Local too, so only one machine acts on them.
     #[serde(skip)]
     pub watches: BTreeMap<String, crate::watch::Watch>,
+    /// When each thread last edited each file, in Unix milliseconds, until the edit is committed.
+    /// Files are this machine's.
+    #[serde(skip)]
+    pub edits: Edits,
     /// Projects whose folder isn't on this machine (another machine's, or on a drive not
     /// mounted): kept with their threads, their files left as they are, but not in the sidebar
     /// until the folder turns up ([`State::show_found`]).
@@ -586,6 +590,9 @@ pub struct State {
     #[serde(skip)]
     disk: OnDisk,
 }
+
+/// By file, then by thread: when it was last edited.
+pub type Edits = BTreeMap<PathBuf, BTreeMap<String, u64>>;
 
 /// What this machine last read or wrote, to tell what changed here from what changed on disk.
 #[derive(Clone, Debug, Default)]
@@ -643,6 +650,8 @@ struct LocalFile {
     commands: BTreeMap<String, crate::delivery::Commands>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     watches: BTreeMap<String, crate::watch::Watch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    edits: Edits,
     /// Each project's tabs, by project id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     areas: BTreeMap<String, AreaLayout>,
@@ -948,6 +957,7 @@ impl State {
                 councils: legacy.councils,
                 commands: BTreeMap::new(),
                 watches: BTreeMap::new(),
+                edits: BTreeMap::new(),
                 areas: BTreeMap::new(),
             };
         }
@@ -982,6 +992,7 @@ impl State {
         self.councils = local.councils;
         self.commands = local.commands;
         self.watches = local.watches;
+        self.edits = local.edits;
     }
 
     /// Hide the projects whose folder isn't on this machine. Done at start, not while TJ runs:
@@ -1188,6 +1199,7 @@ impl State {
             councils: self.councils.clone(),
             commands: self.commands.clone(),
             watches: self.watches.clone(),
+            edits: self.edits.clone(),
             areas: all().filter_map(|p| Some((p.id.clone(), p.area_layout()?))).collect(),
         }
     }

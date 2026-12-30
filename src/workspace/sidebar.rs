@@ -548,7 +548,11 @@ impl Workspace {
         let selected = self.active.as_deref() == Some(thread.id.as_str());
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let place = self.session_place(project);
-        let tip = format!("{title}\n{place} · {}", thread.agent.label());
+        let shared = self.shared_files(&thread.id);
+        let mut tip = format!("{title}\n{place} · {}", thread.agent.label());
+        if let Some(shared) = &shared {
+            tip.push_str(&shared.tip(&project.path));
+        }
         let editing = self.rename_box(&RenameTarget::Thread(thread.id.clone()), cx);
         let main = self.listed_as(project);
         let agent_kind = self.threads.get(&thread.id).map_or(thread.agent, |t| t.read(cx).agent_kind);
@@ -620,7 +624,23 @@ impl Workspace {
                             .gap_2()
                             .text_xs()
                             .text_color(muted)
-                            .child(div().flex_1().min_w_0().truncate().child(council.unwrap_or(place)))
+                            .map(|el| match shared.filter(|_| council.is_none()) {
+                                Some(shared) => {
+                                    let warning = cx.theme().warning;
+                                    let mark = format!("session-shared-{}", thread.id);
+                                    el.child(
+                                        h_flex()
+                                            .debug_selector(move || mark)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .text_color(warning)
+                                            .child(Icon::new(IconName::TriangleAlert).xsmall().flex_none())
+                                            .child(div().flex_1().min_w_0().truncate().child(shared.line())),
+                                    )
+                                }
+                                None => el.child(div().flex_1().min_w_0().truncate().child(council.unwrap_or(place))),
+                            })
                             .child(
                                 div()
                                     .id(SharedString::from(format!("close-session-{}", thread.id)))

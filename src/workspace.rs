@@ -32,8 +32,8 @@ use crate::settings::Settings;
 use crate::store::SplitDirection;
 use crate::store::{self, Accounts, Paths, State};
 use crate::thread::{
-    self, Backend, MenuContext, Status, ThreadAction, ThreadChanged, ThreadNeedsYou, ThreadOpenedPrs, ThreadSent,
-    ThreadSetup, ThreadView,
+    self, Backend, MenuContext, Status, ThreadAction, ThreadChanged, ThreadEdited, ThreadNeedsYou, ThreadOpenedPrs,
+    ThreadSent, ThreadSetup, ThreadView,
 };
 use gpui_kit::assets::IconName;
 
@@ -43,6 +43,7 @@ mod ecosystems;
 mod places;
 mod project_commands;
 mod rewind;
+mod shared_files;
 pub(crate) mod sidebar;
 mod watching;
 mod worktrees;
@@ -365,6 +366,10 @@ pub struct Workspace {
     /// Projects where something just happened (a turn ended, say): their next check comes as
     /// soon as a lively project's would.
     dirty_nudged: HashSet<String>,
+    /// The threads already warned about a file they share, so only the first edit's card says so.
+    shared_warned: HashSet<(String, PathBuf)>,
+    /// Edits saved by earlier runs were compared with Git.
+    edits_checked: bool,
     /// Per account: the models `claude` offers it (loaded once, in the background).
     models: HashMap<String, Vec<crate::agent::ModelChoice>>,
     councils: HashMap<(String, crate::council::Kind), Entity<council_view::Council>>,
@@ -536,6 +541,8 @@ impl Workspace {
             dirty_checking: false,
             dirty_checked: HashMap::new(),
             dirty_nudged: HashSet::new(),
+            shared_warned: HashSet::new(),
+            edits_checked: false,
             models: HashMap::new(),
             councils: HashMap::new(),
             agy_models: None,
@@ -1001,6 +1008,10 @@ impl Workspace {
                 cx.subscribe(&thread, move |this, _, event: &ThreadOpenedPrs, cx| this.track_prs(&id, event, cx)),
             );
             let id = thread_id.to_string();
+            self._subscriptions.push(
+                cx.subscribe(&thread, move |this, _, event: &ThreadEdited, cx| this.thread_edited(&id, event, cx)),
+            );
+            let id = thread_id.to_string();
             self._subscriptions.push(cx.subscribe(&thread, move |this, _, _: &ThreadSent, cx| {
                 this.mobile_events.remove(&id);
                 this.state.touch_thread(&id);
@@ -1031,6 +1042,7 @@ impl Workspace {
                         ThreadAction::Council(kind, prompt) => this.open_council(&id, *kind, prompt, window, cx),
                         ThreadAction::Resume => this.open_resume(&id, window, cx),
                         ThreadAction::Watch(target) => this.watch(&id, target.clone(), window, cx),
+                        ThreadAction::NewWorktree => this.new_worktree_here(window, cx),
                         ThreadAction::Rewind(message) => this.open_rewind(&id, *message, window, cx),
                         ThreadAction::TurnChanges(message) => this.show_turn_changes(&id, *message, window, cx),
                     }
@@ -2314,6 +2326,7 @@ impl Workspace {
                     }
                     this.dirty_checked.insert(id, checked);
                 }
+                this.check_edits(cx);
                 if changed {
                     this.sync_git_watches();
                     cx.notify();

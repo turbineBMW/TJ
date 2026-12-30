@@ -123,6 +123,24 @@ pub fn checkout_status(root: &Path) -> CheckoutStatus {
     }
 }
 
+/// Whether a file has uncommitted changes, and when it was last committed (Unix seconds, 0 for no
+/// commit since `since`, which keeps Git from walking the whole history). `None` when there's
+/// nothing uncommitted in it, or Git doesn't track what's there. Blocking.
+pub fn uncommitted(file: &Path, since: u64) -> Option<u64> {
+    let (folder, name) = (file.parent()?, file.file_name()?.to_str()?);
+    let ask = |args: &[&str]| {
+        let args = [&["--no-optional-locks", "--literal-pathspecs"], args, &["--", name]].concat();
+        let out = git(folder, &args).ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    if ask(&["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
+        return None;
+    }
+    // Fails before the first commit.
+    let last = ask(&["log", "-1", "--format=%ct", &format!("--since=@{since}")]);
+    Some(last.and_then(|at| at.parse().ok()).unwrap_or(0))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviewScope {
     Local,
@@ -1408,6 +1426,27 @@ mod tests {
         assert_eq!(checkout_status(&dir), Dirty);
         assert!(git(&dir, &["add", "-A"]).unwrap().status.success());
         assert_eq!(checkout_status(&dir), Dirty);
+    }
+
+    #[test]
+    fn a_file_is_uncommitted_until_its_last_change_is_in_a_commit() {
+        use super::uncommitted;
+        let dir = repo();
+        let file = dir.join("new/one [1].rs");
+        fs::create_dir_all(dir.join("new")).unwrap();
+        fs::write(&file, "1\n").unwrap();
+        assert_eq!(uncommitted(&file, 1), Some(0), "before the first commit");
+        commit_all(&dir);
+        assert_eq!(uncommitted(&file, 1), None);
+        fs::write(&file, "2\n").unwrap();
+        let committed = uncommitted(&file, 1).unwrap();
+        assert!(committed > 0, "changed again since a commit");
+        assert_eq!(uncommitted(&file, committed), Some(committed));
+        assert_eq!(uncommitted(&file, committed + 60), Some(0), "older commits aren't looked for");
+        fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(dir.join("a.log"), "x").unwrap();
+        assert_eq!(uncommitted(&dir.join("a.log"), 1), None, "ignored");
+        assert_eq!(uncommitted(&dir.join("gone/a.rs"), 1), None);
     }
 
     #[test]
