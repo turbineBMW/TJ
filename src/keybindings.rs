@@ -101,7 +101,7 @@ pub static COMMANDS: &[Command] = &[
     command!("focus_agent", "Focus the agent's prompt box", Projects, WS, ["ctrl-shift-l"], workspace::FocusAgent),
     command!(
         "find",
-        "Go to any session, project, branch or worktree",
+        "Go to any session, project or branch, or run a command",
         Projects,
         WS_OR_SWITCHER,
         ["ctrl-space"],
@@ -241,6 +241,10 @@ pub fn command(id: &str) -> Option<&'static Command> {
 }
 
 impl Command {
+    pub fn action(&self) -> Box<dyn Action> {
+        (self.action)()
+    }
+
     pub fn defaults(&self) -> Vec<String> {
         self.defaults.iter().map(|k| normalize(k).unwrap_or_else(|| k.to_string())).collect()
     }
