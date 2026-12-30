@@ -2198,7 +2198,7 @@ mod tests {
         assert_eq!(windows[2].id, "seven_day:other");
         assert_eq!(windows[2].utilization, 0.125);
         assert!(crate::usage::shown(&windows[2]));
-        assert_eq!(crate::usage::label(&windows[2]).1, "Weekly · Other model");
+        assert_eq!(crate::usage::label(&windows[2]), "Weekly · Other model");
         assert!(codex_windows(&json!({})).is_err());
     }
 
@@ -2226,8 +2226,8 @@ mod tests {
         assert!(windows.iter().all(|w| w.always_shown && crate::usage::shown(w)));
         // The untouched group: nothing used, no reset time.
         assert_eq!((windows[2].utilization, windows[2].resets_at), (0.0, None));
-        assert_eq!(crate::usage::label(&windows[1]).1, "5-hour · Gemini");
-        assert_eq!(crate::usage::label(&windows[2]).1, "Weekly · Claude and GPT");
+        assert_eq!(crate::usage::label(&windows[1]), "5-hour · Gemini");
+        assert_eq!(crate::usage::label(&windows[2]), "Weekly · Claude and GPT");
     }
 
     #[test]

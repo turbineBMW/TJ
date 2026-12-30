@@ -117,7 +117,7 @@ impl Settings {
         Ok(())
     }
 
-    /// Whether the sidebar and frame are drawn see-through: the saved switch, except while the
+    /// Whether the sidebar is drawn see-through: the saved switch, except while the
     /// system is in power-saver (`power_profile`), which turns the compositor's blur off, so
     /// they are drawn opaque until it ends. The saved switch itself doesn't change.
     pub fn draws_transparent(&self, power_saver: bool) -> bool {
@@ -129,8 +129,8 @@ impl Settings {
         if self.draws_transparent(power_saver) { self.sidebar_opacity.clamp(Self::MIN_OPACITY, 1.0) } else { 1.0 }
     }
 
-    /// How opaque a card on the frame is (the selected thread, the status column's sections):
-    /// half the frame's own opacity, so it stays see-through with it.
+    /// How opaque a hovered row on the sidebar is: half the sidebar's own opacity, so it stays
+    /// see-through with it.
     pub fn card_alpha(&self, power_saver: bool) -> f32 {
         self.sidebar_alpha(power_saver) * 0.5
     }
@@ -141,7 +141,7 @@ pub fn sidebar_alpha(cx: &gpui_kit::App) -> f32 {
     cx.try_global::<Settings>().map_or(1.0, |s| s.sidebar_alpha(crate::power_profile::power_saver(cx)))
 }
 
-/// How opaque a card on the frame is drawn now (see `Settings::card_alpha`).
+/// How opaque a hovered row on the sidebar is drawn now (see `Settings::card_alpha`).
 pub fn card_alpha(cx: &gpui_kit::App) -> f32 {
     cx.try_global::<Settings>().map_or(0.5, |s| s.card_alpha(crate::power_profile::power_saver(cx)))
 }
@@ -176,7 +176,7 @@ mod tests {
         assert_eq!(Settings::default().usage_refresh_secs(), 900);
         assert_eq!(Settings { usage_refresh_minutes: 0, ..Default::default() }.usage_refresh_secs(), 0);
         assert_eq!(settings.sidebar_alpha(false), 0.6);
-        assert_eq!(settings.card_alpha(false), 0.3, "cards are half as opaque as the frame");
+        assert_eq!(settings.card_alpha(false), 0.3, "rows are half as opaque as the sidebar");
         assert_eq!(Settings::default().sidebar_alpha(false), 1.0, "off means opaque");
         assert_eq!(Settings { transparent_sidebar: true, sidebar_opacity: 0.0, ..settings }.sidebar_alpha(false), 0.3);
     }

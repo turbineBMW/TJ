@@ -2,10 +2,8 @@
 //! another thread swaps what's in it; the panes and terminals around it stay as they are.
 //!
 //! It also builds the thread's status column (the overview, the thread's background shells and
-//! subagents,
-//! the project's changed files and the agent's numbers), which the workspace shows at the right of the window, in the frame like the
-//! sidebar, whichever pane is focused. The changes and the numbers are cards in the sidebar's
-//! selected-row colour.
+//! subagents, the project's changed files and the agent's numbers), which the workspace shows at
+//! the right of the window, whichever pane is focused.
 
 use std::path::PathBuf;
 
@@ -102,15 +100,15 @@ impl AgentSlot {
         self.thread.is_some()
     }
 
-    /// The status column for the thread shown: the overview on top, straight on the frame like
-    /// the sidebar's projects, then the changed files and the agent's numbers at the bottom as
-    /// cards of `card` colour.
-    pub fn status_column(&self, card: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The status column for the thread shown: the overview on top, then the changed files
+    /// and the agent's numbers at the bottom, with a line over each.
+    pub fn status_column(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.has_status() {
             return None;
         }
         let view = self.thread()?.clone();
-        let section = |el: Stateful<Div>| el.flex_none().rounded_lg().overflow_hidden().bg(card);
+        let border = cx.theme().border;
+        let section = |el: Stateful<Div>| el.flex_none().overflow_hidden().border_t_1().border_color(border);
         Some(
             v_flex()
                 .id("status")
@@ -118,18 +116,14 @@ impl AgentSlot {
                 .w(px(STATUS_WIDTH))
                 .flex_none()
                 .h_full()
-                .gap_2()
-                .px_2()
-                .pb_2()
                 // Size the lists against the space left after Usage, including its optional meters.
                 .child(
                     v_flex()
                         .flex_1()
                         .min_h_0()
-                        .gap_2()
                         .child(self.overview(&view, cx).flex_1().min_h_0().test_support())
-                        .children(self.activity_list(&view, card, cx).map(section))
-                        .children(self.changes_list(&view, card, cx).map(section)),
+                        .children(self.activity_list(&view, cx).map(section))
+                        .children(self.changes_list(&view, cx).map(section)),
                 )
                 .child(section(self.metrics(&view, cx)).test_support())
                 .into_any_element(),
@@ -165,7 +159,7 @@ impl AgentSlot {
                 .text_sm()
                 .text_color(color)
                 .when(task.done, |el| el.text_xs())
-                .when(active, |el| el.text_base().font_weight(FontWeight::BOLD).py_1())
+                .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
                 .child(div().w_4().flex_none().child(mark))
                 .child(div().flex_1().min_w_0().child(task.text.clone()))
         });
@@ -267,38 +261,22 @@ impl AgentSlot {
         };
         let bar = |fraction: f64, color: Hsla| {
             let fraction = fraction.clamp(0.0, 1.0) as f32;
-            let hot = color == danger || color == warning;
-            div().h(px(6.)).w_full().rounded_full().bg(muted.opacity(0.18)).child(
+            div().h(px(4.)).w_full().rounded_full().bg(muted.opacity(0.18)).child(
                 div()
                     .h_full()
                     .rounded_full()
                     .w(relative(fraction))
-                    .when(fraction > 0.0, |el| el.min_w(px(6.)))
-                    .bg(linear_gradient(90., linear_color_stop(color.opacity(0.55), 0.), linear_color_stop(color, 1.)))
-                    .when(hot, |el| {
-                        el.shadow(vec![BoxShadow {
-                            color: color.opacity(0.6),
-                            offset: point(px(0.), px(0.)),
-                            blur_radius: px(6.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                    }),
+                    .when(fraction > 0.0, |el| el.min_w(px(4.)))
+                    .bg(color),
             )
         };
-        let meter = |emoji: &'static str,
-                     name: String,
-                     value: String,
-                     note: Option<String>,
-                     fraction: Option<f64>,
-                     color: Hsla| {
+        let meter = |name: String, value: String, note: Option<String>, fraction: Option<f64>, color: Hsla| {
             v_flex()
                 .gap_1()
                 .child(
                     h_flex()
                         .gap_1p5()
                         .text_xs()
-                        .child(div().w(px(18.)).child(emoji))
                         .child(div().text_color(fg).font_weight(FontWeight::MEDIUM).child(name))
                         .child(div().flex_1())
                         .children(note.map(|note| div().text_color(muted).child(note)))
@@ -315,7 +293,7 @@ impl AgentSlot {
 
         let mut rows = Vec::new();
         for (ix, window) in account.windows.iter().filter(|w| crate::usage::shown(w)).enumerate() {
-            let (emoji, name) = crate::usage::label(window);
+            let name = crate::usage::label(window);
             // A window that has reset since it was reported has nothing used yet.
             let reset = window.resets_at.is_some_and(|at| at <= now);
             let fraction = if reset { 0.0 } else { window.utilization };
@@ -341,7 +319,7 @@ impl AgentSlot {
                 None => (format!("{:.0}%", fraction * 100.0), resets),
             };
             let capped = window.spend.as_ref().is_none_or(|s| s.limit.is_some());
-            rows.push(meter(emoji, name, value, note, capped.then_some(fraction), color).into_any_element());
+            rows.push(meter(name, value, note, capped.then_some(fraction), color).into_any_element());
         }
         // Always shown: empty until the first turn, with the model's window once it's known.
         let (value, note, fraction) = match context {
@@ -353,7 +331,7 @@ impl AgentSlot {
             (_, None) => ("—".to_string(), "after the first message".to_string(), 0.0),
         };
         rows.push(
-            meter("🧠", "Context".into(), value, Some(note), Some(fraction), tone(ansi[12], fraction, None))
+            meter("Context".into(), value, Some(note), Some(fraction), tone(ansi[12], fraction, None))
                 .into_any_element(),
         );
         if cost > 0.0 {
@@ -363,7 +341,7 @@ impl AgentSlot {
             let approx = if estimated { "≈" } else { "" };
             let amount = if cost < 1.0 { format!("{approx}${cost:.3}") } else { format!("{approx}${cost:.2}") };
             let note = estimated.then(|| "estimate".to_string());
-            rows.push(meter("💵", "This thread".into(), amount, note, None, fg).into_any_element());
+            rows.push(meter("This thread".into(), amount, note, None, fg).into_any_element());
         }
         let plan = account.plan.as_deref().map(crate::accounts::format_plan);
         let badge_color = if claude_blocked { danger } else { primary };
@@ -379,7 +357,7 @@ impl AgentSlot {
             .border_color(badge_color.opacity(0.35))
             .text_xs()
             .text_color(badge_color)
-            .child(if claude_blocked { "⚠" } else { "👤" })
+            .children(claude_blocked.then_some("⚠"))
             .child(account_name)
             .children(if claude_blocked {
                 Some(div().font_weight(FontWeight::SEMIBOLD).child("· Paused"))
@@ -443,14 +421,14 @@ impl AgentSlot {
     /// The thread's background shells and subagents still running, newest first; none when
     /// nothing is. One opens in a dialog with its output, where ← and → reach the finished
     /// ones too.
-    fn activity_list(&self, view: &Entity<ThreadView>, card: Hsla, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn activity_list(&self, view: &Entity<ThreadView>, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let mut items = view.read(cx).activity(true);
         items.retain(|item| item.state == State::Running);
         if items.is_empty() {
             return None;
         }
         let theme = cx.theme();
-        let (muted, accent) = (theme.muted_foreground, theme.primary);
+        let (muted, accent, hover) = (theme.muted_foreground, theme.primary, theme.list_hover);
         let running = items.len();
         let rows: Vec<_> = items
             .into_iter()
@@ -465,7 +443,7 @@ impl AgentSlot {
                     .px_3()
                     .py_0p5()
                     .cursor_pointer()
-                    .hover(|el| el.bg(card))
+                    .hover(|el| el.bg(hover))
                     .on_click(move |_, window, cx| {
                         thread.update(cx, |t, cx| t.open_activity(&id, window, cx)).ok();
                     })
@@ -518,14 +496,14 @@ impl AgentSlot {
 
     /// The project's uncommitted changes; a dot marks files this thread edited. A file opens
     /// the review of just that file; **View all** (with more than one) opens all of them.
-    fn changes_list(&self, view: &Entity<ThreadView>, card: Hsla, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn changes_list(&self, view: &Entity<ThreadView>, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let touched = crate::changes::touched_relative(&self.project_dir, &view.read(cx).touched);
         let model = self.changes.read(cx);
         if !model.changes.is_repo || model.changes.files.is_empty() {
             return None;
         }
         let theme = cx.theme();
-        let (muted, accent) = (theme.muted_foreground, theme.primary);
+        let (muted, accent, hover) = (theme.muted_foreground, theme.primary, theme.list_hover);
         let (added, deleted, modified) = (theme.success, theme.danger, theme.warning);
         let mono = theme.mono_font_family.clone();
         let rows = model.changes.files.iter().enumerate().map(|(ix, file)| {
@@ -548,8 +526,7 @@ impl AgentSlot {
                 .h(rems(CHANGE_ROW))
                 .flex_none()
                 .cursor_pointer()
-                // One more layer of the card's colour.
-                .hover(|el| el.bg(card))
+                .hover(|el| el.bg(hover))
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(AgentSlotEvent::OpenReview(Some(path.clone())))))
                 .child(div().w_3().text_xs().font_family(mono.clone()).text_color(color).child(file.kind.letter()))
                 .child(

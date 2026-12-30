@@ -5093,7 +5093,6 @@ impl ThreadView {
             }))
             .relative()
             .size_full()
-            .rounded_t(px(crate::panes::CONTENT_RADIUS))
             .bg(bg)
             .children(self.render_find(cx))
             .child(
@@ -5552,7 +5551,6 @@ impl ThreadView {
             .and_then(|(owner, id)| owner.update(cx, |w, cx| w.recent_threads(id, window, cx)).ok().flatten());
         v_flex()
             .size_full()
-            .rounded_t(px(crate::panes::CONTENT_RADIUS))
             .bg(bg)
             .items_center()
             .id("thread-intro")

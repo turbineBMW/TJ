@@ -687,17 +687,15 @@ impl Panes {
         self.tabs.iter().enumerate().find_map(|(ix, tab)| tab.root.find(&matches).map(|p| (ix, p.id)))
     }
 
-    /// The tabs for the top bar, each floating on the frame and titled after its focused pane;
+    /// The tabs for the top bar, each titled after its focused pane;
     /// the one on show stands out by its colour. `favicon` goes on the tab showing the agent.
     pub fn header_tabs(&self, this: Entity<Self>, favicon: Option<AnyElement>, cx: &App) -> Option<AnyElement> {
         if self.tabs.is_empty() {
             return None;
         }
         let theme = cx.theme();
-        let (fg, muted, shown) = (theme.foreground, theme.muted_foreground, theme.tab_active);
-        // Every tab floats on the see-through frame, solid: the one on show stands out with
-        // `tab_active`, the others sit recessed in `tab`; hovering one lifts it to the shown colour.
-        let (tab_bg, tab_fg) = (theme.tab, theme.tab_foreground);
+        // Flat on the top bar: only the tab on show is filled, and one the pointer is over, faintly.
+        let (fg, muted, shown) = (theme.foreground, theme.muted_foreground, theme.tab);
         let mut favicon = favicon;
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let view = tab.view();
@@ -735,12 +733,12 @@ impl Panes {
                 .cursor_pointer()
                 .h(px(FLOAT_HEIGHT))
                 .mb(px(FLOAT_INSET))
-                .rounded_lg()
+                .rounded_md()
                 .map(|el| {
                     if active {
                         el.text_color(fg).bg(shown)
                     } else {
-                        el.text_color(tab_fg).bg(tab_bg).hover(|el| el.bg(shown).text_color(fg))
+                        el.text_color(muted).hover(|el| el.bg(shown.opacity(0.5)).text_color(fg))
                     }
                 })
                 .on_click(move |_, window, cx| activate.update(cx, |p, cx| p.select_tab(tab_id, window, cx)))
@@ -1214,28 +1212,21 @@ impl Panes {
         }
     }
 
-    /// `outer` is which of the content's top corners the node reaches, where the panes round theirs.
-    fn render_node(&self, node: &Node, path: Vec<bool>, outer: Corners, cx: &mut Context<Self>) -> AnyElement {
+    fn render_node(&self, node: &Node, path: Vec<bool>, cx: &mut Context<Self>) -> AnyElement {
         let child_path = |second: bool| path.iter().copied().chain([second]).collect::<Vec<_>>();
         // A pane being dragged is out of the layout until it's let go, as if already taken out:
         // its sibling has its place, and the shadow shows exactly where it will land.
         let dragged = self.dragging.as_ref().filter(|_| cx.has_active_drag()).map(|d| d.pane);
         let is_dragged = |node: &Node| matches!(node, Node::Pane(pane) if Some(pane.id) == dragged);
         match node {
-            Node::Pane(pane) => self.render_pane(pane, outer, cx),
-            Node::Split { first, second, .. } if is_dragged(first) => {
-                self.render_node(second, child_path(true), outer, cx)
-            }
-            Node::Split { first, second, .. } if is_dragged(second) => {
-                self.render_node(first, child_path(false), outer, cx)
-            }
+            Node::Pane(pane) => self.render_pane(pane, cx),
+            Node::Split { first, second, .. } if is_dragged(first) => self.render_node(second, child_path(true), cx),
+            Node::Split { first, second, .. } if is_dragged(second) => self.render_node(first, child_path(false), cx),
             Node::Split { direction, ratio, first, second } => {
                 let (border, accent) = (cx.theme().border, cx.theme().primary);
                 let across = *direction == SplitDirection::Right;
-                let (a, b) = (
-                    self.render_node(first, child_path(false), outer.first(across), cx),
-                    self.render_node(second, child_path(true), outer.second(across), cx),
-                );
+                let (a, b) =
+                    (self.render_node(first, child_path(false), cx), self.render_node(second, child_path(true), cx));
                 let path: Rc<[bool]> = path.into();
                 let key = path.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>();
                 // A strip to grab between the two sides, with a 1px line down its middle. It lies
@@ -1326,7 +1317,7 @@ impl Panes {
         }
     }
 
-    fn render_pane(&self, pane: &Pane, outer: Corners, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pane(&self, pane: &Pane, cx: &mut Context<Self>) -> AnyElement {
         let (accent, border) = (cx.theme().primary, cx.theme().border);
         let tab = self.tabs.get(self.active);
         let split = tab.is_some_and(|t| matches!(t.root, Node::Split { .. }));
@@ -1413,11 +1404,7 @@ impl Panes {
         v_flex()
             .size_full()
             .relative()
-            .when_some(fill, |el, fill| {
-                el.bg(fill)
-                    .when(outer.left, |el| el.rounded_tl(px(CONTENT_RADIUS)))
-                    .when(outer.right, |el| el.rounded_tr(px(CONTENT_RADIUS)))
-            })
+            .when_some(fill, |el, fill| el.bg(fill))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -1513,32 +1500,7 @@ fn view_label(view: &View, cx: &App) -> (String, Option<Hsla>) {
     }
 }
 
-/// Which of the content's rounded top corners a node of the split reaches.
-#[derive(Clone, Copy)]
-struct Corners {
-    left: bool,
-    right: bool,
-}
-
-impl Corners {
-    /// The first (left or upper) side's corners: side by side, it loses the right one; stacked,
-    /// it keeps both.
-    fn first(self, across: bool) -> Self {
-        Corners { right: self.right && !across, ..self }
-    }
-
-    /// The second (right or lower) side's corners: side by side, it loses the left one; stacked,
-    /// it's below the top and has none.
-    fn second(self, across: bool) -> Self {
-        if across { Corners { left: false, ..self } } else { Corners { left: false, right: false } }
-    }
-}
-
-/// The content's top corners, where it meets the top bar, like a browser's page. Views that
-/// paint their own background round it to match.
-pub const CONTENT_RADIUS: f32 = 10.0;
-
-/// How tall the top bar's floating things are (tabs not on show, round buttons), and the gap
+/// How tall the top bar's tabs and buttons are, and the gap
 /// above and below them, so they sit in the middle of the bar, level with the sidebar's buttons.
 pub const FLOAT_HEIGHT: f32 = 30.0;
 pub const FLOAT_INSET: f32 = 8.0;
@@ -1570,7 +1532,7 @@ impl Render for Panes {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let body = match self.tabs.get(self.active) {
-            Some(tab) => self.render_node(&tab.root, Vec::new(), Corners { left: true, right: true }, cx),
+            Some(tab) => self.render_node(&tab.root, Vec::new(), cx),
             None => v_flex()
                 .size_full()
                 .items_center()
