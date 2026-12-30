@@ -1,6 +1,10 @@
-//! The sidebar: the sessions the user has open, in the order they were opened, and the projects
-//! and ecosystems pinned under them, then as many of the others as there's room for. Nothing in it moves by itself, so a row stays where the hand
-//! last found it. Everything else is reached through the switcher (`switcher.rs`).
+//! The sidebar: the sessions the user has open, the latest activity first, and the projects and
+//! ecosystems pinned under them, then as many of the others as there's room for. Everything else is
+//! reached through the switcher (`switcher.rs`).
+//!
+//! A session goes to the top when it's messaged, or its agent asks something, finishes or stops.
+//! Looking at one moves nothing, nor does each step of a turn, so sessions at work side by side
+//! don't keep trading places.
 //!
 //! A session joins the list when it's opened, messaged or wants the user, and stays until it's
 //! closed. A new thread left without a word goes by itself. Both lists are this machine's own.
@@ -134,11 +138,22 @@ impl Workspace {
             })
     }
 
-    /// List a session, at the end, unless it already is.
+    /// List a session, at the top, unless it already is.
     pub(super) fn keep_open(&mut self, thread_id: &str) {
         let open = self.state.open_threads.get_or_insert_default();
         if !open.iter().any(|id| id == thread_id) {
-            open.push(thread_id.to_string());
+            open.insert(0, thread_id.to_string());
+        }
+    }
+
+    /// Something happened in a session: it goes to the top of the list, joining it if need be.
+    pub(super) fn bump(&mut self, thread_id: &str) {
+        let open = self.state.open_threads.get_or_insert_default();
+        open.retain(|id| id != thread_id);
+        open.insert(0, thread_id.to_string());
+        if self.active.as_deref() == Some(thread_id) {
+            // The row on show stays in view, past the label.
+            self.sidebar_scroll.scroll_to_item(1);
         }
     }
 
@@ -878,6 +893,8 @@ mod tests {
             w.add_project(&path, window, cx);
             let second = w.active.clone().unwrap();
             name(w, &second, "Second", cx);
+            // The first above the second, however they came to be listed.
+            w.bump(&first);
             [first, second]
         });
         settle(&mut cx);
@@ -934,7 +951,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn sessions_keep_their_place_and_are_reached_by_step_number_and_click(cx: &mut TestAppContext) {
+    fn looking_at_sessions_moves_none_and_they_are_reached_by_step_number_and_click(cx: &mut TestAppContext) {
         let (mut cx, workspace, paths, [first, second]) = two_sessions(cx);
         let cx = &mut cx;
         let listed = open(&workspace, cx);
@@ -963,8 +980,8 @@ mod tests {
         let cx = &mut cx;
         press("ctrl-shift-o", cx);
         let blank = active(&workspace, cx);
-        assert_eq!(open(&workspace, cx), [first.clone(), second.clone(), blank.clone()]);
-        press("ctrl-1", cx);
+        assert_eq!(open(&workspace, cx), [blank.clone(), first.clone(), second.clone()]);
+        press("ctrl-2", cx);
         assert_eq!(open(&workspace, cx), [first.clone(), second.clone()], "left without a word");
 
         // One with something typed in its prompt box stays.
@@ -973,8 +990,34 @@ mod tests {
         assert_ne!(draft, first);
         let view = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
         view.update_in(cx, |t, window, cx| t.set_prompt("Half a thought", window, cx));
-        press("ctrl-1", cx);
-        assert_eq!(open(&workspace, cx), [first, second, draft]);
+        press("ctrl-2", cx);
+        assert_eq!(open(&workspace, cx), [draft, first, second]);
+    }
+
+    #[gpui_kit::test]
+    fn activity_takes_a_session_to_the_top(cx: &mut TestAppContext) {
+        use crate::thread::{ThreadNeedsYou, ThreadSent};
+        let (mut cx, workspace, paths, [first, second]) = two_sessions(cx);
+        let cx = &mut cx;
+        // Its agent finishes, out of sight.
+        let view = |id: &str, cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.threads[id].clone());
+        let done = || ThreadNeedsYou { kind: AttentionKind::Finished, detail: String::new() };
+        view(&second, cx).update(cx, |_, cx| cx.emit(done()));
+        settle(cx);
+        assert_eq!(open(&workspace, cx), [second.clone(), first.clone()]);
+        assert_eq!(active(&workspace, cx), first, "the one on show stays on show");
+
+        // A message is sent.
+        view(&first, cx).update(cx, |_, cx| cx.emit(ThreadSent));
+        settle(cx);
+        assert_eq!(open(&workspace, cx), [first.clone(), second.clone()]);
+
+        // The one on show finishes too, and the order is kept.
+        press("ctrl-2", cx);
+        view(&second, cx).update(cx, |_, cx| cx.emit(done()));
+        settle(cx);
+        assert_eq!(open(&workspace, cx), [second.clone(), first.clone()]);
+        assert_eq!(State::load(&paths).unwrap().open_threads, Some(vec![second, first]));
     }
 
     #[gpui_kit::test]
@@ -990,7 +1033,7 @@ mod tests {
             w.needs_you(&first, &event, cx);
         });
         settle(cx);
-        assert_eq!(open(&workspace, cx), [second.clone(), first.clone()]);
+        assert_eq!(open(&workspace, cx), [first.clone(), second.clone()]);
         // By its button, there while the pointer is on its row, with another on show.
         let row = SharedString::from(format!("thread-{first}"));
         let spot = cx.update(|window, _| window.try_find(row).unwrap().bounds().center());

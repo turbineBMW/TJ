@@ -552,7 +552,7 @@ pub struct State {
     /// The sidebar is folded away (Ctrl+Shift+S, or the button at the left of the top bar).
     #[serde(default)]
     pub sidebar_collapsed: bool,
-    /// The threads open in the sidebar, in its order. `None` until the sidebar first fills it.
+    /// The threads open in the sidebar, the latest activity first. `None` until the sidebar first fills it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_threads: Option<Vec<String>>,
     /// The projects and ecosystems pinned to the sidebar, in its order: a project's id, or

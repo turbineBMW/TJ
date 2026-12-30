@@ -981,7 +981,7 @@ impl Workspace {
             self._subscriptions.push(cx.subscribe(&thread, move |this, _, _: &ThreadSent, cx| {
                 this.mobile_events.remove(&id);
                 this.state.touch_thread(&id);
-                this.keep_open(&id);
+                this.bump(&id);
                 this.save();
                 cx.notify();
             }));
@@ -1521,6 +1521,9 @@ impl Workspace {
     fn needs_you(&mut self, thread_id: &str, event: &ThreadNeedsYou, cx: &mut Context<Self>) {
         self.mobile_events.insert(thread_id.to_owned(), (event.kind, store::new_id()));
         if self.on_screen(thread_id, cx) {
+            self.bump(thread_id);
+            self.save();
+            cx.notify();
             return;
         }
         let Some(meta) = self.state.thread_mut(thread_id) else { return };
@@ -1530,7 +1533,7 @@ impl Workspace {
             a.kind == event.kind && a.kind != AttentionKind::Finished || a.kind.is_waiting() && event.kind.is_waiting()
         });
         meta.unseen = Some(Attention { kind: event.kind, detail: event.detail.clone(), at: store::now() });
-        self.keep_open(thread_id);
+        self.bump(thread_id);
         if !again {
             // A reminder about what it wanted before is out of date now.
             self.state.reminders.retain(|r| r.thread_id != thread_id);
