@@ -531,6 +531,28 @@ pub fn pull_request_of(token: &str, remote: &Remote, branch: &str) -> anyhow::Re
     Ok(found[0]["number"].as_u64())
 }
 
+/// The pull request `branch` of the repository itself is on: the open one, or the merged one it's
+/// still exactly at (`sha`), so a branch that has moved on since starts over.
+pub fn branch_pull_request(
+    token: &str,
+    remote: &Remote,
+    branch: &str,
+    sha: &str,
+) -> anyhow::Result<Option<PullRequest>> {
+    let slug = remote.slug();
+    let args = ["pr", "list", "-R", &slug, "--head", branch, "--state", "all", "-L", "20", "--json", LIST_FIELDS];
+    let list: Vec<Value> = serde_json::from_str(&run_gh(Some(token), &args, None)?)?;
+    Ok(pick_branch_pull_request(list.iter().map(parse_pull_request).collect(), sha))
+}
+
+fn pick_branch_pull_request(prs: Vec<PullRequest>, sha: &str) -> Option<PullRequest> {
+    let own = || prs.iter().filter(|p| !p.cross_repo);
+    own()
+        .find(|p| matches!(p.state, PrState::Open | PrState::Draft))
+        .or_else(|| own().find(|p| p.state == PrState::Merged && !sha.is_empty() && p.head_sha == sha))
+        .cloned()
+}
+
 const WATCH_FIELDS: &str = "number,title,author,headRefName,baseRefName,isDraft,state,isCrossRepository,reviewDecision,statusCheckRollup,additions,deletions,changedFiles,comments,labels,updatedAt,url,mergeable,reviews,headRefOid";
 
 /// What a watched pull request says now, and its line comments, as GitHub gives them.
@@ -2201,6 +2223,23 @@ diff --git a/y.rs b/y.rs\n--- a/y.rs\n+++ b/y.rs\n@@ -10,3 +12,4 @@ fn f()\n ctx
             list.iter().map(|b| (b.name.as_str(), b.remote_only)).collect::<Vec<_>>(),
             vec![("feat", true), ("main", false)]
         );
+    }
+
+    #[test]
+    fn a_branch_is_on_its_open_pull_request_or_the_merged_one_it_is_still_at() {
+        let pr = |number: u64, state: &str, sha: &str, fork: bool| {
+            parse_pull_request(&serde_json::json!({
+                "number": number, "state": state, "headRefOid": sha, "headRefName": "feat", "isCrossRepository": fork
+            }))
+        };
+        let pick = |prs: &[&PullRequest], sha: &str| {
+            super::pick_branch_pull_request(prs.iter().map(|p| (*p).clone()).collect(), sha).map(|p| p.number)
+        };
+        let (fork, merged, open) = (pr(9, "OPEN", "a", true), pr(8, "MERGED", "a", false), pr(7, "OPEN", "b", false));
+        assert_eq!(pick(&[&fork, &merged, &open], "a"), Some(7), "the open one wins; a fork's isn't ours");
+        assert_eq!(pick(&[&fork, &merged], "a"), Some(8));
+        assert_eq!(pick(&[&fork, &merged], "c"), None, "new commits since the merge start over");
+        assert_eq!(pick(&[&merged], ""), None);
     }
 
     #[test]

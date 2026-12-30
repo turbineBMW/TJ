@@ -1,7 +1,7 @@
 //! What "Fix in thread" and "Address in thread" put in the agent's prompt box: a failed CI job
 //! with its log, or review feedback on a pull request, written so the agent can act on it alone.
 
-use crate::github::{Job, LineComment, PullRequest, RunState, TimelineItem, WorkflowRun};
+use crate::github::{ChecksState, Job, LineComment, PullRequest, RunState, TimelineItem, WorkflowRun};
 use crate::terminal::fenced;
 
 /// Most log lines a chip carries; the end of the log is the part that says what went wrong.
@@ -31,6 +31,30 @@ fn quoted(text: &str) -> String {
         return "> (no text)".into();
     }
     text.lines().map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") }).collect::<Vec<_>>().join("\n")
+}
+
+/// The checks that failed on a pull request, for the agent to look up and fix.
+pub fn failed_checks(pr: &PullRequest, local_branch: Option<&str>) -> Option<(String, String)> {
+    let failed: Vec<_> = pr.checks.iter().filter(|c| c.state == ChecksState::Failing).collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let mut out = vec![
+        format!("Checks failed on pull request #{} ({}). Read their logs, find out why and fix it.", pr.number, pr.url),
+        String::new(),
+    ];
+    out.extend(failed.iter().map(|c| match &c.url {
+        Some(url) => format!("- {}: {} ({url})", c.name, c.status),
+        None => format!("- {}: {}", c.name, c.status),
+    }));
+    if let Some(note) = branch_note(local_branch, &pr.head) {
+        out.extend([String::new(), note]);
+    }
+    let label = match failed.as_slice() {
+        [one] => label("Failed check", &one.name),
+        many => format!("{} failed checks · #{}", many.len(), pr.number),
+    };
+    Some((label, out.join("\n")))
 }
 
 /// A failed job, with the log of the step that failed (`log`, as the Actions page shows it).

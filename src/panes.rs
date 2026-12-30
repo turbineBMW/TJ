@@ -15,13 +15,13 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, button::Button};
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
 use crate::agent_slot::AgentSlot;
-use crate::changes::ReviewView;
 use crate::ecosystem_view::EcosystemView;
 use crate::github_view::GitHubView;
 use crate::notes_view::NotesView;
 use crate::store::{AreaLayout, SplitDirection, SplitLayout, TabState};
 use crate::terminal::{SelectionForAgent, TerminalExited, TerminalView};
 use crate::thread::{Status, ThreadView};
+use crate::workspace::changes_view::ChangesView;
 
 pub const CONTEXT: &str = "Panes";
 const MIN_RATIO: f32 = 0.15;
@@ -147,7 +147,7 @@ pub enum View {
     /// The project's agent: whichever thread is picked, with its status column.
     Agent(Entity<AgentSlot>),
     Terminal(Entity<TerminalView>),
-    Review(Entity<ReviewView>),
+    Changes(Entity<ChangesView>),
     GitHub(Entity<GitHubView>),
     Notes(Entity<NotesView>),
     /// The page of the project's ecosystem; the same view in each of its projects' tabs.
@@ -159,7 +159,7 @@ impl View {
         match self {
             View::Agent(agent) => agent.entity_id(),
             View::Terminal(term) => term.entity_id(),
-            View::Review(review) => review.entity_id(),
+            View::Changes(review) => review.entity_id(),
             View::GitHub(github) => github.entity_id(),
             View::Notes(notes) => notes.entity_id(),
             View::Ecosystem(ecosystem) => ecosystem.entity_id(),
@@ -172,7 +172,7 @@ impl View {
             View::Terminal(term) => {
                 TabState::Terminal { cwd: term.read(cx).cwd().unwrap_or_else(|| project_dir.to_path_buf()) }
             }
-            View::Review(_) => TabState::Review,
+            View::Changes(_) => TabState::Review,
             View::GitHub(_) => TabState::GitHub,
             View::Notes(_) => TabState::Notes,
             View::Ecosystem(_) => TabState::Ecosystem,
@@ -435,8 +435,8 @@ pub enum PaneEvent {
     LayoutChanged,
     /// The agent got focus, showing this thread; the header follows it.
     ThreadFocused(String),
-    /// The review closed.
-    ReviewClosed,
+    /// The Changes tab closed.
+    ChangesClosed,
     /// A terminal sent its selection to the agent: put it in the prompt box as a chip.
     SendToAgent { label: String, text: String },
 }
@@ -462,8 +462,8 @@ pub struct Panes {
     project_dir: PathBuf,
     /// The project's agent, shown in its one pane.
     agent: Entity<AgentSlot>,
-    /// The project's review, shown in at most one pane.
-    review: Entity<ReviewView>,
+    /// The project's changes on their way out, shown in at most one pane.
+    changes: Entity<ChangesView>,
     /// The project's GitHub page, shown in at most one pane.
     github: Entity<GitHubView>,
     /// The project's notes, shown in at most one pane.
@@ -495,7 +495,7 @@ impl Panes {
         project_dir: PathBuf,
         layout: Option<&AreaLayout>,
         agent: Entity<AgentSlot>,
-        review: Entity<ReviewView>,
+        changes: Entity<ChangesView>,
         github: Entity<GitHubView>,
         notes: Entity<NotesView>,
         ecosystem: Option<Entity<EcosystemView>>,
@@ -511,7 +511,7 @@ impl Panes {
             next_id: 0,
             project_dir,
             agent: agent.clone(),
-            review,
+            changes,
             github: github.clone(),
             notes: notes.clone(),
             shell,
@@ -576,7 +576,7 @@ impl Panes {
                     TabState::Terminal { cwd } => {
                         self.spawn(Some(cwd.clone()).filter(|d| d.is_dir()), window, cx).map(View::Terminal)
                     }
-                    TabState::Review => once(&mut placed.review).then(|| View::Review(self.review.clone())),
+                    TabState::Review => once(&mut placed.review).then(|| View::Changes(self.changes.clone())),
                     TabState::GitHub => once(&mut placed.github).then(|| View::GitHub(self.github.clone())),
                     TabState::Notes => once(&mut placed.notes).then(|| View::Notes(self.notes.clone())),
                     TabState::Ecosystem => {
@@ -707,7 +707,7 @@ impl Panes {
                 Some(View::Terminal(_)) => {
                     Some(Icon::new(IconName::SquareTerminal).small().text_color(muted).into_any_element())
                 }
-                Some(View::Review(_)) => {
+                Some(View::Changes(_)) => {
                     Some(Icon::new(IconName::FileDiff).small().text_color(muted).into_any_element())
                 }
                 Some(View::GitHub(_)) => Some(Icon::new(IconName::Github).small().text_color(muted).into_any_element()),
@@ -794,8 +794,8 @@ impl Panes {
     }
 
     #[cfg(test)]
-    pub fn review_is_showing(&self) -> bool {
-        matches!(self.active_view(), Some(View::Review(_)))
+    pub fn changes_are_showing(&self) -> bool {
+        matches!(self.active_view(), Some(View::Changes(_)))
     }
 
     /// Whether the agent is on screen: in the tab on show, focused or not.
@@ -843,7 +843,7 @@ impl Panes {
             Some(View::GitHub(github)) => github.update(cx, |g, cx| g.shown(window, cx)),
             Some(View::Notes(notes)) => notes.update(cx, |n, cx| n.shown(window, cx)),
             Some(View::Ecosystem(ecosystem)) => ecosystem.update(cx, |e, cx| e.shown(window, cx)),
-            Some(View::Review(review)) => review.update(cx, |r, cx| r.focus(window, cx)),
+            Some(View::Changes(review)) => review.update(cx, |r, cx| r.focus(window, cx)),
             None => self.focus.focus(window, cx),
         }
     }
@@ -903,11 +903,11 @@ impl Panes {
         }
     }
 
-    /// Show the review, opening it in a new tab if needed.
-    pub fn show_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.find(|v| matches!(v, View::Review(_))) {
+    /// Show the project's changes, opening them in a new tab if needed.
+    pub fn show_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.find(|v| matches!(v, View::Changes(_))) {
             Some(at) => self.activate_at(at, window, cx),
-            None => self.push_tab(View::Review(self.review.clone()), window, cx),
+            None => self.push_tab(View::Changes(self.changes.clone()), window, cx),
         }
     }
 
@@ -958,6 +958,11 @@ impl Panes {
     /// Whether the notes are open, in any tab.
     pub fn has_notes(&self) -> bool {
         self.find(|v| matches!(v, View::Notes(_))).is_some()
+    }
+
+    /// Whether the active tab has the project's changes on screen (in any split).
+    pub fn shows_changes(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|tab| tab.root.find(&|v| matches!(v, View::Changes(_))).is_some())
     }
 
     /// Whether the active tab has the GitHub page on screen (in any split).
@@ -1117,13 +1122,14 @@ impl Panes {
     }
 
     /// Views that just closed: the agent is reported again when it comes back, and the
-    /// workspace hears when the review is gone.
+    /// workspace hears when the Changes tab is gone.
     fn closed(&mut self, views: &[View], cx: &mut Context<Self>) {
         if views.iter().any(|v| matches!(v, View::Agent(_))) {
             self.reported_thread = None;
         }
-        if views.iter().any(|v| matches!(v, View::Review(_))) && self.find(|v| matches!(v, View::Review(_))).is_none() {
-            cx.emit(PaneEvent::ReviewClosed);
+        if views.iter().any(|v| matches!(v, View::Changes(_))) && self.find(|v| matches!(v, View::Changes(_))).is_none()
+        {
+            cx.emit(PaneEvent::ChangesClosed);
         }
     }
 
@@ -1371,7 +1377,7 @@ impl Panes {
                     .into_any_element()
             }
             View::Terminal(term) => term.clone().into_any_element(),
-            View::Review(review) => review.clone().into_any_element(),
+            View::Changes(review) => review.clone().into_any_element(),
             View::GitHub(github) => github.clone().into_any_element(),
             View::Notes(notes) => notes.clone().into_any_element(),
             View::Ecosystem(ecosystem) => ecosystem.clone().into_any_element(),
@@ -1507,7 +1513,7 @@ fn view_label(view: &View, cx: &App) -> (String, Option<Hsla>) {
             let t = term.read(cx);
             (t.job.map(|job| job.name().to_string()).unwrap_or_else(|| tab_title(t.title(), t.cwd())), None)
         }
-        View::Review(review) => (review.read(cx).title(cx), None),
+        View::Changes(review) => (review.read(cx).title(cx), None),
         View::GitHub(github) => (github.read(cx).title(cx), None),
         View::Notes(notes) => (notes.read(cx).title(cx), None),
         View::Ecosystem(ecosystem) => (ecosystem.read(cx).title(cx), None),
@@ -1592,6 +1598,7 @@ mod tests {
     use crate::changes::{ProjectChanges, ReviewView};
     use crate::store::{AreaLayout, PaneLayout, SplitDirection, SplitLayout, TabState};
     use crate::thread::{Backend, ThreadView};
+    use crate::workspace::changes_view::ChangesView;
     use alacritty_terminal::tty::Shell;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -1657,8 +1664,15 @@ mod tests {
                     )
                 });
                 let github = cx.new(|cx| {
-                    crate::github_view::GitHubView::new(project.clone(), tracked, None, None, false, window, cx)
+                    crate::github_view::GitHubView::new(project.clone(), tracked.clone(), None, None, false, window, cx)
                 });
+                let branch_pr = cx.new(|cx| {
+                    crate::github_view::GitHubView::new(project.clone(), tracked, None, None, false, window, cx)
+                        .for_branch()
+                });
+                let owner = gpui_kit::WeakEntity::new_invalid();
+                let shipping =
+                    cx.new(|cx| ChangesView::new(owner, "p1".into(), project.clone(), review, branch_pr, window, cx));
                 let notes = cx.new(|cx| {
                     crate::notes_view::NotesView::new(
                         store,
@@ -1669,14 +1683,14 @@ mod tests {
                         cx,
                     )
                 });
-                let agent = cx.new(|cx| crate::agent_slot::AgentSlot::new(project.clone(), changes, cx));
+                let agent = cx.new(|cx| crate::agent_slot::AgentSlot::new(changes, cx));
                 let start = Start { thread: start_thread.then(|| ("t1".to_string(), thread.clone())), terminal: true };
                 let panes = cx.new(|cx| {
                     Panes::new(
                         project,
                         layout.as_ref(),
                         agent,
-                        review,
+                        shipping,
                         github,
                         notes,
                         None,
@@ -1690,7 +1704,7 @@ mod tests {
                     log.borrow_mut().push(match event {
                         PaneEvent::LayoutChanged => "layout".into(),
                         PaneEvent::ThreadFocused(id) => format!("focus:{id}"),
-                        PaneEvent::ReviewClosed => "review-closed".into(),
+                        PaneEvent::ChangesClosed => "changes-closed".into(),
                         PaneEvent::SendToAgent { label, .. } => format!("send:{label}"),
                     })
                 })
@@ -2161,12 +2175,12 @@ mod tests {
     fn closing_the_review_tab_reports_it(cx: &mut TestAppContext) {
         let s = open(cx, None, true);
         let cx = &mut VisualTestContext::from_window(s.window, cx);
-        s.panes.update_in(cx, |p, window, cx| p.show_review(window, cx));
+        s.panes.update_in(cx, |p, window, cx| p.show_changes(window, cx));
         assert_eq!(s.panes.read_with(cx, |p, _| p.shape()), vec![1, 1, 1]);
-        assert!(s.panes.read_with(cx, |p, _| p.review_is_showing()));
+        assert!(s.panes.read_with(cx, |p, _| p.changes_are_showing()));
         s.panes.update_in(cx, |p, window, cx| p.close_tab(window, cx));
         cx.run_until_parked();
-        assert!(s.events.borrow().iter().any(|e| e == "review-closed"));
+        assert!(s.events.borrow().iter().any(|e| e == "changes-closed"));
     }
 
     #[test]
