@@ -1,6 +1,5 @@
 //! The sidebar: the sessions the user has open, the latest activity first, and the projects and
-//! ecosystems pinned under them, then as many of the others as there's room for. Everything else is
-//! reached through the switcher (`switcher.rs`).
+//! ecosystems pinned under them. Everything else is reached through the switcher (`switcher.rs`).
 //!
 //! A session goes to the top when it's messaged, or its agent asks something, finishes or stops.
 //! Looking at one moves nothing, nor does each step of a turn, so sessions at work side by side
@@ -266,20 +265,6 @@ impl Workspace {
         .collect()
     }
 
-    /// The places that aren't pinned, in the order of the projects. Those of an ecosystem are
-    /// reached through it.
-    fn unpinned(&self, cx: &App) -> Vec<Place> {
-        let mut places: Vec<Place> = Vec::new();
-        for (project, trees) in self.sidebar_groups() {
-            let ecosystem = self.group_ecosystem(&trees).filter(|id| self.ecosystems.read(cx).get(id).is_some());
-            let place = ecosystem.map_or_else(|| Place::Project(project.id.clone()), |id| Place::Ecosystem(id.into()));
-            if !self.is_pinned(&place) && !places.contains(&place) {
-                places.push(place);
-            }
-        }
-        places
-    }
-
     pub(crate) fn is_pinned(&self, place: &Place) -> bool {
         self.state.pinned.as_ref().is_some_and(|pins| pins.contains(&place.pin()))
     }
@@ -477,8 +462,7 @@ impl Workspace {
 
     // ---------- drawing ----------
 
-    /// The rows of the sidebar: the sessions under their label, then the pinned places,
-    /// then the others as far as they fit. A session's index is its place in the list, plus one
+    /// The rows of the sidebar: the sessions under their label, then the pinned places. A session's index is its place in the list, plus one
     /// for the label.
     pub(super) fn sidebar_rows(&self, hover: Hsla, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let muted = cx.theme().sidebar_foreground.opacity(0.6);
@@ -493,11 +477,11 @@ impl Workspace {
                 .text_color(muted)
                 .child(text)
         };
-        let mut rows = vec![label("WORKING").into_any_element()];
+        let mut rows = vec![label("OPEN").into_any_element()];
         for (ix, (project, thread)) in self.open_sessions().into_iter().enumerate() {
             rows.push(self.session_row(ix, project, thread, hover, window, cx));
         }
-        rows.push(label("PROJECTS").pt_5().into_any_element());
+        rows.push(label("PINNED").pt_5().into_any_element());
         let mut places = self.pinned(cx);
         // One being renamed needs a row for its name.
         if let Some((RenameTarget::Project(id), _)) = &self.renaming
@@ -505,24 +489,7 @@ impl Workspace {
         {
             places.push(Place::Project(id.clone()));
         }
-        let others: Vec<Place> = self.unpinned(cx).into_iter().filter(|place| !places.contains(place)).collect();
         rows.extend(places.into_iter().filter_map(|place| self.place_row(place, hover, cx)));
-        // The one part of the list that shrinks. A row that doesn't fit whole wraps into a second
-        // column, out of sight.
-        let others = others.into_iter().filter_map(|place| self.place_row(place, hover, cx));
-        rows.push(
-            div()
-                .id("other-projects")
-                .test_support()
-                .flex()
-                .flex_col()
-                .flex_wrap()
-                .content_start()
-                .min_h_0()
-                .overflow_hidden()
-                .children(others.map(|row| div().flex_none().w_full().child(row)))
-                .into_any_element(),
-        );
         rows.push(
             h_flex()
                 .id("all-projects")
@@ -725,6 +692,9 @@ impl Workspace {
         let images = workspace.update(cx, |w, cx| w.image_choices(&main, cx));
         let menu = menu
             .item(item("New thread", id, |w, id, window, cx| w.new_thread(id, window, cx)))
+            .item(item("Sessions and branches…", &main, |w, id, window, cx| {
+                w.open_switcher(Some(Place::Project(id.into())), window, cx)
+            }))
             .item(item("Notes", id, |w, id, window, cx| w.open_project_notes(id, window, cx)))
             .separator()
             .item(item("Rename", &main, |w, id, window, cx| w.start_rename_project(id, window, cx)))
@@ -758,7 +728,8 @@ impl Workspace {
             .item(item("Unpin", |w, place, cx| w.toggle_pin(place, cx)))
     }
 
-    /// One line for a project or ecosystem. A click looks inside it, in the switcher.
+    /// One line for a project or ecosystem. A click goes to the project's latest session, or looks
+    /// inside the ecosystem, in the switcher.
     fn place_row(&self, place: Place, hover: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme();
         let (fg, muted) = (theme.sidebar_foreground, theme.sidebar_foreground.opacity(0.6));
@@ -843,9 +814,10 @@ impl Workspace {
                 .child(editing.unwrap_or_else(|| div().flex_1().min_w_0().truncate().child(name).into_any_element()))
                 .children(actions)
                 .when(!renaming, |el| {
-                    el.on_click(
-                        cx.listener(move |this, _, window, cx| this.open_switcher(Some(place.clone()), window, cx)),
-                    )
+                    el.on_click(cx.listener(move |this, _, window, cx| match &place {
+                        Place::Project(id) => this.open_last_used(id, window, cx),
+                        Place::Ecosystem(_) => this.open_switcher(Some(place.clone()), window, cx),
+                    }))
                 })
                 .context_menu(move |menu, window, menu_cx| {
                     let entity = menu_cx.entity();
@@ -871,12 +843,12 @@ mod tests {
     use super::{Place, SessionState, Workspace};
     use crate::attention::{Attention, AttentionKind};
     use crate::ecosystem::Member;
-    use crate::store::{Paths, Project, State};
+    use crate::store::{Paths, State};
     use crate::switcher::{Line, Target};
     use crate::workspace::Checkout;
     use crate::workspace::tests::open_quiet;
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{Entity, SharedString, TestAppContext, VisualTestContext, px, size, test::TestWindowExt as _};
+    use gpui_kit::{Entity, SharedString, TestAppContext, VisualTestContext, test::TestWindowExt as _};
 
     /// The demo project and `other`, with a session in each that something was said in, and the
     /// demo's on show.
@@ -1129,7 +1101,7 @@ mod tests {
         workspace.update(cx, |w, cx| w.toggle_pin(&project(1), cx));
         settle(cx);
         assert_eq!(pinned(cx), [project(0)]);
-        assert_eq!(workspace.read_with(cx, |w, cx| w.unpinned(cx)), [project(1)]);
+        assert!(!there(&format!("project-{}", ids[1]), cx), "off the sidebar");
         assert_eq!(State::load(&paths).unwrap().pinned, Some(vec![ids[0].clone()]));
 
         let eco = workspace.update(cx, |w, cx| {
@@ -1140,52 +1112,37 @@ mod tests {
             eco
         });
         assert_eq!(pinned(cx), [Place::Ecosystem(eco)]);
-        assert_eq!(workspace.read_with(cx, |w, cx| w.unpinned(cx)), [], "its projects are reached through it");
     }
 
     #[gpui_kit::test]
-    fn projects_that_are_not_pinned_fill_the_room_left_under_the_sessions(cx: &mut TestAppContext) {
+    fn commands_are_found_and_run_from_the_switcher(cx: &mut TestAppContext) {
         let (mut cx, workspace, _, _) = two_sessions(cx);
         let cx = &mut cx;
-        cx.simulate_resize(size(px(1700.), px(700.)));
-        let ids: Vec<String> = workspace.update(cx, |w, cx| {
-            let template = w.state.projects[0].clone();
-            let ids = (0..40).map(|ix| format!("extra-{ix}")).collect::<Vec<_>>();
-            for id in &ids {
-                let path = template.path.with_file_name(id);
-                let threads = Vec::new();
-                w.state.projects.push(Project { id: id.clone(), name: id.clone(), path, threads, ..template.clone() });
-            }
-            cx.notify();
-            ids
-        });
+        press("ctrl-space", cx);
+        assert!(!there("switcher-command-toggle_sidebar", cx), "not before anything is typed");
+        cx.simulate_input("hide sidebar");
         settle(cx);
-        // How many show, and that the last line is right under them and in the window.
-        let shown = |cx: &mut VisualTestContext| {
-            let bounds = |id: &str, cx: &mut VisualTestContext| {
-                let id = SharedString::from(id.to_string());
-                cx.update(|window, _| window.find(id).bounds())
-            };
-            let (others, all) = (bounds("other-projects", cx), bounds("all-projects", cx));
-            let list = bounds("sidebar", cx);
-            assert_eq!(all.top(), others.bottom());
-            assert!(all.bottom() <= list.bottom(), "{all:?} is past {list:?}");
-            let rows: Vec<_> = ids.iter().map(|id| bounds(&format!("project-{id}"), cx)).collect();
-            let inside: Vec<_> = rows.iter().filter(|row| row.left() < others.right()).collect();
-            assert!(inside.iter().all(|row| row.bottom() <= others.bottom()), "none is cut in half");
-            inside.len()
-        };
-        let before = shown(cx);
-        assert!(before > 5 && before < 40, "{before}");
+        assert!(there("switcher-command-toggle_sidebar", cx));
+        press("enter", cx);
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(!there("sidebar", cx), "it ran");
+        press("ctrl-shift-s", cx);
+        assert!(there("sidebar", cx), "and the keyboard is back in the window");
 
-        // Another session takes its room from them.
-        workspace.update_in(cx, |w, window, cx| {
-            let project = w.state.projects[0].id.clone();
-            w.new_thread(&project, window, cx);
-        });
+        // `>` lists commands alone, a pane's among them.
+        press("ctrl-space", cx);
+        cx.simulate_input(">split");
         settle(cx);
-        let after = shown(cx);
-        assert!(after < before && after > 0, "{after} of {before}");
+        assert!(there("switcher-command-split_right", cx) && !there("switcher-command-toggle_sidebar", cx));
+        press("escape", cx);
+
+        // One that has no place to run now isn't offered.
+        press("ctrl-space", cx);
+        cx.simulate_input(">terminal's selection");
+        settle(cx);
+        assert!(!there("switcher-command-send_to_agent", cx), "no terminal has the keyboard");
+        press("escape", cx);
+        let _ = workspace;
     }
 
     /// The titles of the switcher's rows.
@@ -1197,7 +1154,7 @@ mod tests {
     ) -> Vec<String> {
         let words: Vec<&str> = typed.split_whitespace().collect();
         workspace.read_with(cx, |w, cx| {
-            let lines = w.switcher_lines(place, &words, cx).into_iter();
+            let lines = w.switcher_lines(place, &words, Vec::new(), cx).into_iter();
             lines
                 .filter_map(|line| match line {
                     Line::Row(row) => Some(row.title),
@@ -1271,8 +1228,14 @@ mod tests {
         assert_eq!(inside, ["New thread", "New thread in a new worktree…", "main", "feat/side", "First"]);
         assert_eq!(rows(&workspace, None, "side", cx), ["feat/side"], "worktrees are found from anywhere");
 
-        // A pinned project's row opens it there; Backspace comes back out to everything.
+        // A pinned project's row goes to its latest session.
         click(&format!("project-{}", other.id), cx);
+        assert_eq!(active(&workspace, cx), second);
+        press("ctrl-1", cx);
+        // Backspace comes back out of a project to everything.
+        let place = Place::Project(other.id.clone());
+        workspace.update_in(cx, |w, window, cx| w.open_switcher(Some(place), window, cx));
+        settle(cx);
         assert!(there("switcher-inside", cx) && there("switcher-new-thread", cx));
         press("backspace", cx);
         assert!(!there("switcher-inside", cx) && !there("switcher-new-thread", cx));
@@ -1308,7 +1271,7 @@ mod tests {
             let project = w.active_project().unwrap();
             assert_eq!(w.session_place(project), "demo-project · feat/side");
             assert_eq!(w.pinned(cx), [Place::Project(demo.id.clone())], "it isn't pinned");
-            let found = w.switcher_lines(None, &["demo-project"], cx);
+            let found = w.switcher_lines(None, &["demo-project"], Vec::new(), cx);
             let Line::Row(row) = &found[0] else { panic!("a label among what's found") };
             assert_eq!(row.target, Target::Project(demo.id.clone()));
         });

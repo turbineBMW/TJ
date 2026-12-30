@@ -552,6 +552,7 @@ impl Panes {
             }
             this.active = 0;
         }
+        this.agent_first();
         this.touch();
         this
     }
@@ -852,14 +853,26 @@ impl Panes {
         self.active_terminal().and_then(|t| t.read(cx).cwd())
     }
 
-    /// Open `view` in a new tab at the end of the top bar, and show it.
+    /// Open `view` in a new tab at the end of the top bar (the agent's, at its start), and show it.
     fn push_tab(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.leaf(view);
         let id = self.next_id();
         self.tabs.push(Tab::new(id, root));
         self.active = self.tabs.len() - 1;
+        self.agent_first();
         self.touch();
         self.changed(window, cx);
+    }
+
+    /// Keep the agent's tab at the start of the top bar, so it's always in the same place.
+    fn agent_first(&mut self) {
+        let Some((ix, _)) = self.find(|v| matches!(v, View::Agent(_))) else { return };
+        self.tabs[..=ix].rotate_right(1);
+        self.active = match self.active {
+            active if active == ix => 0,
+            active if active < ix => active + 1,
+            active => active,
+        };
     }
 
     /// Show tab `ix` with pane `pane` focused.
@@ -1175,13 +1188,14 @@ impl Panes {
     }
 
     /// Move the tab on show one place right (or, with a negative step, left), as Chrome's
-    /// Ctrl+Shift+PageDown/PageUp do; it stays put at either end.
+    /// Ctrl+Shift+PageDown/PageUp do; it stays put at either end. The agent's tab stays first.
     pub fn move_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
         let to = self.active as isize + step;
         if self.active < self.tabs.len() && (0..self.tabs.len() as isize).contains(&to) {
             let tab = self.tabs.remove(self.active);
             self.active = to as usize;
             self.tabs.insert(self.active, tab);
+            self.agent_first();
             self.changed(window, cx);
         }
     }
@@ -1971,6 +1985,38 @@ mod tests {
             click_count: 2,
         });
         assert_eq!(root_ratio(&s.panes, cx), 0.5);
+    }
+
+    #[gpui_kit::test]
+    fn the_agents_tab_stays_first(cx: &mut TestAppContext) {
+        // Saved with the agent second and the notes, third, on show.
+        let pane = |view| SplitLayout::Pane { view };
+        let tabs = vec![pane(TabState::Review), pane(TabState::Agent), pane(TabState::Notes)];
+        let s = open_with(cx, Some(AreaLayout { tabs, active: 2 }), true, quiet_shell());
+        let cx = &mut VisualTestContext::from_window(s.window, cx);
+        let agent_at = |cx: &mut VisualTestContext| {
+            s.panes.read_with(cx, |p, _| p.find(|v| matches!(v, super::View::Agent(_))).map(|(ix, _)| ix))
+        };
+        assert_eq!(agent_at(cx), Some(0));
+        assert!(s.panes.read_with(cx, |p, _| p.notes_are_showing()), "the tab on show is the same one");
+
+        // Moving a tab past it, or moving it, changes nothing.
+        for _ in 0..3 {
+            s.panes.update_in(cx, |p, window, cx| p.move_tab(-1, window, cx));
+        }
+        assert_eq!((agent_at(cx), s.panes.read_with(cx, |p, _| p.active_tab())), (Some(0), 1));
+        s.panes.update_in(cx, |p, window, cx| {
+            p.cycle_tab(-1, window, cx);
+            p.move_tab(1, window, cx);
+        });
+        assert_eq!((agent_at(cx), s.panes.read_with(cx, |p, _| p.active_tab())), (Some(0), 0));
+
+        // Closed and opened again, it's back at the start.
+        s.panes.update_in(cx, |p, window, cx| {
+            p.close_tab(window, cx);
+            p.show_thread("t1", s.thread.clone(), window, cx);
+        });
+        assert_eq!((agent_at(cx), s.panes.read_with(cx, |p, _| p.active_tab())), (Some(0), 0));
     }
 
     #[gpui_kit::test]

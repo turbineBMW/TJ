@@ -4213,10 +4213,10 @@ impl Workspace {
         };
         let panes = self.active_project().and_then(|p| self.panes.get(&p.id)).cloned();
         let has_panes = panes.is_some();
+        // The tabs are this project's, in this checkout, whichever session is on show.
+        let place = self.active_project().map(|p| self.session_place(p));
         // The tabs are the top bar's, each titled after its focused pane.
         let tabs = panes.as_ref().and_then(|panes| panes.read(cx).header_tabs(panes.clone(), avatar(16.), cx));
-
-        let in_ecosystem = self.active_project().is_some_and(|p| self.ecosystem_for(&p.id).is_some());
 
         // Every action is a plain icon, filled only under the pointer.
         let danger = theme.danger;
@@ -4352,7 +4352,27 @@ impl Workspace {
             .px(px(FLOAT_INSET))
             .child(sidebar_toggle)
             .map(|el| match tabs {
-                Some(tabs) => el.child(tabs).children(github).children(notes).children(new_terminal),
+                Some(tabs) => el
+                    .children(place.map(|place| {
+                        div()
+                            .id("header-place")
+                            .test_support()
+                            .h(px(FLOAT_HEIGHT))
+                            .mb(px(FLOAT_INSET))
+                            .flex()
+                            .items_center()
+                            .flex_shrink(1.)
+                            .min_w(px(60.))
+                            .max_w(px(260.))
+                            .pr_2()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(div().min_w_0().truncate().child(place))
+                    }))
+                    .child(tabs)
+                    .children(github)
+                    .children(notes)
+                    .children(new_terminal),
                 None => el
                     .child(
                         h_flex()
@@ -4392,22 +4412,7 @@ impl Workspace {
                     .child(status),
             )
             .when(has_panes, |el| {
-                el.when(in_ecosystem, |el| {
-                    el.child(
-                        chip(
-                            "header-ecosystem",
-                            IconName::Workflow,
-                            crate::keybindings::tooltip(
-                                "The project's ecosystem: change sets across its repositories",
-                                "open_ecosystem",
-                                cx,
-                            )
-                            .into(),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.open_ecosystem_here(window, cx))),
-                    )
-                })
-                .child(
+                el.child(
                     chip(
                         "header-split-right",
                         IconName::Columns2,
@@ -5544,8 +5549,8 @@ mod tests {
         cx.update(|window, cx| window.render_frame(cx));
         cx.run_until_parked();
 
-        // Menu items: New thread, Notes, (separator), Rename.
-        for _ in 0..3 {
+        // Menu items: New thread, Sessions and branches…, Notes, (separator), Rename.
+        for _ in 0..4 {
             cx.simulate_keystrokes("down");
         }
         cx.simulate_keystrokes("enter");

@@ -18,7 +18,14 @@ type Used = (Option<usize>, u64);
 
 impl Workspace {
     /// The switcher's lines for what's typed (in words, lower case), inside `place` if it's in one.
-    pub(crate) fn switcher_lines(&self, place: Option<&Place>, words: &[&str], cx: &gpui_kit::App) -> Vec<Line> {
+    /// `commands` are found with the places once something is typed, after those that match as well.
+    pub(crate) fn switcher_lines(
+        &self,
+        place: Option<&Place>,
+        words: &[&str],
+        commands: Vec<Row>,
+        cx: &gpui_kit::App,
+    ) -> Vec<Line> {
         let lines = match place {
             None if words.is_empty() => return self.start_lines(cx),
             None => self.all_lines(cx),
@@ -28,8 +35,10 @@ impl Workspace {
         if words.is_empty() {
             return lines.into_iter().map(|(_, line)| line).collect();
         }
+        let commands = commands.into_iter().map(|row| (Used::default(), Line::Row(row)));
         let mut found: Vec<(u32, Used, Row)> = lines
             .into_iter()
+            .chain(commands)
             .filter_map(|(used, line)| match line {
                 Line::Row(row) => Some((score(words, &row)?, used, row)),
                 Line::Label(_) => None,
