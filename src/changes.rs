@@ -441,7 +441,7 @@ pub fn summarize(
     Ok(summaries_from(&structured))
 }
 
-fn truncate(text: &str, max: usize) -> String {
+pub(crate) fn truncate(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }

@@ -58,11 +58,14 @@ impl Workspace {
         }
     }
 
-    /// Who drafts commit messages, and what the active thread says it's doing.
-    pub(super) fn commit_helper(&self, cx: &App) -> Option<(helper::Target, crate::overview::Overview)> {
+    /// Who drafts commit messages or pull requests, and what the active thread says it's doing.
+    pub(super) fn drafting_helper(
+        &self,
+        job: helper::Job,
+        cx: &App,
+    ) -> Option<(helper::Target, crate::overview::Overview)> {
         let (agent, dir) = self.review_account(cx);
-        let target =
-            (!self.no_summaries).then(|| helper::target_if_allowed(helper::Job::Commit, agent, dir, cx)).flatten()?;
+        let target = (!self.no_summaries).then(|| helper::target_if_allowed(job, agent, dir, cx)).flatten()?;
         Some((target, self.active_thread().map(|t| t.read(cx).overview.clone()).unwrap_or_default()))
     }
 

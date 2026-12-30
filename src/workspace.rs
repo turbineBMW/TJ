@@ -6944,6 +6944,153 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_pull_request_form_is_drafted_and_keeps_what_the_user_wrote(cx: &mut TestAppContext) {
+        use crate::pr_draft::Draft;
+        let (window, workspace, _, project) = open_quiet(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let git = test_repo(&project);
+        std::fs::write(project.join("a"), "one").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "First"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+        std::fs::write(project.join("a"), "two").unwrap();
+        git(&["commit", "-qam", "Second"]);
+        settle(cx);
+        workspace.update_in(cx, |w, window, cx| w.open_changes(Some(Step::PullRequest), window, cx));
+        settle(cx);
+        let view = workspace.read_with(cx, |w, _| w.change_views.values().next().cloned().unwrap());
+        let github = view.read_with(cx, |v, _| v.github().clone());
+        github.update(cx, |g, cx| g.pretend_branch_pr("main", None, cx));
+        settle(cx);
+        // The form opens on the branch's last commit. The model's answer says which one it saw.
+        let show = |cx: &mut VisualTestContext| {
+            let dest = crate::github::Destination {
+                remote: crate::github::Remote {
+                    name: "origin".into(),
+                    host: "github.com".into(),
+                    owner: "someone".into(),
+                    repo: "demo".into(),
+                },
+                login: "someone".into(),
+                base: "main".into(),
+                head: crate::delivery::Head::read(&project).unwrap(),
+            };
+            let title = crate::delivery::last_subject(&project).unwrap();
+            view.update_in(cx, |v, window, cx| v.show_form(dest, title, &Default::default(), window, cx));
+        };
+        let form = |cx: &mut VisualTestContext| view.read_with(cx, |v, cx| v.form_text(cx));
+
+        // Without a helper model it keeps the plain text, and only says why when asked to draft.
+        show(cx);
+        settle(cx);
+        assert_eq!(form(cx), ["tj/second", "Second", ""]);
+        let refused = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, _| v.error().is_some_and(|e| e.contains("helper model")))
+        };
+        assert!(!refused(cx));
+        view.update_in(cx, |v, window, cx| v.focus(window, cx));
+        cx.simulate_keystrokes("alt-d");
+        assert!(refused(cx));
+
+        workspace.update(cx, |w, _| w.no_summaries = false);
+        view.update(cx, |v, _| {
+            v.ask = |_, _, _, input| {
+                let body = if input.contains("- Third") { "Both." } else { "Why." };
+                Ok(Draft { branch: "fix/number".into(), title: "Fix the number".into(), body: body.into() })
+            }
+        });
+        // While it's drafted nothing is published, and a title typed meanwhile stays.
+        show(cx);
+        // (Simulated keys would let the draft finish.)
+        view.update_in(cx, |v, window, cx| {
+            assert!(v.is_drafting());
+            v.pr_title.update(cx, |t, cx| t.set_value("My title", window, cx));
+            v.primary(window, cx);
+            assert!(v.is_drafting() && !v.is_busy(), "Alt+Enter waits");
+        });
+        settle(cx);
+        assert!(!view.read_with(cx, |v, _| v.is_drafting()));
+        assert_eq!(form(cx), ["fix/number", "My title", "Why."]);
+
+        // Asking again stops a draft on its way.
+        cx.simulate_keystrokes("alt-3 ctrl-a");
+        cx.simulate_input("Mine");
+        cx.simulate_keystrokes("alt-2 ctrl-a backspace");
+        view.update_in(cx, |v, window, cx| {
+            v.toggle_drafting(window, cx);
+            assert!(v.is_drafting());
+            v.toggle_drafting(window, cx);
+        });
+        settle(cx);
+        assert_eq!(form(cx), ["fix/number", "", "Mine"]);
+        // An emptied title is drafted, and the description isn't touched.
+        cx.simulate_keystrokes("alt-d");
+        settle(cx);
+        assert_eq!(form(cx), ["fix/number", "Fix the number", "Mine"]);
+
+        // Another commit drafts it again, from both.
+        cx.simulate_keystrokes("alt-3 ctrl-a backspace");
+        std::fs::write(project.join("a"), "three").unwrap();
+        git(&["commit", "-qam", "Third"]);
+        workspace.update_in(cx, |w, window, cx| w.open_changes(Some(Step::PullRequest), window, cx));
+        settle(cx);
+        show(cx);
+        settle(cx);
+        assert_eq!(form(cx), ["fix/number", "Fix the number", "Both."]);
+
+        // Once publishing has made the branch, though not the pull request, it keeps its name.
+        git(&["switch", "-qc", "fix/number"]);
+        workspace.update_in(cx, |w, window, cx| w.open_changes(Some(Step::PullRequest), window, cx));
+        github.update(cx, |g, cx| g.pretend_branch_pr("fix/number", None, cx));
+        settle(cx);
+        view.update_in(cx, |v, window, cx| {
+            v.toggle_drafting(window, cx);
+            assert!(v.is_drafting());
+        });
+        settle(cx);
+        assert_eq!(form(cx), ["fix/number", "Fix the number", "Both."]);
+
+        // A model that fails leaves the text there.
+        view.update(cx, |v, _| v.ask = |_, _, _, _| anyhow::bail!("rate limited"));
+        cx.simulate_keystrokes("alt-d");
+        settle(cx);
+        assert_eq!(form(cx), ["fix/number", "Fix the number", "Both."]);
+        assert!(!view.read_with(cx, |v, _| v.is_drafting()));
+    }
+
+    #[gpui_kit::test]
+    fn pull_request_guidance_is_edited_in_settings(cx: &mut TestAppContext) {
+        let (window, _workspace, paths, _) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|_, cx| cx.set_global(crate::settings::Settings::default()));
+        cx.update(|window, cx| window.render_frame(cx));
+        let saved = || crate::settings::Settings::load(&paths).pull_request_style;
+        let editing = |cx: &mut VisualTestContext| cx.update(|window, _| window.try_find("style-editor").is_some());
+        // Models is the third tab, and the guidance its last row.
+        cx.simulate_keystrokes("ctrl-, ctrl-pagedown ctrl-pagedown");
+        cx.simulate_keystrokes("down down down down down down down down enter");
+        settle(cx);
+        assert!(editing(cx));
+        // Enter is a new line there, and Escape only leaves the editor.
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("Two parts");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("Why, then what");
+        cx.simulate_keystrokes("ctrl-enter");
+        settle(cx);
+        assert!(!editing(cx));
+        assert_eq!(saved().as_deref(), Some("Two parts\nWhy, then what"));
+        cx.simulate_keystrokes("enter ctrl-a backspace escape");
+        settle(cx);
+        assert!(!editing(cx) && cx.update(gpui_kit::component::WindowExt::has_active_dialog));
+        assert!(saved().is_some(), "Escape changes nothing");
+        cx.simulate_keystrokes("enter alt-r ctrl-enter");
+        settle(cx);
+        assert_eq!(saved(), None, "TJ's own again");
+    }
+
+    #[gpui_kit::test]
     fn line_comments_on_the_review_go_to_the_agents_prompt_box(cx: &mut TestAppContext) {
         use gpui_kit::component::diff::{DiffLineRange, DiffSide};
         let (window, workspace, _, project) = open(cx);
@@ -7923,6 +8070,7 @@ mod tests {
             crate::helper::Job::Labels,
             crate::helper::Job::Changes,
             crate::helper::Job::Commit,
+            crate::helper::Job::PullRequest,
         ] {
             let target = cx.update(|_, cx| crate::helper::target_if_allowed(job, AgentKind::Codex, None, cx));
             assert_eq!(target, Some(crate::helper::Target::Codex { model: "default".into() }));

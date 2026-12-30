@@ -12,6 +12,8 @@ use crate::{
     fix_prompt,
     github::{ChecksState, Destination, PrState},
     github_view::{BranchPart, BranchPr, GitHubView},
+    helper,
+    pr_draft::{self, Brief},
     terminal::{TerminalExited, TerminalView},
 };
 use gpui_kit::{
@@ -35,6 +37,8 @@ use std::{
 const LIST_WIDTH: f32 = 300.0;
 /// Narrower than this, the list goes above the diff.
 const NARROW_WIDTH: f32 = 720.0;
+/// What [`ChangesView::fill`] calls the pull request's description.
+const DESCRIPTION: &str = "description";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
@@ -145,7 +149,7 @@ pub struct ChangesView {
     terminal: Option<Entity<TerminalView>>,
 
     pr_branch: Entity<InputState>,
-    pr_title: Entity<InputState>,
+    pub(super) pr_title: Entity<InputState>,
     pr_body: Entity<TextareaState>,
     /// What TJ filled the form with, so preparing it again keeps what the user wrote.
     filled: [String; 3],
@@ -154,6 +158,12 @@ pub struct ChangesView {
     checked: bool,
     /// The commit the form was last prepared for, whether or not that worked.
     prepared: Option<String>,
+    /// A model is writing the form's text. Dropped to stop waiting for it.
+    drafting: Option<Task<()>>,
+    /// The form's description was drafted by a model, from the diff.
+    drafted: bool,
+    /// Asks the model; tests answer themselves.
+    pub(super) ask: pr_draft::Ask,
 
     busy: Option<Busy>,
     note: String,
@@ -217,6 +227,9 @@ impl ChangesView {
             destination: None,
             checked: false,
             prepared: None,
+            drafting: None,
+            drafted: false,
+            ask: pr_draft::ask,
             busy: None,
             note: String::new(),
             error: None,
@@ -245,6 +258,28 @@ impl ChangesView {
     #[cfg(test)]
     pub fn github(&self) -> &Entity<GitHubView> {
         &self.github
+    }
+
+    /// The pull request form's branch, title and description.
+    #[cfg(test)]
+    pub fn form_text(&self, cx: &App) -> [String; 3] {
+        let (branch, title, body) = (self.pr_branch.read(cx), self.pr_title.read(cx), self.pr_body.read(cx));
+        [branch.value().to_string(), title.value().to_string(), body.value().to_string()]
+    }
+
+    #[cfg(test)]
+    pub fn is_drafting(&self) -> bool {
+        self.drafting.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     /// The project's commands were edited.
@@ -595,7 +630,7 @@ impl ChangesView {
         let Some(snapshot) = self.snapshot.clone() else { return };
         let paths: BTreeSet<_> = self.selection().into_iter().map(|ix| snapshot.entries[ix].path.clone()).collect();
         let Some(owner) = self.owner.upgrade().filter(|_| !paths.is_empty()) else { return };
-        let Some((target, overview)) = owner.read(cx).commit_helper(cx) else {
+        let Some((target, overview)) = owner.read(cx).drafting_helper(helper::Job::Commit, cx) else {
             self.error = Some("No helper model may write commit messages for this account.".into());
             cx.notify();
             return;
@@ -725,6 +760,7 @@ impl ChangesView {
         let Some(owner) = self.owner.upgrade() else { return };
         self.prepared = self.reach.head.as_ref().map(|h| h.sha.clone());
         self.destination = None;
+        self.drafting = None;
         let workspace = owner.read(cx);
         let login = workspace.state.project(&self.id).and_then(|p| p.github_account.clone());
         let overview = workspace.active_thread().map(|t| t.read(cx).overview.clone()).unwrap_or_default();
@@ -735,33 +771,127 @@ impl ChangesView {
             window,
             cx,
             move || Ok((Destination::load(&root, login)?, delivery::last_subject(&root)?)),
-            move |v, (dest, title), window, cx| {
-                let branch = if dest.base == dest.head.branch {
-                    delivery::branch_name(&title)
-                } else {
-                    dest.head.branch.clone()
-                };
-                v.fill([branch, title, describe(&overview, v.checked)], window, cx);
-                v.prepared = Some(dest.head.sha.clone());
-                v.destination = Some(dest);
-            },
+            move |v, (dest, title), window, cx| v.show_form(dest, title, &overview, window, cx),
         );
         self.note = note;
     }
 
-    /// Put these in the form, leaving what the user wrote themselves.
-    fn fill(&mut self, [branch, title, body]: [String; 3], window: &mut Window, cx: &mut Context<Self>) {
-        let stale = |now: &str, filled: &str| now.is_empty() || now == filled;
+    /// Fill the form from the last commit and the thread's overview, then have it drafted from the
+    /// diff, if a helper model may.
+    pub(super) fn show_form(
+        &mut self,
+        dest: Destination,
+        title: String,
+        overview: &crate::overview::Overview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let branch =
+            if dest.base == dest.head.branch { delivery::branch_name(&title) } else { dest.head.branch.clone() };
+        self.drafted &= self.fill([branch, title, describe(overview, self.checked)], window, cx).contains(&DESCRIPTION);
+        self.prepared = Some(dest.head.sha.clone());
+        self.destination = Some(dest);
+        // The workspace may be the one showing this, and can't be read until it's done.
+        cx.defer_in(window, |v, window, cx| v.draft_form(false, window, cx));
+    }
+
+    /// The branch the form's commit is on: a new one already, when only creating the pull request
+    /// failed.
+    fn on_branch(&self, dest: &Destination) -> String {
+        let now = self.reach.head.as_ref().filter(|head| head.sha == dest.head.sha);
+        now.unwrap_or(&dest.head).branch.clone()
+    }
+
+    /// Have a model write the form's text from everything the branch would publish. What the user
+    /// wrote, also meanwhile, stays. `asked` is whether they asked for it, and so want to know why
+    /// it can't be done.
+    fn draft_form(&mut self, asked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dest) = self.destination.clone().filter(|_| self.busy.is_none()) else { return };
+        let Some(owner) = self.owner.upgrade() else { return };
+        let workspace = owner.read(cx);
+        let Some((target, overview)) = workspace.drafting_helper(helper::Job::PullRequest, cx) else {
+            if asked {
+                self.error = Some("No helper model may write pull requests for this account.".into());
+                cx.notify();
+            }
+            return;
+        };
+        let brief = Brief {
+            head: dest.head.clone(),
+            base: format!("refs/remotes/{}/{}", dest.remote.name, dest.base),
+            overview,
+            requests: workspace.active_thread().map(|t| t.read(cx).recent_requests(5)).unwrap_or_default(),
+            checked: self.checked,
+            guidance: cx.try_global::<crate::settings::Settings>().and_then(|s| s.pull_request_style.clone()),
+        };
+        let (root, ask) = (self.root.clone(), self.ask);
+        self.error = None;
+        if asked {
+            self.note.clear();
+        }
+        self.drafting = Some(cx.spawn_in(window, async move |this, cx| {
+            let draft = cx.background_executor().spawn(async move { brief.draft(&target, &root, ask) }).await;
+            let _ = this.update_in(cx, |v: &mut Self, window, cx| {
+                v.drafting = None;
+                match draft {
+                    // The text there already will do.
+                    Err(err) => v.note = format!("Couldn't draft it from the diff: {err:#}"),
+                    Ok(draft) => {
+                        // A branch that has a name keeps it.
+                        let on = v.on_branch(&dest);
+                        let branch = if on == dest.base { draft.branch } else { on };
+                        let kept = v.fill([branch, draft.title, draft.body], window, cx);
+                        v.drafted |= !kept.contains(&DESCRIPTION);
+                        if !kept.is_empty() {
+                            v.note = format!(
+                                "Kept your {}. Clear it and press Alt+D to have it drafted.",
+                                kept.join(" and ")
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Alt+D on the form: draft it again, or stop waiting for a draft.
+    pub(super) fn toggle_drafting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drafting.take().is_some() {
+            self.note = "Stopped drafting.".into();
+            cx.notify();
+        } else {
+            self.draft_form(true, window, cx);
+        }
+    }
+
+    /// Put these in the form, leaving what the user wrote themselves. Gives the fields left.
+    fn fill(
+        &mut self,
+        [branch, title, body]: [String; 3],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<&'static str> {
+        let stale = |now: &str, filled: &str| now.trim().is_empty() || now == filled;
+        let mut kept = Vec::new();
         if stale(&self.pr_branch.read(cx).value(), &self.filled[0]) {
             self.pr_branch.update(cx, |i, cx| i.set_value(branch.clone(), window, cx));
+        } else {
+            kept.push("branch name");
         }
         if stale(&self.pr_title.read(cx).value(), &self.filled[1]) {
             self.pr_title.update(cx, |i, cx| i.set_value(title.clone(), window, cx));
+        } else {
+            kept.push("title");
         }
         if stale(&self.pr_body.read(cx).value(), &self.filled[2]) {
             self.pr_body.update(cx, |i, cx| i.set_value(body.clone(), window, cx));
+        } else {
+            kept.push(DESCRIPTION);
         }
         self.filled = [branch, title, body];
+        kept
     }
 
     fn publish(&mut self, dest: Destination, window: &mut Window, cx: &mut Context<Self>) {
@@ -815,7 +945,7 @@ impl ChangesView {
     }
 
     /// Alt+Enter: what the step's main button does.
-    fn primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
@@ -834,6 +964,8 @@ impl ChangesView {
                     self.github.update(cx, |g, cx| g.push_branch(cx));
                 }
                 BranchPr::Found(_) => self.go(Step::Checks, window, cx),
+                // Its text is about to change.
+                BranchPr::Missing if self.drafting.is_some() => {}
                 BranchPr::Missing if !self.nothing_to_publish() => match self.destination.clone() {
                     Some(dest) => self.publish(dest, window, cx),
                     None => self.prepare(window, cx),
@@ -893,6 +1025,7 @@ impl ChangesView {
             "d" if self.step == Step::Commit => self.draft(window, cx),
             "1" if self.step == Step::Commit => self.branch.update(cx, |i, cx| i.focus(window, cx)),
             "3" if self.step == Step::Commit => self.message.update(cx, |i, cx| i.focus(window, cx)),
+            "d" if form => self.toggle_drafting(window, cx),
             "1" if form => self.pr_branch.update(cx, |i, cx| i.focus(window, cx)),
             "2" if form => self.pr_title.update(cx, |i, cx| i.focus(window, cx)),
             "3" if form => self.pr_body.update(cx, |i, cx| i.focus(window, cx)),
@@ -1255,8 +1388,21 @@ impl ChangesView {
                     BranchPr::Missing => (String::new(), Some(("Try again".to_string(), busy))),
                     BranchPr::Looking | BranchPr::Off => (String::new(), None),
                 };
-                let buttons = action.map(|(label, disabled)| primary(label, disabled, cx)).into_iter().collect();
-                line(status_or(&help), buttons).into_any_element()
+                let form = self.body(cx) == Body::Form;
+                let drafting = form && self.drafting.is_some();
+                let draft = form.then(|| {
+                    Button::new("draft-pull-request")
+                        .small()
+                        .outline()
+                        .disabled(busy)
+                        .label(if drafting { "Stop drafting · Alt+D" } else { "Draft · Alt+D" })
+                        .tooltip("Write it from the whole diff. What you wrote yourself stays.")
+                        .on_click(cx.listener(|v, _, window, cx| v.toggle_drafting(window, cx)))
+                });
+                let action = action.map(|(label, disabled)| primary(label, disabled || drafting, cx));
+                let status =
+                    if drafting { hint("Drafting it from the diff…").into_any_element() } else { status_or(&help) };
+                line(status, draft.into_iter().chain(action).collect()).into_any_element()
             }
             Step::Checks => {
                 let (found, failing) = match self.github.read(cx).branch_pr() {
@@ -1334,6 +1480,7 @@ impl ChangesView {
             return page.text_color(muted).child(text).into_any_element();
         };
         let sha = dest.head.sha.get(..7).unwrap_or(&dest.head.sha);
+        let from = if self.drafted { "Drafted from the diff" } else { "From the thread's overview" };
         page.child(
             v_flex()
                 .w_full()
@@ -1342,9 +1489,9 @@ impl ChangesView {
                 .child(format!("{} · {sha} → {} · as {}", dest.remote.slug(), dest.base, dest.login))
                 .child(label("Title · Alt+2".into()))
                 .child(Input::new(&self.pr_title).disabled(busy))
-                .child(label("Description · Alt+3 · From the thread's overview; read it before publishing".into()))
+                .child(label(format!("Description · Alt+3 · {from}; read it before publishing")))
                 .child(Textarea::new(&self.pr_body).disabled(busy))
-                .child(label(format!("Branch · Alt+1 · On {}; another name makes a new branch", dest.head.branch)))
+                .child(label(format!("Branch · Alt+1 · On {}; another name makes a new branch", self.on_branch(dest))))
                 .child(Input::new(&self.pr_branch).disabled(busy)),
         )
         .into_any_element()
