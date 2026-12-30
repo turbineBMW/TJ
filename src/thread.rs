@@ -3276,6 +3276,11 @@ impl ThreadView {
         stoppable.then(|| self.last_active.elapsed())
     }
 
+    /// Whether a shell or subagent it started is still going.
+    pub fn runs_in_background(&self) -> bool {
+        !self.background.is_empty()
+    }
+
     /// Whether closing the thread now would cut something off: a turn, a question to the user, a
     /// background shell or a message on its way.
     pub fn is_busy(&self) -> bool {

@@ -3787,23 +3787,42 @@ impl Workspace {
 
     // ---------- rendering ----------
 
-    fn provider_mark(id: String, agent: AgentKind, tint: Hsla, bright: bool) -> impl IntoElement + Styled {
+    /// The agent's mark at the end of a session's row, saying what it's up to: Clawd acts it out
+    /// for Claude, and the others' marks pulse in the accent while they work.
+    fn agent_mark(
+        &self,
+        id: String,
+        thread: &store::ThreadMeta,
+        agent: AgentKind,
+        tint: Hsla,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + Styled + use<> {
+        let pose = self.clawd_pose(thread, cx);
+        let (picture, size, tip) = if agent == AgentKind::Claude {
+            let step = if pose.moves() { crate::working::phase(window, cx, false) } else { 0 };
+            let accent = self.session_state(thread, cx).map_or(tint, |state| state.color(cx));
+            (img(crate::clawd::icon(pose, step, accent)), crate::clawd::SIZE, pose.label())
+        } else {
+            let working = pose == crate::clawd::Pose::Working;
+            // The mark keeps the accent and fades to half on the off beat.
+            let bright = !working || crate::working::phase(window, cx, false).is_multiple_of(2);
+            let tint = if working { cx.theme().primary } else { tint };
+            let mark = img(crate::agent_icon::icon(agent, tint)).opacity(if bright { 1.0 } else { 0.52 });
+            (mark, MARK_SIZE, agent.label())
+        };
         div()
             .id(SharedString::from(id))
             .test_support()
             .flex_none()
-            .size(px(MARK_SIZE))
+            // As wide as Clawd whoever it is, so the marks line up down the list.
+            .w(px(crate::clawd::SIZE))
+            .h(px(size))
             .flex()
             .items_center()
             .justify_center()
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(agent.label()).build(window, cx))
-            .child(
-                img(crate::agent_icon::icon(agent, tint))
-                    .size(px(MARK_SIZE))
-                    .opacity(if bright { 1.0 } else { 0.52 })
-                    .flex_none()
-                    .object_fit(ObjectFit::Contain),
-            )
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+            .child(picture.size(px(size)).flex_none().object_fit(ObjectFit::Contain))
     }
 
     fn thread_row(
@@ -3833,11 +3852,7 @@ impl Workspace {
         });
         let dot = (status == Status::AwaitingApproval && unseen.is_none()).then_some(waiting);
         let tint = if meta.archived { muted } else { fg };
-        let running = status == Status::Running;
-        let phase = if running { crate::working::phase(window, cx, false) } else { 0 };
-        // The mark keeps the accent and fades to half on the off beat (`bright`).
-        let bright = !running || phase.is_multiple_of(2);
-        let tint = if running { cx.theme().primary } else { tint };
+        let agent = self.agent_mark(format!("thread-agent-{}", meta.id), meta, meta.agent, tint, window, cx);
         let selected = active.as_deref() == Some(meta.id.as_str());
         let editing = renaming
             .as_ref()
@@ -3929,10 +3944,7 @@ impl Workspace {
                         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)),
                 )
             })
-            .child(
-                Self::provider_mark(format!("thread-agent-{}", meta.id), meta.agent, tint, bright)
-                    .when(meta.archived, |el| el.opacity(0.6)),
-            )
+            .child(agent.when(meta.archived, |el| el.opacity(0.6)))
             .context_menu(menu)
             .into_any_element()
     }
@@ -6327,18 +6339,6 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn an_unreadable_state_file_is_kept_aside_at_launch(cx: &mut TestAppContext) {
-        let root = std::env::temp_dir().join(format!("tj-ws-{}", new_id()));
-        let paths = Paths::in_dir(&root.join("home"));
-        std::fs::create_dir_all(&paths.data_dir).unwrap();
-        std::fs::write(paths.state_file(), "{\"projects\": [oops").unwrap();
-
-        let quiet = alacritty_terminal::tty::Shell::new("sleep".into(), vec!["60".into()]);
-        let (window, workspace, paths, _) = open_in(cx, &root, quiet);
-        let cx = &mut VisualTestContext::from_window(window, cx);
-        let problem = workspace.read_with(cx, |w, _| w.problem.clone()).unwrap();
-        assert!(problem.contains("the old file is kept as"), "{problem}");
-    #[gpui_kit::test]
     fn merging_a_pull_request_goes_back_to_the_list(cx: &mut TestAppContext) {
         let (window, workspace, _paths, _project) = open_quiet(cx);
         let cx = &mut VisualTestContext::from_window(window, cx);
@@ -6373,6 +6373,18 @@ mod tests {
         cx.update(|window, cx| window.render_frame(cx));
     }
 
+    #[gpui_kit::test]
+    fn an_unreadable_state_file_is_kept_aside_at_launch(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("tj-ws-{}", new_id()));
+        let paths = Paths::in_dir(&root.join("home"));
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::write(paths.state_file(), "{\"projects\": [oops").unwrap();
+
+        let quiet = alacritty_terminal::tty::Shell::new("sleep".into(), vec!["60".into()]);
+        let (window, workspace, paths, _) = open_in(cx, &root, quiet);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let problem = workspace.read_with(cx, |w, _| w.problem.clone()).unwrap();
+        assert!(problem.contains("the old file is kept as"), "{problem}");
         let kept: Vec<_> = std::fs::read_dir(&paths.data_dir)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))

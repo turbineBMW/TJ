@@ -22,7 +22,9 @@ use gpui_kit::{
 };
 
 use super::{Checkout, ProjectPage, RenameTarget, Workspace};
+use crate::agent::AgentKind;
 use crate::attention::AttentionKind;
+use crate::clawd::Pose;
 use crate::store::{Project, ThreadMeta};
 use crate::thread::Status;
 
@@ -107,6 +109,18 @@ impl Workspace {
             (Some(_), _) | (None, Status::AwaitingApproval) => Some(SessionState::NeedsYou),
             (None, Status::Running) => Some(SessionState::Working),
             (None, Status::Idle) => None,
+        }
+    }
+
+    /// How Clawd shows what a Claude session is up to.
+    pub(crate) fn clawd_pose(&self, thread: &ThreadMeta, cx: &App) -> Pose {
+        match self.session_state(thread, cx) {
+            Some(SessionState::Working) => Pose::Working,
+            Some(SessionState::NeedsYou) => Pose::Asking,
+            Some(SessionState::Finished) => Pose::Done,
+            Some(SessionState::Stopped) => Pose::Stopped,
+            None if self.threads.get(&thread.id).is_some_and(|t| t.read(cx).runs_in_background()) => Pose::Background,
+            None => Pose::Idle,
         }
     }
 
@@ -544,10 +558,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = self.session_state(thread, cx);
-        // The agent's mark says it's working, in the accent, dimmed on the off beat. The other
-        // states are a word beside it.
-        let working = state == Some(SessionState::Working);
-        let bright = !working || crate::working::phase(window, cx, false).is_multiple_of(2);
+        // The agent's mark says it's working, and Clawd's ✓ that it finished. The other states
+        // are a word beside it.
         let theme = cx.theme();
         let (fg, muted, selected_bg) =
             (theme.sidebar_foreground, theme.sidebar_foreground.opacity(0.6), theme.selection);
@@ -557,10 +569,14 @@ impl Workspace {
         let tip = format!("{title}\n{place} · {}", thread.agent.label());
         let editing = self.rename_box(&RenameTarget::Thread(thread.id.clone()), cx);
         let main = self.listed_as(project);
-        let agent = self.threads.get(&thread.id).map_or(thread.agent, |t| t.read(cx).agent_kind);
-        let tint = if working { cx.theme().primary } else { fg };
-        let agent = Self::provider_mark(format!("session-agent-{}", thread.id), agent, tint, bright);
-        let state = state.filter(|_| !working).map(|state| {
+        let agent_kind = self.threads.get(&thread.id).map_or(thread.agent, |t| t.read(cx).agent_kind);
+        let agent = self.agent_mark(format!("session-agent-{}", thread.id), thread, agent_kind, fg, window, cx);
+        let shown_by_mark = match state {
+            Some(SessionState::Working) => true,
+            Some(SessionState::Finished) => agent_kind == AgentKind::Claude,
+            _ => false,
+        };
+        let state = state.filter(|_| !shown_by_mark).map(|state| {
             let color = state.color(cx);
             let mark = format!("thread-unseen-{}", thread.id);
             div()
@@ -1014,6 +1030,43 @@ mod tests {
             assert_eq!(&active(&workspace, cx), expected);
         }
         assert_eq!(state(&second, cx), Some(SessionState::Working), "looked at, and still at it");
+    }
+
+    #[gpui_kit::test]
+    fn clawd_acts_out_what_a_session_is_up_to(cx: &mut TestAppContext) {
+        use crate::{agent::AgentEvent, clawd::Pose, thread::Status};
+        let (mut cx, workspace, _, [_, second]) = two_sessions(cx);
+        let cx = &mut cx;
+        let pose = |cx: &mut VisualTestContext| {
+            settle(cx);
+            workspace.read_with(cx, |w, cx| w.clawd_pose(w.state.thread(&second).unwrap().1, cx))
+        };
+        let view = workspace.read_with(cx, |w, _| w.threads[&second].clone());
+        view.update(cx, |t, _| t.status = Status::Running);
+        assert_eq!(pose(cx), Pose::Working);
+        view.update(cx, |t, _| t.status = Status::AwaitingApproval);
+        assert_eq!(pose(cx), Pose::Asking);
+        view.update(cx, |t, _| t.status = Status::Idle);
+        assert_eq!(pose(cx), Pose::Idle);
+
+        // A shell left going shows once the turn is over, until it ends.
+        view.update(cx, |t, cx| {
+            let input = serde_json::json!({ "command": "npm run dev", "run_in_background": true });
+            t.handle(AgentEvent::ToolStarted { id: "dev".into(), name: "Bash".into(), input }, cx);
+            t.status = Status::Idle;
+        });
+        assert_eq!(pose(cx), Pose::Background);
+        // News comes first: it's done, until looked at.
+        mark(&workspace, &second, AttentionKind::Finished, cx);
+        assert_eq!(pose(cx), Pose::Done);
+        workspace.update(cx, |w, _| w.state.thread_mut(&second).unwrap().unseen = None);
+        view.update(cx, |t, cx| {
+            let (tool_use_id, status) = ("dev".into(), "completed".into());
+            t.handle(AgentEvent::SubagentFinished { tool_use_id, status, summary: None, output_file: None }, cx);
+        });
+        assert_eq!(pose(cx), Pose::Idle);
+        mark(&workspace, &second, AttentionKind::Stopped, cx);
+        assert_eq!(pose(cx), Pose::Stopped);
     }
 
     #[gpui_kit::test]
