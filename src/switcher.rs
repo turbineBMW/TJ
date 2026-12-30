@@ -1,6 +1,7 @@
 //! The switcher (Ctrl+Space by default): one list to go anywhere from. It opens on the sessions
 //! last used, the one before this first, so opening it and pressing Enter goes back and forth
-//! between two. Typing looks through every session, project, ecosystem, branch and worktree.
+//! between two. Typing looks through every session, project, ecosystem, branch and worktree, and
+//! every command that can run where the keyboard was; `>` first lists the commands alone.
 //!
 //! Enter opens the row picked. Tab looks inside a project or an ecosystem, and Backspace in an
 //! empty box (or Shift+Tab) comes back out. Ctrl+Enter starts a new thread in the row's project,
@@ -19,6 +20,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{TestSupportExt as _, prelude::FluentBuilder as _, *};
 
+use crate::keybindings::Command;
 use crate::workspace::{OpenSwitcher, Workspace, sidebar::Place, sidebar::SessionState};
 
 /// The shortcut that opens the switcher is bound here too, to close it.
@@ -54,6 +56,8 @@ pub enum Target {
     NewThread(String),
     NewWorktree(String),
     EcosystemPage(String),
+    /// A command, by its id in `keybindings::COMMANDS`.
+    Command(&'static str),
 }
 
 /// What's said at the end of a row.
@@ -108,6 +112,8 @@ pub fn score(words: &[&str], row: &Row) -> Option<u32> {
 
 pub struct SwitcherView {
     workspace: WeakEntity<Workspace>,
+    /// What could run where the keyboard was when the switcher opened.
+    commands: Vec<&'static Command>,
     filter: Entity<InputState>,
     /// The places looked inside, the innermost last.
     inside: Vec<Place>,
@@ -124,8 +130,14 @@ impl SwitcherView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Go to a session, project, branch or worktree"));
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Go to a session, project or branch, or run a command (>)")
+        });
+        // Before the filter takes the keyboard. The switcher's own shortcut is left out.
+        let commands = crate::keybindings::COMMANDS
+            .iter()
+            .filter(|c| c.id != "find" && window.is_action_available(&*c.action(), cx))
+            .collect();
         let subscriptions =
             vec![cx.subscribe_in(&filter, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.pick_first(cx),
@@ -139,6 +151,7 @@ impl SwitcherView {
             })];
         Self {
             workspace,
+            commands,
             filter,
             inside: inside.into_iter().collect(),
             selected: 0,
@@ -154,8 +167,17 @@ impl SwitcherView {
     fn lines(&self, cx: &App) -> Vec<Line> {
         let Some(workspace) = self.workspace.upgrade() else { return Vec::new() };
         let query = self.filter.read(cx).value().to_lowercase();
+        let commands = || self.commands.iter().map(|c| command_row(c, cx));
+        if let Some(query) = query.trim_start().strip_prefix('>') {
+            let words: Vec<&str> = query.split_whitespace().collect();
+            let mut found: Vec<(u32, Row)> = commands().filter_map(|row| Some((score(&words, &row)?, row))).collect();
+            // Stable, so equals keep the Keybindings tab's order.
+            found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+            return found.into_iter().map(|(_, row)| Line::Row(row)).collect();
+        }
         let words: Vec<&str> = query.split_whitespace().collect();
-        workspace.read(cx).switcher_lines(self.inside.last(), &words, cx)
+        let commands = if self.inside.is_empty() { commands().collect() } else { Vec::new() };
+        workspace.read(cx).switcher_lines(self.inside.last(), &words, commands, cx)
     }
 
     fn picked(&self, cx: &App) -> Option<Row> {
@@ -204,6 +226,13 @@ impl SwitcherView {
             return;
         }
         window.close_dialog(cx);
+        if let Target::Command(id) = row.target {
+            // Once the keyboard is back where it was, as if its keys were pressed there.
+            if let Some(command) = crate::keybindings::command(id) {
+                window.defer(cx, move |window, cx| window.dispatch_action(command.action(), cx));
+            }
+            return;
+        }
         let _ = self.workspace.update(cx, |w, cx| match &row.target {
             Target::Session(id) => w.open_thread(id, window, cx),
             Target::Checkout(path) => w.open_checkout(path, window, cx),
@@ -211,6 +240,7 @@ impl SwitcherView {
             Target::NewThread(id) => w.new_thread(id, window, cx),
             Target::NewWorktree(id) => w.open_worktree_dialog(id, window, cx),
             Target::EcosystemPage(id) | Target::Ecosystem(id) => w.open_ecosystem(id, window, cx),
+            Target::Command(_) => {}
         });
     }
 
@@ -250,6 +280,18 @@ impl SwitcherView {
     }
 }
 
+/// A command's row, with its key at the end.
+fn command_row(command: &Command, cx: &App) -> Row {
+    Row {
+        target: Target::Command(command.id),
+        title: command.label.into(),
+        detail: String::new(),
+        note: crate::keybindings::label(command.id, cx).map(Note::Plain),
+        project: None,
+        place: None,
+    }
+}
+
 fn row_id(target: &Target) -> SharedString {
     SharedString::from(match target {
         Target::Session(id) => format!("switcher-session-{id}"),
@@ -259,6 +301,7 @@ fn row_id(target: &Target) -> SharedString {
         Target::NewThread(_) => "switcher-new-thread".into(),
         Target::NewWorktree(_) => "switcher-new-worktree".into(),
         Target::EcosystemPage(_) => "switcher-ecosystem-page".into(),
+        Target::Command(id) => format!("switcher-command-{id}"),
     })
 }
 
@@ -275,6 +318,7 @@ fn mark(row: &Row, workspace: &Workspace, cx: &App) -> AnyElement {
         Target::Ecosystem(_) | Target::EcosystemPage(_) => IconName::Workflow,
         Target::NewThread(_) => IconName::Plus,
         Target::NewWorktree(_) => IconName::GitFork,
+        Target::Command(_) => IconName::ChevronRight,
     };
     let icon = Icon::new(icon).small();
     div().flex_none().size(px(AVATAR_SIZE)).flex().items_center().justify_center().child(icon).into_any_element()
@@ -383,7 +427,7 @@ impl Render for SwitcherView {
         };
 
         let hint = if self.inside.is_empty() {
-            "Enter opens · Tab looks inside a project · Ctrl+Enter new thread there · Ctrl+P pins to the sidebar"
+            "Enter opens · Tab looks inside a project · Ctrl+Enter new thread there · Ctrl+P pins · > lists commands"
         } else {
             "Enter opens · Backspace goes back · Ctrl+Enter new thread there · Ctrl+P pins to the sidebar"
         };
