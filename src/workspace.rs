@@ -32,8 +32,8 @@ use crate::settings::Settings;
 use crate::store::SplitDirection;
 use crate::store::{self, Accounts, Paths, State};
 use crate::thread::{
-    self, Backend, MenuContext, Status, ThreadAction, ThreadChanged, ThreadEdited, ThreadNeedsYou, ThreadOpenedPrs,
-    ThreadSent, ThreadSetup, ThreadView,
+    self, Backend, ComposerMenu, MenuContext, Status, ThreadAction, ThreadChanged, ThreadEdited, ThreadNeedsYou,
+    ThreadOpenedPrs, ThreadSent, ThreadSetup, ThreadView,
 };
 use gpui_kit::assets::IconName;
 
@@ -116,6 +116,12 @@ gpui_kit::actions!(
         ArchiveSession,
         DeleteSession,
         CouncilPlan,
+        OpenAccountMenu,
+        OpenModeMenu,
+        OpenModelMenu,
+        ProjectHistory,
+        PinUp,
+        PinDown,
         CouncilReview,
         NextWaiting,
         AddProject,
@@ -3464,6 +3470,14 @@ impl Workspace {
         }
     }
 
+    /// Open a menu under the agent's prompt box, bringing the agent to the front if need be.
+    fn open_composer_menu(&mut self, menu: ComposerMenu, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_agent(window, cx);
+        if let Some(thread) = self.active_thread() {
+            thread.update(cx, |t, cx| t.open_menu(menu, window, cx));
+        }
+    }
+
     /// [`Self::focus_agent`] for `project_id`'s agent. Gives its thread.
     fn focus_project_agent(
         &mut self,
@@ -4937,6 +4951,24 @@ impl Render for Workspace {
                     this.confirm_remove_project(&id, window, cx)
                 }
             }))
+            .on_action(cx.listener(|this, _: &OpenAccountMenu, window, cx| {
+                this.open_composer_menu(ComposerMenu::Account, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &OpenModeMenu, window, cx| {
+                    this.open_composer_menu(ComposerMenu::Mode, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &OpenModelMenu, window, cx| {
+                this.open_composer_menu(ComposerMenu::Model, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ProjectHistory, window, cx| {
+                if let Some(id) = this.active_project_id() {
+                    this.open_history_dialog(&id, true, window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PinUp, window, cx| this.move_pin_here(true, window, cx)))
+            .on_action(cx.listener(|this, _: &PinDown, window, cx| this.move_pin_here(false, window, cx)))
             .on_action(cx.listener(|this, _: &CouncilPlan, window, cx| {
                 this.council_here(crate::council::Kind::Plan, window, cx)
             }))

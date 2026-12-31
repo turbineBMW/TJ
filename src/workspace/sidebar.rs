@@ -307,6 +307,16 @@ impl Workspace {
         self.save();
     }
 
+    /// Move the pin of the project on show, or of the ecosystem it's in.
+    pub(super) fn move_pin_here(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(place) = self.active_project_id().map(|id| self.place_of(&id)) else { return };
+        if self.is_pinned(&place) {
+            self.move_pin(&place, up, cx);
+        } else {
+            window.push_notification("This project isn't pinned. Ctrl+P in Ctrl+Space pins it.", cx);
+        }
+    }
+
     fn move_pin(&mut self, place: &Place, up: bool, cx: &mut Context<Self>) {
         // Among those shown, so a pin whose project is on another machine isn't stepped over.
         let shown: Vec<String> = self.pinned(cx).iter().map(Place::pin).collect();
@@ -1318,5 +1328,56 @@ mod tests {
             let Line::Row(row) = &found[0] else { panic!("a label among what's found") };
             assert_eq!(row.target, Target::Project(demo.id.clone()));
         });
+    }
+
+    #[gpui_kit::test]
+    fn menus_history_and_pins_have_keys(cx: &mut TestAppContext) {
+        use crate::{agent::PermissionMode, workspace};
+        let (mut cx, workspace, _, [first, _]) = two_sessions(cx);
+        let cx = &mut cx;
+        workspace.update_in(cx, |w, window, cx| w.open_thread(&first, window, cx));
+        settle(cx);
+        let thread = workspace.read_with(cx, |w, _| w.threads[&first].clone());
+        let typing =
+            |cx: &mut VisualTestContext| cx.update(|window, cx| thread.read(cx).prompt_focus(cx).is_focused(window));
+        let mode = |cx: &mut VisualTestContext| thread.read_with(cx, |t, _| t.mode);
+        assert!(typing(cx));
+
+        // Each menu takes the keyboard and gives it back.
+        for key in ["ctrl-alt-o", "ctrl-alt-u", "ctrl-alt-p"] {
+            press(key, cx);
+            assert!(!typing(cx), "{key} opens a menu");
+            press("escape", cx);
+            assert!(typing(cx), "Escape after {key} goes back to the prompt");
+        }
+        assert_eq!(mode(cx), PermissionMode::Ask);
+        press("ctrl-alt-p", cx);
+        press("down", cx);
+        press("down", cx);
+        press("enter", cx);
+        assert_ne!(mode(cx), PermissionMode::Ask, "picked by key");
+        assert!(typing(cx));
+
+        // From another tab, the agent comes to the front first.
+        workspace.update_in(cx, |w, window, cx| w.open_notes(window, cx));
+        settle(cx);
+        assert!(!typing(cx));
+        press("ctrl-alt-o", cx);
+        press("escape", cx);
+        assert!(typing(cx));
+
+        cx.dispatch_action(workspace::ProjectHistory);
+        settle(cx);
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        press("escape", cx);
+
+        let pins = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, cx| w.pinned(cx));
+        let here = workspace.read_with(cx, |w, _| Place::Project(w.active_project_id().unwrap()));
+        let before = pins(cx);
+        assert_eq!((before.len(), &before[0]), (2, &here));
+        cx.dispatch_action(workspace::PinDown);
+        assert_eq!(pins(cx)[1], here);
+        cx.dispatch_action(workspace::PinUp);
+        assert_eq!(pins(cx), before);
     }
 }
