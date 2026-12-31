@@ -237,6 +237,24 @@ pub struct ThreadOpenedPrs {
 
 impl EventEmitter<ThreadOpenedPrs> for ThreadView {}
 
+/// The agent is about to edit a file, or has. Only sent live, never while a transcript is
+/// replayed.
+pub struct ThreadEdited {
+    /// The tool call.
+    pub call: String,
+    /// As the agent gave it: relative to the project's folder, or absolute.
+    pub path: String,
+    pub done: bool,
+}
+
+impl EventEmitter<ThreadEdited> for ThreadView {}
+
+/// The file a tool call edits.
+fn edited_file<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
+    matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+        .then(|| input.get("file_path").or(input.get("notebook_path")).and_then(Value::as_str))?
+}
+
 /// Something the composer's menus ask the workspace to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ThreadAction {
@@ -263,6 +281,8 @@ pub enum ThreadAction {
     Resume,
     /// Have the agent deal with what comes up on a pull request (`/watch`).
     Watch(crate::watch::Target),
+    /// Start a thread in a new worktree, from the warning that another thread changed a file.
+    NewWorktree,
     /// Go back to one of the user's messages, or fork from it (`/rewind`), starting at this one.
     Rewind(Option<usize>),
     /// Show what changed while the agent answered this message.
@@ -537,6 +557,19 @@ struct ToolRow {
     /// When this call left a shell running in the background: where its output goes, and how
     /// it ended.
     background: Option<Background>,
+    /// When this call edits a file another open thread has uncommitted edits in.
+    shared: Option<SharedFile>,
+}
+
+/// The warning on an edit's card that another thread changed the file too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedFile {
+    /// Its name.
+    pub file: String,
+    /// The other threads, as they read in a sentence.
+    pub with: String,
+    /// Whether TJ can make a worktree here.
+    pub worktree: bool,
 }
 
 /// A shell Claude left running in the background (Bash with `run_in_background`, or Monitor).
@@ -3503,6 +3536,12 @@ impl ThreadView {
                 });
             }
             AgentEvent::SubagentTool { tool_use_id, name, input } => {
+                if !self.replaying
+                    && let Some(path) = edited_file(&name, &input)
+                {
+                    // How a subagent's own calls end isn't reported, so this counts as edited.
+                    cx.emit(ThreadEdited { call: tool_use_id.clone(), path: path.to_string(), done: true });
+                }
                 let line = format!("{name}: {}", truncate(&tool_summary(&name, &input), 200));
                 self.with_subagent(&tool_use_id, cx, |sub| {
                     sub.now = Some(line.clone());
@@ -3855,6 +3894,12 @@ impl ThreadView {
                         cx.emit(ThreadOpenedPrs { urls, folder: crate::tracked::command_folder(command) });
                     }
                 }
+                if !self.replaying
+                    && !is_error
+                    && let Some(path) = edited_file(&tool.name, &tool.input)
+                {
+                    cx.emit(ThreadEdited { call: id, path: path.to_string(), done: true });
+                }
                 if is_error {
                     self.plain.push(format!("({} failed: {})", tool.name, truncate(&output, 240)));
                     self.plain_current = None;
@@ -3872,10 +3917,11 @@ impl ThreadView {
         if matches!(name.as_str(), "AskUserQuestion" | "ExitPlanMode") {
             return;
         }
-        if matches!(name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
-            && let Some(path) = input.get("file_path").or(input.get("notebook_path")).and_then(Value::as_str)
-        {
+        if let Some(path) = edited_file(&name, &input) {
             self.touched.insert(path.to_string());
+            if !self.replaying {
+                cx.emit(ThreadEdited { call: id.clone(), path: path.to_string(), done: false });
+            }
         }
         let summary = tool_summary(&name, &input);
         let line = match (name.as_str(), input.get("todos").and_then(Value::as_array)) {
@@ -3915,9 +3961,64 @@ impl ThreadView {
                 took: None,
                 subagent: None,
                 background,
+                shared: None,
             }),
             cx,
         );
+    }
+
+    /// Warn on an edit's card that another thread changed the file too.
+    pub fn warn_shared(&mut self, call: &str, shared: SharedFile, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tool_row(call)
+            && let Row::Tool(tool) = &mut self.rows[ix]
+        {
+            tool.shared = Some(shared);
+            self.remeasure(ix, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn shared_file(&self, call: &str) -> Option<SharedFile> {
+        self.rows.iter().find_map(|row| match row {
+            Row::Tool(tool) if tool.id == call => tool.shared.clone(),
+            _ => None,
+        })
+    }
+
+    fn shared_warning(&self, ix: usize, shared: &SharedFile, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .id(SharedString::from(format!("shared-file-{ix}")))
+            .test_support()
+            .gap_2()
+            .text_sm()
+            .child(
+                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::TriangleAlert)
+                    .xsmall()
+                    .flex_none()
+                    .text_color(cx.theme().warning),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(format!("{} also changed {}, which wasn't committed yet.", shared.with, shared.file)),
+            )
+            .when(shared.worktree, |el| {
+                el.child(
+                    Button::new(SharedString::from(format!("shared-worktree-{ix}")))
+                        .ghost()
+                        .xsmall()
+                        .flex_none()
+                        .label("New worktree…")
+                        .tooltip(crate::keybindings::tooltip(
+                            "Start a thread in its own folder, so edits can't mix",
+                            "new_worktree",
+                            cx,
+                        ))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadAction::NewWorktree))),
+                )
+            })
+            .into_any_element()
     }
 
     /// A subagent or background shell ended.
@@ -4307,6 +4408,7 @@ impl ThreadView {
                     shell: tool.shell.as_ref(),
                     took: tool.took,
                     scroll: &tool.scroll,
+                    warning: tool.shared.as_ref().map(|shared| self.shared_warning(ix, shared, cx)),
                 };
                 let actions = tool_card::Actions {
                     toggle: cx.listener(move |this, _, _, cx| this.fold_tool(ix, cx)),
