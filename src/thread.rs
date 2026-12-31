@@ -46,6 +46,10 @@ pub use questions::bindings as question_bindings;
 pub const CONTEXT: &str = "Thread";
 /// Added to the thread's key context while a tool permission request is waiting for an answer.
 const PERMISSION_CONTEXT: &str = "PermissionPending";
+/// While a plan waits for an answer.
+const PLAN_CONTEXT: &str = "PlanPending";
+/// While the keyboard is on a tool card.
+const CARD_CONTEXT: &str = "ToolCardPicked";
 /// Added to the thread's key context while a message sent during a turn waits for the agent.
 const WAITING_CONTEXT: &str = "MessageWaiting";
 
@@ -61,6 +65,19 @@ gpui_kit::actions!(
         ApprovePermission,
         DeclinePermission,
         CancelPermission,
+        ApprovePermissionForSession,
+        GiveReason,
+        StartPlanAccepting,
+        StartPlanAsking,
+        KeepPlanning,
+        PreviousCard,
+        NextCard,
+        FoldCard,
+        OpenCard,
+        QuoteCard,
+        ScrollCardUp,
+        ScrollCardDown,
+        LeaveCard,
         SendWaitingNow,
         Rewind,
         TurnChanges,
@@ -77,8 +94,8 @@ pub fn waiting_bindings() -> Vec<KeyBinding> {
     ]
 }
 
-/// Keys for a waiting tool permission card: Ctrl+Y approves, Ctrl+N declines, Escape cancels the
-/// turn. Bound in `PermissionPending` (and `PermissionPending > Input` so they beat Input's own
+/// Keys for a waiting tool permission card: Ctrl+Y approves, Ctrl+Shift+Y for the whole session,
+/// Ctrl+N declines, Alt+R goes to the reason, Escape cancels the turn. Bound in `PermissionPending` (and `PermissionPending > Input` so they beat Input's own
 /// Redo and Escape while a request waits, without touching them at any other time or in terminals).
 pub fn permission_bindings() -> Vec<KeyBinding> {
     let ctx = Some(PERMISSION_CONTEXT);
@@ -89,7 +106,53 @@ pub fn permission_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-n", DeclinePermission, ctx),
         KeyBinding::new("escape", CancelPermission, ctx),
         KeyBinding::new("escape", CancelPermission, input_ctx),
+        KeyBinding::new("ctrl-shift-y", ApprovePermissionForSession, ctx),
+        KeyBinding::new("alt-r", GiveReason, ctx),
     ]
+}
+
+/// Keys for a plan waiting for an answer. Not a permission's, so that approving one command after
+/// another can't start a plan unread.
+pub fn plan_bindings() -> Vec<KeyBinding> {
+    let ctx = Some(PLAN_CONTEXT);
+    vec![
+        KeyBinding::new("alt-1", StartPlanAccepting, ctx),
+        KeyBinding::new("alt-2", StartPlanAsking, ctx),
+        KeyBinding::new("alt-3", KeepPlanning, ctx),
+        KeyBinding::new("alt-r", GiveReason, ctx),
+    ]
+}
+
+/// Keys for the tool card picked with Alt+PageUp and Alt+PageDown. The keyboard stays in the
+/// prompt box, and typing there lets the card go, so Enter sends again. Bound after the others
+/// that share a key: Escape leaves the card before it cancels anything.
+pub fn card_bindings() -> Vec<KeyBinding> {
+    [Some(CARD_CONTEXT), Some("ToolCardPicked > Input")]
+        .into_iter()
+        .flat_map(|ctx| {
+            [
+                KeyBinding::new("enter", FoldCard, ctx),
+                KeyBinding::new("ctrl-enter", OpenCard, ctx),
+                KeyBinding::new("alt-enter", QuoteCard, ctx),
+                KeyBinding::new("pageup", ScrollCardUp, ctx),
+                KeyBinding::new("pagedown", ScrollCardDown, ctx),
+                KeyBinding::new("escape", LeaveCard, ctx),
+            ]
+        })
+        .collect()
+}
+
+/// The menus under the prompt box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerMenu {
+    Account,
+    Mode,
+    Model,
+}
+
+/// A button's label with its key beside it.
+fn with_key(label: &'static str, key: &'static str, color: Hsla) -> Div {
+    h_flex().items_center().gap_1p5().child(label).child(div().text_xs().text_color(color).child(key))
 }
 
 /// How long a message's label in the message navigator may be.
@@ -872,6 +935,10 @@ pub struct ThreadView {
     unsent_switch: Option<(String, String)>,
     /// Files the agent wrote or edited in this thread (paths as the tools gave them).
     pub touched: HashSet<String>,
+    /// The tool card the keyboard is on, by its call.
+    picked_card: Option<String>,
+    /// The buttons of the menus under the prompt box: account, mode and model.
+    menu_buttons: [FocusHandle; 3],
     /// Goal, Now, Next and tasks, kept by a cheap model.
     pub overview: Overview,
     /// The agent's `overview_update` calls, kept out of the transcript and the helper's input.
@@ -996,6 +1063,7 @@ impl ThreadView {
                 // Typing over a recalled message makes it the draft. (Recalling doesn't
                 // count: setting the value is not a change.)
                 this.history.stop();
+                this.leave_card(cx);
                 this.update_mention(cx);
                 this.update_command_picker(cx);
             }
@@ -1036,6 +1104,8 @@ impl ThreadView {
             making_way: false,
             unsent_switch: None,
             touched: HashSet::new(),
+            picked_card: None,
+            menu_buttons: std::array::from_fn(|_| cx.focus_handle()),
             workspace: None,
             overview_calls: HashSet::new(),
             overview_by_agent: false,
@@ -3105,6 +3175,78 @@ impl ThreadView {
         self.remeasure(ix, cx);
     }
 
+    /// Put the keyboard on the tool card before or after the one it's on, or else on the last.
+    fn step_card(&mut self, back: bool, cx: &mut Context<Self>) {
+        let cards: Vec<usize> = (0..self.rows.len()).filter(|ix| matches!(self.rows[*ix], Row::Tool(_))).collect();
+        let Some(last) = cards.len().checked_sub(1) else { return };
+        let at = self.picked_row().and_then(|ix| cards.iter().position(|card| *card == ix));
+        let to = match at {
+            Some(at) if back => at.saturating_sub(1),
+            Some(at) => (at + 1).min(last),
+            None => last,
+        };
+        self.leave_card(cx);
+        let ix = cards[to];
+        if let Row::Tool(tool) = &self.rows[ix] {
+            self.picked_card = Some(tool.id.clone());
+        }
+        self.message_pin = None;
+        self.remeasure(ix, cx);
+        self.scroller.update(cx, |s, cx| s.scroll_to_item(ix, cx));
+    }
+
+    fn picked_row(&self) -> Option<usize> {
+        self.tool_row(self.picked_card.as_ref()?)
+    }
+
+    fn leave_card(&mut self, cx: &mut Context<Self>) {
+        let ix = self.picked_row();
+        self.picked_card = None;
+        if let Some(ix) = ix {
+            self.remeasure(ix, cx);
+        }
+    }
+
+    /// Scroll inside the picked card. `false` when all of it shows.
+    fn scroll_card(&mut self, up: bool, cx: &mut Context<Self>) -> bool {
+        let Some(Row::Tool(tool)) = self.picked_row().map(|ix| &self.rows[ix]) else { return false };
+        let (scroll, most) = (&tool.scroll, tool.scroll.max_offset().y);
+        if !tool.expanded || most <= px(0.) {
+            return false;
+        }
+        let (page, mut offset) = (scroll.bounds().size.height * 0.8, scroll.offset());
+        offset.y = (offset.y + if up { page } else { -page }).clamp(-most, px(0.));
+        scroll.set_offset(offset);
+        cx.notify();
+        true
+    }
+
+    /// What the picked card's keys do, under it.
+    fn card_hint(&self, tool: &ToolRow) -> String {
+        let mut keys = vec![if tool.expanded { "Enter folds" } else { "Enter opens" }];
+        if activity_item(tool).is_some() {
+            keys.push("Ctrl+Enter shows all of it");
+        }
+        keys.extend(["Alt+Enter adds it to the prompt", "Alt+PageUp/PageDown another card", "Esc leaves"]);
+        keys.join(" · ")
+    }
+
+    /// Open one of the menus under the prompt box, as a click on its button does.
+    pub fn open_menu(&self, menu: ComposerMenu, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::base::actions::Confirm;
+        let button = self.menu_buttons[menu as usize].clone();
+        let press = move |window: &mut Window, cx: &mut App| {
+            button.dispatch_action(&Confirm { secondary: false }, window, cx);
+        };
+        // The thread may only just have been brought to the front, its buttons not drawn yet.
+        if window.is_action_available_in(&Confirm { secondary: false }, &self.menu_buttons[menu as usize]) {
+            window.defer(cx, press);
+        } else {
+            window.on_next_frame(press);
+            window.refresh();
+        }
+    }
+
     fn tool_row(&self, tool_use_id: &str) -> Option<usize> {
         self.rows.iter().rposition(|r| matches!(r, Row::Tool(t) if t.id == tool_use_id))
     }
@@ -4165,13 +4307,18 @@ impl ThreadView {
         self.rows.iter().any(|r| matches!(r, Row::Approval(a) if a.outcome.is_none()))
     }
 
-    /// The pending tool permission card the keyboard acts on: the one whose feedback field has
-    /// focus, else the first still waiting.
-    fn pending_tool_approval(&self, window: &Window, cx: &App) -> Option<usize> {
+    /// The pending tool permission card (or `plan`) the keyboard acts on: the one whose feedback
+    /// field has focus, else the first still waiting.
+    fn pending_card(&self, plan: bool, window: &Window, cx: &App) -> Option<usize> {
         let mut first = None;
         for (ix, row) in self.rows.iter().enumerate() {
             let Row::Approval(approval) = row else { continue };
-            if approval.outcome.is_some() || !matches!(approval.kind, ApprovalKind::Tool) {
+            let fits = match approval.kind {
+                ApprovalKind::Tool => !plan,
+                ApprovalKind::Plan(_) => plan,
+                _ => false,
+            };
+            if approval.outcome.is_some() || !fits {
                 continue;
             }
             if approval.feedback.as_ref().is_some_and(|f| f.focus_handle(cx).is_focused(window)) {
@@ -4182,24 +4329,40 @@ impl ThreadView {
         first
     }
 
-    /// Whether a tool permission card is waiting for the user (and not behind a question panel).
-    fn has_pending_tool_approval(&self) -> bool {
-        self.question_focus().is_none()
-            && self
-                .rows
-                .iter()
-                .any(|r| matches!(r, Row::Approval(a) if a.outcome.is_none() && matches!(a.kind, ApprovalKind::Tool)))
+    /// Go to the waiting card's field for a reason, or for what to change in a plan. From there
+    /// the card's keys still answer it.
+    fn give_reason(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.pending_card(false, window, cx).or_else(|| self.pending_card(true, window, cx)) else {
+            return;
+        };
+        self.ensure_feedback(ix, window, cx);
+        if let Some(Row::Approval(ApprovalRow { feedback: Some(feedback), .. })) = self.rows.get(ix) {
+            let field = feedback.focus_handle(cx);
+            window.focus(&field, cx);
+            self.scroller.update(cx, |s, cx| s.scroll_to_item(ix, cx));
+        }
     }
 
-    /// Answer the waiting tool permission card from the keyboard, returning focus to the prompt
+    /// Answer the waiting tool permission card, or the waiting plan, from the keyboard, returning focus to the prompt
     /// box if the user was typing in the card's feedback field.
     fn answer_permission(&mut self, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
         if self.question_focus().is_some() {
             return;
         }
-        let Some(ix) = self.pending_tool_approval(window, cx) else {
+        let plan = matches!(decision, Decision::StartPlan { .. });
+        self.answer_card(plan, decision, window, cx);
+    }
+
+    fn answer_card(&mut self, plan: bool, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.pending_card(plan, window, cx) else {
             return;
         };
+        // Its card has no such button.
+        if decision == Decision::ApproveForSession
+            && matches!(&self.rows[ix], Row::Approval(row) if row.request.no_standing_grant)
+        {
+            return;
+        }
         let restore_prompt = match self.rows.get(ix) {
             Some(Row::Approval(row)) => row.feedback.as_ref().is_some_and(|f| f.focus_handle(cx).is_focused(window)),
             _ => false,
@@ -4277,8 +4440,8 @@ impl ThreadView {
 
     // ---------- rendering ----------
 
-    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.ensure_elicitation_inputs(ix, window, cx);
+    /// Make the field for a reason on a waiting card that takes one.
+    fn ensure_feedback(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let agent = self.agent_kind.label();
         // ACP has no way to pass a reason with a refusal, so only Claude is asked for one.
         let takes_feedback = self.agent_kind == AgentKind::Claude;
@@ -4289,11 +4452,16 @@ impl ThreadView {
             && !matches!(row.kind, ApprovalKind::Elicitation(_))
         {
             let hint = match row.kind {
-                ApprovalKind::Plan(_) => "Optional: what should change in the plan?".to_string(),
-                _ => format!("Optional: tell {agent} why, or what to do instead"),
+                ApprovalKind::Plan(_) => "Optional: what should change in the plan? (Alt+R)".to_string(),
+                _ => format!("Optional: tell {agent} why, or what to do instead (Alt+R)"),
             };
             row.feedback = Some(cx.new(|cx| InputState::new(window, cx).placeholder(hint)));
         }
+    }
+
+    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.ensure_elicitation_inputs(ix, window, cx);
+        self.ensure_feedback(ix, window, cx);
         let theme = cx.theme();
         let (border, muted, secondary, accent, accent_fg) =
             (theme.border, theme.muted_foreground, theme.secondary, theme.primary, theme.primary_foreground);
@@ -4408,6 +4576,7 @@ impl ThreadView {
                     shell: tool.shell.as_ref(),
                     took: tool.took,
                     scroll: &tool.scroll,
+                    picked: self.picked_card.as_ref() == Some(&tool.id),
                     warning: tool.shared.as_ref().map(|shared| self.shared_warning(ix, shared, cx)),
                 };
                 let actions = tool_card::Actions {
@@ -4415,7 +4584,18 @@ impl ThreadView {
                     expand: cx.listener(move |this, _, window, cx| this.expand_tool(ix, window, cx)),
                     quote: cx.listener(move |this, _, window, cx| this.quote_tool(ix, window, cx)),
                 };
-                pad(div()).child(tool_card::render(card, window, cx, actions)).into_any_element()
+                let hint = card.picked.then(|| self.card_hint(tool));
+                pad(div())
+                    .child(tool_card::render(card, window, cx, actions))
+                    .children(hint.map(|hint| {
+                        div()
+                            .debug_selector(|| "picked-card-keys".into())
+                            .pt_1()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(hint)
+                    }))
+                    .into_any_element()
             }
             Row::Approval(ApprovalRow { kind: ApprovalKind::Question(card), outcome, .. }) => {
                 // The questions are answered in the panel below the conversation; this card
@@ -4564,7 +4744,11 @@ impl ThreadView {
                                                 Button::new(SharedString::from(format!("plan-accept-{ix}")))
                                                     .primary()
                                                     .small()
-                                                    .label("Start, accepting edits")
+                                                    .child(with_key(
+                                                        "Start, accepting edits",
+                                                        "Alt+1",
+                                                        accent_fg.opacity(0.7),
+                                                    ))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.decide(ix, Decision::StartPlan { accept_edits: true }, cx)
                                                     })),
@@ -4572,7 +4756,7 @@ impl ThreadView {
                                             .child(
                                                 Button::new(SharedString::from(format!("plan-ask-{ix}")))
                                                     .small()
-                                                    .label("Start, asking first")
+                                                    .child(with_key("Start, asking first", "Alt+2", muted))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.decide(ix, Decision::StartPlan { accept_edits: false }, cx)
                                                     })),
@@ -4581,7 +4765,7 @@ impl ThreadView {
                                                 Button::new(SharedString::from(format!("plan-keep-{ix}")))
                                                     .ghost()
                                                     .small()
-                                                    .label("Keep planning")
+                                                    .child(with_key("Keep planning", "Alt+3", muted))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.decide(ix, Decision::Decline { feedback: None }, cx)
                                                     })),
@@ -4637,14 +4821,7 @@ impl ThreadView {
                                                 Button::new(SharedString::from(format!("approve-{ix}")))
                                                     .primary()
                                                     .small()
-                                                    .child(
-                                                        h_flex().items_center().gap_1p5().child("Approve").child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(accent_fg.opacity(0.7))
-                                                                .child("Ctrl+Y"),
-                                                        ),
-                                                    )
+                                                    .child(with_key("Approve", "Ctrl+Y", accent_fg.opacity(0.7)))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.decide(ix, Decision::Approve, cx)
                                                     })),
@@ -4653,7 +4830,7 @@ impl ThreadView {
                                                 el.child(
                                                     Button::new(SharedString::from(format!("approve-session-{ix}")))
                                                         .small()
-                                                        .label("Approve for session")
+                                                        .child(with_key("Approve for session", "Ctrl+Shift+Y", muted))
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.decide(ix, Decision::ApproveForSession, cx)
                                                         })),
@@ -4662,13 +4839,7 @@ impl ThreadView {
                                             .child(
                                                 Button::new(SharedString::from(format!("decline-{ix}")))
                                                     .small()
-                                                    .child(
-                                                        h_flex()
-                                                            .items_center()
-                                                            .gap_1p5()
-                                                            .child("Decline")
-                                                            .child(div().text_xs().text_color(muted).child("Ctrl+N")),
-                                                    )
+                                                    .child(with_key("Decline", "Ctrl+N", muted))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.decide(ix, Decision::Decline { feedback: None }, cx)
                                                     })),
@@ -4677,13 +4848,7 @@ impl ThreadView {
                                                 Button::new(SharedString::from(format!("cancel-{ix}")))
                                                     .ghost()
                                                     .small()
-                                                    .child(
-                                                        h_flex()
-                                                            .items_center()
-                                                            .gap_1p5()
-                                                            .child("Cancel turn")
-                                                            .child(div().text_xs().text_color(muted).child("Esc")),
-                                                    )
+                                                    .child(with_key("Cancel turn", "Esc", muted))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.decide(ix, Decision::Cancel, cx)
                                                     })),
@@ -4913,7 +5078,11 @@ impl ThreadView {
         let (agent_kind, fresh) = (self.agent_kind, self.is_fresh());
         let can_transfer = self.can_transfer();
         let empty_context = self.plain.is_empty();
+        let [account_button, mode_button, model_button] = &self.menu_buttons;
+        let key = |text: &str, id: &str, cx: &App| crate::keybindings::tooltip(text, id, cx);
         let account_menu = Button::new("account-menu")
+            .track_focus(account_button)
+            .tooltip(key("Agent and account", "account_menu", cx))
             .ghost()
             .xsmall()
             .label(match agent_kind {
@@ -5021,6 +5190,8 @@ impl ThreadView {
         let (modes, mode_name) = (self.modes(), self.mode_choice(mode).name);
         let described = modes.iter().any(|m| !m.description.is_empty());
         let mode_menu = Button::new("mode-menu")
+            .track_focus(mode_button)
+            .tooltip(key("Permission mode", "mode_menu", cx))
             .ghost()
             .xsmall()
             .label(mode_name.clone())
@@ -5065,6 +5236,8 @@ impl ThreadView {
             });
 
         let model_menu = Button::new("model-menu")
+            .track_focus(model_button)
+            .tooltip(key("Model and effort", "model_menu", cx))
             .ghost()
             .xsmall()
             .label(self.model_label())
@@ -5151,8 +5324,17 @@ impl ThreadView {
 
         let mut key_context = KeyContext::default();
         key_context.add(CONTEXT);
-        if self.has_pending_tool_approval() {
-            key_context.add(PERMISSION_CONTEXT);
+        // Not behind a question panel, which has keys of its own.
+        if self.question_focus().is_none() {
+            if self.pending_card(false, window, cx).is_some() {
+                key_context.add(PERMISSION_CONTEXT);
+            }
+            if self.pending_card(true, window, cx).is_some() {
+                key_context.add(PLAN_CONTEXT);
+            }
+            if self.picked_row().is_some() {
+                key_context.add(CARD_CONTEXT);
+            }
         }
         if self.next_to_send_now().is_some() {
             key_context.add(WAITING_CONTEXT);
@@ -5181,6 +5363,48 @@ impl ThreadView {
             .on_action(cx.listener(|this, _: &DeclinePermission, window, cx| {
                 this.answer_permission(Decision::Decline { feedback: None }, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ApprovePermissionForSession, window, cx| {
+                this.answer_permission(Decision::ApproveForSession, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GiveReason, window, cx| this.give_reason(window, cx)))
+            .on_action(cx.listener(|this, _: &StartPlanAccepting, window, cx| {
+                this.answer_permission(Decision::StartPlan { accept_edits: true }, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &StartPlanAsking, window, cx| {
+                this.answer_permission(Decision::StartPlan { accept_edits: false }, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &KeepPlanning, window, cx| {
+                this.answer_card(true, Decision::Decline { feedback: None }, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PreviousCard, _, cx| this.step_card(true, cx)))
+            .on_action(cx.listener(|this, _: &NextCard, _, cx| this.step_card(false, cx)))
+            .on_action(cx.listener(|this, _: &FoldCard, _, cx| {
+                if let Some(ix) = this.picked_row() {
+                    this.fold_tool(ix, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenCard, window, cx| {
+                if let Some(ix) = this.picked_row() {
+                    this.expand_tool(ix, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &QuoteCard, window, cx| {
+                if let Some(ix) = this.picked_row() {
+                    this.leave_card(cx);
+                    this.quote_tool(ix, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ScrollCardUp, _, cx| {
+                if !this.scroll_card(true, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ScrollCardDown, _, cx| {
+                if !this.scroll_card(false, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &LeaveCard, _, cx| this.leave_card(cx)))
             .on_action(cx.listener(|this, _: &SendWaitingNow, _, cx| {
                 if let Some(id) = this.next_to_send_now().map(|w| w.id.clone()) {
                     this.send_now(&id, cx);
@@ -6221,6 +6445,104 @@ mod tests {
             assert!(responses(&thread, cx).is_empty(), "plan cards are not answered by tool permission keys");
             assert_eq!(thread.read_with(cx, |t, _| t.approval_outcome(ix)), None);
         }
+    }
+
+    /// Draw the thread with the keyboard in its prompt box.
+    fn in_prompt(thread: &Entity<ThreadView>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let focus = thread.read(cx).prompt_focus(cx);
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_permission_is_approved_for_the_session_or_given_a_reason_by_key(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let ix = until_approval(&thread, fixture("2.1.331-decline.jsonl"), cx);
+        in_prompt(&thread, cx);
+        cx.simulate_keystrokes("alt-r");
+        cx.simulate_input("use mktemp");
+        cx.simulate_keystrokes("ctrl-n");
+        assert_eq!(responses(&thread, cx), [Decision::Decline { feedback: Some("use mktemp".into()) }]);
+        assert_eq!(thread.read_with(cx, |t, _| t.approval_outcome(ix)).as_deref(), Some("Declined"));
+
+        for (no_standing_grant, answer) in [(true, vec![]), (false, vec![Decision::ApproveForSession])] {
+            let (window, thread) = open(cx);
+            let cx = &mut VisualTestContext::from_window(window, cx);
+            let ix = until_approval(&thread, fixture("2.1.331-approve.jsonl"), cx);
+            thread.update(cx, |t, _| {
+                let super::Row::Approval(row) = &mut t.rows[ix] else { panic!() };
+                row.request.no_standing_grant = no_standing_grant;
+            });
+            in_prompt(&thread, cx);
+            cx.simulate_keystrokes("ctrl-shift-y");
+            assert_eq!(responses(&thread, cx), answer, "only when the card offers it");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_plan_is_answered_by_keys_of_its_own(cx: &mut TestAppContext) {
+        let start = |accept_edits| Decision::StartPlan { accept_edits };
+        let keep = Decision::Decline { feedback: Some("fewer steps".into()) };
+        for (keys, answer) in [("alt-1", start(true)), ("alt-2", start(false)), ("alt-3", keep)] {
+            let (window, thread) = open(cx);
+            let cx = &mut VisualTestContext::from_window(window, cx);
+            until_approval(&thread, fixture("2.1.331-plan.jsonl"), cx);
+            in_prompt(&thread, cx);
+            if keys == "alt-3" {
+                cx.simulate_keystrokes("alt-r");
+                cx.simulate_input("fewer steps");
+            }
+            cx.simulate_keystrokes(keys);
+            assert_eq!(responses(&thread, cx), [answer]);
+            assert!(cx.update(|window, cx| thread.read(cx).prompt_focus(cx).is_focused(window)));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tool_cards_are_picked_and_used_by_key(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let (short, long) = two_terminal_cards(&thread, cx);
+        in_prompt(&thread, cx);
+        let picked = |cx: &mut VisualTestContext| thread.read_with(cx, |t, _| t.picked_row());
+        let open_card = |ix: usize, cx: &mut VisualTestContext| {
+            thread.read_with(cx, |t, _| matches!(&t.rows[ix], super::Row::Tool(tool) if tool.expanded))
+        };
+        cx.simulate_keystrokes("alt-pageup");
+        assert_eq!(picked(cx), Some(long), "the last one first");
+        assert!(cx.debug_bounds("picked-card-keys").is_some());
+        cx.simulate_keystrokes("alt-pageup alt-pageup");
+        assert_eq!(picked(cx), Some(short), "and it stops at the first");
+        let was = open_card(short, cx);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(open_card(short, cx), !was);
+        cx.simulate_keystrokes("alt-pagedown");
+        assert_eq!(picked(cx), Some(long));
+
+        // Ctrl+Enter opens all of the output; Escape closes that, then leaves the card without
+        // stopping the agent.
+        cx.simulate_keystrokes("ctrl-enter");
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("escape");
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(picked(cx), Some(long));
+        in_prompt(&thread, cx);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(picked(cx), None);
+        assert!(calls(&thread, cx).iter().all(|c| !matches!(c, ScriptedCall::Interrupt)));
+
+        // Typing lets go of the card, so Enter is the prompt's again.
+        cx.simulate_keystrokes("alt-pageup");
+        cx.simulate_input("hello");
+        assert_eq!(picked(cx), None);
+        cx.simulate_keystrokes("alt-pageup alt-enter");
+        assert_eq!(picked(cx), None);
+        assert_eq!(thread.read_with(cx, |t, _| t.quotes.len()), 1);
     }
 
     fn request_id(thread: &Entity<ThreadView>, ix: usize, cx: &mut VisualTestContext) -> String {

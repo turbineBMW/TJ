@@ -310,6 +310,8 @@ pub struct Card<'a> {
     pub took: Option<Duration>,
     /// The body's scroll position.
     pub scroll: &'a ScrollHandle,
+    /// The keyboard is on it.
+    pub picked: bool,
     /// Something to know about the call, shown even when the card is folded.
     pub warning: Option<AnyElement>,
 }
@@ -700,7 +702,7 @@ where
     v_flex()
         .rounded_md()
         .border_1()
-        .border_color(look.border)
+        .border_color(if card.picked { theme.primary } else { look.border })
         .child(header.rounded_t(INNER_RADIUS).when(header_ends, |el| el.rounded_b(INNER_RADIUS)))
         .when_some(card.now.clone(), |el, now| {
             el.child(

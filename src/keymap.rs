@@ -16,7 +16,10 @@ pub fn init(cx: &mut App) {
     // the settings modal.
     cx.bind_keys(crate::thread::question_bindings());
     cx.bind_keys(crate::thread::permission_bindings());
+    cx.bind_keys(crate::thread::plan_bindings());
     cx.bind_keys(crate::thread::waiting_bindings());
+    // After the two above, whose Escape and Ctrl+Enter it takes while a tool card is picked.
+    cx.bind_keys(crate::thread::card_bindings());
     cx.bind_keys(crate::settings_view::bindings());
     // Moving through pull requests and sections in the GitHub tab.
     cx.bind_keys(crate::github_view::bindings());
