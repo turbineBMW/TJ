@@ -1,5 +1,7 @@
 # TJ for iOS
 
+> **Not working at the moment.** TJ moved from Tailscale to its own [relay](relay/README.md), and this app still speaks the old protocol. It needs the sealed requests and client certificate described under "Client contract" in [ANDROID.md](ANDROID.md). `scripts/test-ios` needs the same change.
+
 A native SwiftUI app for iPhone and iPad (iOS 26 or newer) that works with the sessions on your computers, like the [Android app](ANDROID.md). It uses the same host service, Tailscale Serve route, pairing and API, so set the computer up as described there. The goal is everything desktop TJ does, except what only makes sense on the desktop (window panes, desktop keybindings, the Omarchy theme).
 
 ## Build and run

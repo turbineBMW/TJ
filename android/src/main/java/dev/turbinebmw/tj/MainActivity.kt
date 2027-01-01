@@ -77,8 +77,8 @@ class MainActivity : ComponentActivity() {
     /** Line comments written on a pull request's files, sent with its next review. */
     internal val drafts get() = Hosts.reviewDrafts
     private var pairing by mutableStateOf(false)
-    private var pairName by mutableStateOf("")
-    private var pairCode by mutableStateOf("")
+    private var pairLink by mutableStateOf("")
+    private var certificate by mutableStateOf<String?>(null)
     internal var working by mutableStateOf(false)
     private var signal: CancellationSignal? = null
     private var trustedUntil = 0L
@@ -90,11 +90,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         Hosts.init(this)
+        certificate = Certificate.alias
         savedInstanceState?.let {
             host = it.getString("host").orEmpty()
             thread = it.getString("thread").orEmpty()
             pairing = it.getBoolean("pairing")
-            pairName = it.getString("pairName").orEmpty()
         }
         if (Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),1)
@@ -147,7 +147,6 @@ class MainActivity : ComponentActivity() {
         outState.putString("host",host)
         outState.putString("thread",thread)
         outState.putBoolean("pairing",pairing)
-        outState.putString("pairName",pairName)
     }
 
     override fun onStop() {
@@ -163,7 +162,7 @@ class MainActivity : ComponentActivity() {
         if (data.scheme=="tj" && data.host=="pair") {
             // A pairing QR code scanned with the camera app: fill in the form, but let the user
             // look at the address and tap Pair, since any app or web page can send such a link.
-            pairingLink(data.toString())?.let { (name,code) -> pairName=name; pairCode=code }
+            if (pairingLink(data.toString())!=null) pairLink = data.toString()
             panels = emptyList()
             pairing = true
             return
@@ -179,7 +178,7 @@ class MainActivity : ComponentActivity() {
 
     internal fun failure(e: Exception, write: Boolean) = when (e) {
         is java.io.IOException -> if (write) "No reply from the computer. Refresh and check before trying again."
-            else "Can't reach the computer. Check Tailscale."
+            else "Can't reach the relay. Check your connection."
         else -> e.message?.let { if (it=="Unsupported operation") "Update TJ on the computer to use this." else it } ?: "Request failed"
     }
 
@@ -322,7 +321,7 @@ class MainActivity : ComponentActivity() {
             if (hosts.isNotEmpty()) IconButton(onClick={pairing=true}) { Icon(Icons.Filled.Add,"Pair a computer") }
         }) { padding ->
             if (hosts.isEmpty()) {
-                EmptyState("Pair a computer","Control TJ on your computers from this phone over Tailscale. Start pairing in TJ on the computer first.",
+                EmptyState("Pair a computer","Control TJ on your computers from this phone, wherever they are. Start pairing in TJ on the computer first.",
                     Modifier.padding(padding).padding(top=48.dp)) {
                     Button(onClick={pairing=true}) { Text("Pair a computer") }
                 }
@@ -379,7 +378,7 @@ class MainActivity : ComponentActivity() {
         Card(Modifier.fillMaxWidth().padding(top=8.dp),
             colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surfaceContainerLow)) {
             ListItem(headlineContent={Text("Live monitoring")},
-                supportingContent={Text(if (live) "Checking every 10–30 seconds in the background. Uses more battery."
+                supportingContent={Text(if (live) "On. Questions, approvals and finished turns arrive at once."
                     else "Off. Background checks run about every 15 minutes.")},
                 trailingContent={Switch(live,{ if (it) startForegroundService(service) else stopService(service) })},
                 colors=listColors())
@@ -388,16 +387,24 @@ class MainActivity : ComponentActivity() {
 
     // ---------------------------------------------------------------- Pairing
 
-    private fun pair(address: String,code: String) {
-        if (working || !validCode(code) || !serveName(address)) return
+    private fun pair(link: String) {
+        val (address,secret)=pairingLink(link) ?: return
+        if (working) return
         confirm("Pair with ${shortName(address)}",fresh=true,detail=address) {
-            Hosts.pair(address,code)
-            pairCode=""
-            pairName=""
+            // The first time, Android asks which certificate to use and remembers it for TJ.
+            if (Certificate.alias==null && !chooseCertificate(address)) error("TJ needs this phone's certificate to reach the relay.")
+            Hosts.pair(address,secret)
+            pairLink=""
             pairing=false
             host=address
             say("Paired with ${shortName(address)}")
         }
+    }
+
+    private suspend fun chooseCertificate(address: String=""): Boolean {
+        val chosen=Certificate.choose(this,address.substringBefore('/').substringBefore(':').ifEmpty { null })
+        certificate=Certificate.alias
+        return chosen
     }
 
     /** Scans the QR code TJ shows on the computer with Google's scanner, which needs no camera permission. */
@@ -406,27 +413,26 @@ class MainActivity : ComponentActivity() {
             .setBarcodeFormats(com.google.mlkit.vision.barcode.common.Barcode.FORMAT_QR_CODE).build()
         com.google.mlkit.vision.codescanner.GmsBarcodeScanning.getClient(this,options).startScan()
             .addOnSuccessListener { barcode ->
-                val link=pairingLink(barcode.rawValue.orEmpty())
-                if (link==null) { say("That isn't a TJ pairing code. Start pairing in TJ on the computer."); return@addOnSuccessListener }
-                pairName=link.first
-                pairCode=link.second
+                val link=barcode.rawValue.orEmpty()
+                if (pairingLink(link)==null) { say("That isn't a TJ pairing code. Start pairing in TJ on the computer."); return@addOnSuccessListener }
+                pairLink=link
                 // Scanning was the user's own action, so go straight to the confirmation.
-                pair(link.first,link.second)
+                pair(link)
             }
-            .addOnFailureListener { say("Can't open the scanner. Enter the address and code instead.") }
+            .addOnFailureListener { say("Can't open the scanner. Scan with the camera app, or paste the link instead.") }
     }
 
     @Composable private fun PairScreen() {
-        val address=pairingAddress(pairName)
-        val ready=!working && validCode(pairCode) && serveName(address)
+        val address=pairingLink(pairLink)?.first
+        val ready=!working && address!=null
         Screen("Pair a computer",onBack={pairing=false}) { padding ->
             Column(Modifier.padding(padding).consumeWindowInsets(padding).imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement=Arrangement.spacedBy(16.dp)) {
                 Card(colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surfaceContainerLow)) {
                     Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                         for ((n,step) in listOf(
-                            "On the computer, open TJ → Settings → General → Pair Android phone → Start pairing.",
-                            "Scan the QR code it shows within 30 seconds.",
+                            "On the computer, open TJ → Settings → General → Pair phone → Start pairing.",
+                            "Scan the QR code it shows within a minute.",
                             "Confirm it's you to finish.").withIndex()) {
                             Row { Text("${n+1}.",Modifier.width(24.dp),fontWeight=FontWeight.SemiBold); Text(step) }
                         }
@@ -437,23 +443,25 @@ class MainActivity : ComponentActivity() {
                     Spacer(Modifier.width(8.dp))
                     Text("Scan QR code")
                 }
+                OutlinedCard(onClick={ lifecycleScope.launch { chooseCertificate() } },modifier=Modifier.fillMaxWidth()) {
+                    ListItem(headlineContent={Text("This phone's certificate")},
+                        supportingContent={Text(certificate ?: "Android asks for it when you pair. Install it in Android's settings first.")},
+                        leadingContent={Icon(Icons.Filled.Lock,null)},trailingContent={Text(if (certificate==null) "Choose" else "Change",color=MaterialTheme.colorScheme.primary)})
+                }
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     HorizontalDivider(Modifier.weight(1f))
-                    Text("or enter it yourself",Modifier.padding(horizontal=12.dp),style=MaterialTheme.typography.labelMedium,
+                    Text("or paste the link",Modifier.padding(horizontal=12.dp),style=MaterialTheme.typography.labelMedium,
                         color=MaterialTheme.colorScheme.onSurfaceVariant)
                     HorizontalDivider(Modifier.weight(1f))
                 }
-                OutlinedTextField(pairName,{pairName=it.trim()},label={Text("Tailscale address and port")},singleLine=true,
-                    placeholder={Text("computer.tailnet.ts.net:8443")},modifier=Modifier.fillMaxWidth(),
-                    isError=pairName.isNotBlank() && !serveName(address),
-                    supportingText={Text(if (pairName.isNotBlank() && !serveName(address)) "Use the full .ts.net address shown in TJ, including its port."
-                        else "The full Tailscale Serve name, not the short MagicDNS name.")},
-                    keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Uri,autoCorrectEnabled=false,imeAction=ImeAction.Next))
-                OutlinedTextField(pairCode,{pairCode=it.filter { c -> c in '0'..'9' }.take(6)},label={Text("Pairing code")},singleLine=true,
-                    textStyle=MaterialTheme.typography.headlineSmall.copy(fontFamily=FontFamily.Monospace,letterSpacing=MaterialTheme.typography.headlineSmall.fontSize*0.3f),
-                    keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.NumberPassword,imeAction=ImeAction.Done),
-                    keyboardActions=KeyboardActions(onDone={ pair(address,pairCode) }),modifier=Modifier.fillMaxWidth())
-                FilledTonalButton(onClick={ pair(address,pairCode) },enabled=ready,modifier=Modifier.fillMaxWidth().height(52.dp)) { Text("Pair") }
+                OutlinedTextField(pairLink,{pairLink=it.trim()},label={Text("Pairing link")},singleLine=true,
+                    placeholder={Text("tj://pair?…")},modifier=Modifier.fillMaxWidth(),
+                    isError=pairLink.isNotBlank() && address==null,
+                    supportingText={Text(if (pairLink.isNotBlank() && address==null) "That isn't a TJ pairing link."
+                        else address ?: "Run tj pair on the computer to get one.")},
+                    keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Uri,autoCorrectEnabled=false,imeAction=ImeAction.Done),
+                    keyboardActions=KeyboardActions(onDone={ pair(pairLink) }))
+                FilledTonalButton(onClick={ pair(pairLink) },enabled=ready,modifier=Modifier.fillMaxWidth().height(52.dp)) { Text("Pair") }
             }
         }
     }

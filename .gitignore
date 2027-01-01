@@ -1,4 +1,5 @@
 /target
+/relay/target/
 
 /android/.gradle/
 /android/.kotlin/

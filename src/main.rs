@@ -44,6 +44,7 @@ mod power_profile;
 mod pr_draft;
 mod project_image;
 mod prs_view;
+mod relay;
 mod remote;
 mod rewind;
 mod sample;
@@ -169,11 +170,15 @@ fn main() {
     }
     let host = match raw.first().map(String::as_str) {
         Some("pair") => {
-            if let Some(address) = remote::serve_address() {
-                println!("Host {address}")
-            }
             if let Err(e) = remote::pair_cli() {
-                eprintln!("TJ host unavailable. Start tj-host.service first. {e}");
+                eprintln!("{e:#}");
+                std::process::exit(1)
+            }
+            return;
+        }
+        Some("relay") => {
+            if let Err(e) = relay::cli(&raw[1..]) {
+                eprintln!("{e:#}");
                 std::process::exit(1)
             }
             return;

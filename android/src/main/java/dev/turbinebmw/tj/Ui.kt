@@ -18,7 +18,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 
-fun shortName(host: String) = host.substringBefore('.')
 
 fun eventLabel(kind: String) = when (kind) {
     "question" -> "Has a question"

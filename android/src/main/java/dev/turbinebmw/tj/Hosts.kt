@@ -45,44 +45,64 @@ data class Host(
     val threads get() = projects.flatMap { it.items("threads") }
     val online get() = status == "Connected"
 
-    fun request(body: JSONObject, pairing: Boolean=false): JSONObject {
-        require(serveName(name)) {
-            "Enter your full Tailscale Serve name, such as laptop.example.ts.net"
+    /** Whether a request on this computer waits for the user. */
+    val waits get() = threads.any { it.optJSONObject("event")?.optString("kind") in waiting }
+
+    /**
+     * This computer with the events the relay reports, and whether it knows every thread they
+     * are for. The relay has no titles, so an unknown thread needs a request to the computer.
+     */
+    fun withAlerts(alerts: List<JSONObject>): Pair<Host,Boolean> {
+        val events = alerts.associateBy { it.getString("thread") }
+        val known = threads.map { it.getString("id") }.toSet()
+        fun event(t: JSONObject) = t.optJSONObject("event")?.optString("key")
+        if (threads.all { event(it)==events[it.getString("id")]?.optString("key") }) return this to known.containsAll(events.keys)
+        // A copy: the screen may be drawing the current one. Without its tag, the next
+        // snapshot is a full one.
+        val copy = JSONObject(data.toString()).apply { remove("tag") }
+        for (t in copy.items("projects").flatMap { it.items("threads") }) {
+            val e = events[t.getString("id")]
+            t.put("event",if (e==null) JSONObject.NULL else JSONObject().put("kind",e.getString("kind")).put("key",e.getString("key")))
         }
-        val path = if (pairing) "/v1/pair" else "/v1"
-        val conn = URL("https://$name$path").openConnection() as HttpsURLConnection
-        try {
-            conn.instanceFollowRedirects = false
-            conn.connectTimeout = 5500
-            conn.readTimeout = readTimeout(body.optString("op"))
-            conn.requestMethod = "POST"
-            if (!pairing) conn.setRequestProperty("Authorization", "Bearer $key")
-            conn.setRequestProperty("Content-Type", "application/json")
-            conn.doOutput = true
-            val bytes = body.toString().toByteArray()
-            conn.setFixedLengthStreamingMode(bytes.size)
-            conn.outputStream.use { it.write(bytes) }
-            val code = conn.responseCode
-            // Read every response to the end and close it without disconnect(), so the pooled
-            // TLS connection is reused. A fresh handshake on every poll costs far more battery
-            // and radio time than the request itself.
-            val text = (if (code < 400) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }
-            when (code) {
-                401 -> error("Device key rejected. Pair again.")
-                403 -> error("Code incorrect, used or expired. Start pairing again on TJ.")
-                502, 503 -> error("Tailscale reached the computer, but the TJ host is unavailable.")
-                404 -> error("TJ API not found")
-                200 -> Unit
-                else -> error("HTTP $code")
-            }
-            val result = JSONObject(text.orEmpty())
-            if (result.has("error")) error(result.getString("error"))
-            return result
-        } catch (e: java.io.IOException) {
-            // A broken pooled connection must not be handed to the next request.
-            conn.disconnect()
-            throw e
+        return copy(data=copy) to known.containsAll(events.keys)
+    }
+
+    fun request(body: JSONObject) = JSONObject(String(exchange(Seal.id(key.substringBefore('.')),key.substringAfter('.'),body,name))).also {
+        if (it.has("error")) error(it.getString("error"))
+    }
+}
+
+/** Sends a sealed request through the relay and opens the reply. */
+private fun exchange(device: ByteArray, secret: String, body: JSONObject, name: String): ByteArray {
+    val sealed = Seal.request(device,secret,body.toString().toByteArray())
+    val conn = Certificate.open("https://$name")
+    try {
+        conn.connectTimeout = 9000
+        conn.readTimeout = readTimeout(body.optString("op"))
+        conn.requestMethod = "POST"
+        conn.setRequestProperty("Content-Type", "application/octet-stream")
+        conn.doOutput = true
+        conn.setFixedLengthStreamingMode(sealed.size)
+        conn.outputStream.use { it.write(sealed) }
+        val code = conn.responseCode
+        // Read every response to the end and close it without disconnect(), so the pooled
+        // TLS connection is reused. A fresh handshake on every poll costs far more battery
+        // and radio time than the request itself.
+        val reply = (if (code < 400) conn.inputStream else conn.errorStream)?.use { it.readBytes() } ?: ByteArray(0)
+        when (code) {
+            200 -> Unit
+            401 -> error("Device key rejected. Pair again.")
+            403 -> error("Pairing code used or expired. Start pairing again on TJ.")
+            502 -> error("The relay isn't running")
+            503 -> error("Offline")
+            504 -> throw java.net.SocketTimeoutException("No reply")
+            else -> error("HTTP $code")
         }
+        return Seal.reply(sealed,secret,reply)
+    } catch (e: java.io.IOException) {
+        // A broken pooled connection must not be handed to the next request.
+        conn.disconnect()
+        throw e
     }
 }
 
@@ -96,13 +116,16 @@ private object Vault {
         }
     }
 
+    /** An address holds a slash and maybe a colon, which a file name can't or shouldn't. */
+    fun file(context: Context, name: String) = File(context.noBackupFilesDir,name.replace('/','_').replace(':','_')+".tj")
+
     fun save(context: Context, host: Host) {
         val doc = JSONObject().put("name",host.name).put("key",host.key).put("last",host.last)
             .put("data",host.data).put("history",JSONObject(host.history)).put("outage",host.outage)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE,key)
         val bytes = cipher.iv + cipher.doFinal(doc.toString().toByteArray())
-        val file = AtomicFile(File(context.noBackupFilesDir,host.name+".tj"))
+        val file = AtomicFile(file(context,host.name))
         val out = file.startWrite()
         try { out.write(bytes); file.finishWrite(out) }
         catch (e: Exception) { file.failWrite(out); throw e }
@@ -120,6 +143,8 @@ private object Vault {
                     data=doc.getJSONObject("data"),outage=doc.optBoolean("outage"),
                     history=history.keys().asSequence().associateWith { history.getJSONObject(it) })
             }.getOrNull()
+            // Computers paired over Tailscale, by older versions, can't be reached any more.
+            .also { if (it!=null && !relayAddress(it.name)) file.delete() }?.takeIf { relayAddress(it.name) }
         }.associateBy { it.name }
 }
 
@@ -150,6 +175,7 @@ object Hosts {
         if (::context.isInitialized) return
         context = c.applicationContext as android.app.Application
         Alerts.init(context)
+        Certificate.init(context)
         all.value = Vault.load(context)
         seen.value = prefs.getStringSet("seen", emptySet()).orEmpty()
     }
@@ -166,19 +192,20 @@ object Hosts {
 
     suspend fun remove(name: String) = withContext(Dispatchers.IO) {
         lock(name).withLock {
-            AtomicFile(File(context.noBackupFilesDir,name+".tj")).delete()
+            AtomicFile(Vault.file(context,name)).delete()
             all.value[name]?.let { Alerts.clear(context,it) }
             all.update { it - name }
         }
     }
 
-    suspend fun pair(name: String,code: String) = withContext(Dispatchers.IO) {
-        require(validCode(code)) { "Enter six digits" }
+    suspend fun pair(name: String,secret: String) = withContext(Dispatchers.IO) {
         lock(name).withLock {
             val result = try {
-                Host(name,"").request(JSONObject().put("code",code),pairing=true)
+                JSONObject(String(exchange(Seal.pairing,secret,JSONObject(),name)))
+            } catch (e: javax.net.ssl.SSLException) {
+                error("The relay refused this phone's certificate. Check it's the right one and still approved.")
             } catch (e: java.io.IOException) {
-                error("Cannot reach $name. Check Tailscale and the address shown in TJ.")
+                error("Cannot reach ${name.substringBefore('/')}. Check this phone's internet connection.")
             }
             val key=result.getString("key")
             check(key.matches(Regex("[a-f0-9]{32}[.][a-f0-9]{64}"))) { "Invalid pairing response" }
@@ -238,7 +265,7 @@ object Hosts {
                 catch (e: Exception) {
                     val reason = when (e) {
                         is IllegalStateException -> e.message ?: "Host error"
-                        is javax.net.ssl.SSLException -> "TLS failed"
+                        is javax.net.ssl.SSLException -> "Certificate refused"
                         else -> "Unreachable"
                     }
                     val down = outage(h.outage,h.failures,periodic,System.currentTimeMillis()-h.last)
@@ -251,6 +278,32 @@ object Hosts {
                 }
             } finally { mutex.unlock() }
         } }.joinAll()
+    }
+
+    /**
+     * Applies what the relay says about a computer: shows its alerts, and reports it offline or
+     * back. Asks the computer itself only about a thread this phone hasn't seen.
+     */
+    suspend fun reported(name: String, online: Boolean, alerts: List<JSONObject>) {
+        val known = lock(name).withLock {
+            val h = all.value[name] ?: return
+            if (!online) {
+                if (h.outage) return
+                val next = h.copy(status="Offline",failures=h.failures+1,outage=true)
+                all.update { it + (name to next) }
+                Alerts.changed(context,h,next)
+                withContext(Dispatchers.IO) { Vault.save(context,next) }
+                return
+            }
+            val (next,known) = h.withAlerts(alerts)
+            if (next.data !== h.data) {
+                all.update { it + (name to next) }
+                Alerts.changed(context,h,next.copy(outage=h.outage))
+                withContext(Dispatchers.IO) { Vault.save(context,next) }
+            }
+            known && h.online && !h.outage
+        }
+        if (!known) poll(names=listOf(name))
     }
 
     /** Whether anything on [hosts] is running or waiting, so polls should come quickly. */

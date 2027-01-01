@@ -4,12 +4,6 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AvailabilityTest {
-    @Test fun pairingInput() {
-        assertTrue(validCode("012345"))
-        assertFalse(validCode("12345"))
-        assertFalse(validCode("12345x"))
-        assertEquals("host.example.ts.net:8443",pairingAddress(" HTTPS://Host.example.ts.net:8443/ "))
-    }
     @Test fun fastChecksDebounceTransientLoss() {
         assertFalse(outage(false,0,false,5000))
         assertTrue(outage(false,1,false,10000))
@@ -21,10 +15,18 @@ class AvailabilityTest {
         assertFalse(outage(false,0,true,10000))
     }
 
-    @Test fun onlyServeNamesAreAccepted() {
-        assertTrue(serveName("laptop.example.ts.net:8443"))
-        for (bad in listOf("localhost","example.ts.net.evil.org","evil.org/path?x=a.b.ts.net","user@a.b.ts.net"))
-            assertFalse(serveName(bad))
+    @Test fun onlyRelayAddressesAreAccepted() {
+        assertTrue(relayAddress("tj.example.com/laptop"))
+        assertTrue(relayAddress("tj.example.com:8443/laptop"))
+        for (bad in listOf("localhost/a","tj.example.com","tj.example.com/a/b","user@tj.example.com/a","tj.example.com/","laptop.example.ts.net:8443"))
+            assertFalse(bad,relayAddress(bad))
+        assertEquals("laptop",shortName("tj.example.com/laptop"))
+    }
+
+    @Test fun retriesSlowDownAndStayBounded() {
+        assertEquals(5000L,retryDelay(0))
+        assertTrue(retryDelay(3) > retryDelay(1))
+        assertEquals(300000L,retryDelay(50))
     }
 }
 
@@ -32,7 +34,6 @@ class PollingTest {
     @Test fun busyConversationsPollFastAndIdleScreensSlow() {
         assertTrue(pollDelay(conversation = true, lively = true) < pollDelay(conversation = true, lively = false))
         assertTrue(pollDelay(conversation = false, lively = true) < pollDelay(conversation = false, lively = false))
-        assertTrue(monitorDelay(true) < monitorDelay(false))
     }
     @Test fun costIsShortAndHiddenWhenFree() {
         assertEquals("", costLabel(0.0))
@@ -42,13 +43,14 @@ class PollingTest {
 }
 
 class PairingLinkTest {
+    private val key = "0123456789abcdef0123456789abcdef"
     @Test fun readsTheDesktopQrCode() {
-        assertEquals("laptop.example.ts.net:8443" to "012345", pairingLink("tj://pair?host=laptop.example.ts.net:8443&code=012345"))
-        assertEquals("laptop.example.ts.net:8443" to "012345", pairingLink(" tj://pair?code=012345&host=Laptop.Example.ts.net:8443 "))
+        assertEquals("tj.example.com/laptop" to key, pairingLink("tj://pair?host=tj.example.com/laptop&key=$key"))
+        assertEquals("tj.example.com/laptop" to key, pairingLink(" tj://pair?key=$key&host=tj.example.com/laptop "))
     }
     @Test fun rejectsOtherCodes() {
-        for (bad in listOf("https://example.com", "tj://open/x/y", "tj://pair?host=evil.org&code=012345",
-            "tj://pair?host=laptop.example.ts.net:8443&code=12345", "tj://pair?host=laptop.example.ts.net:8443", "not a link"))
+        for (bad in listOf("https://example.com", "tj://open/x/y", "tj://pair?host=evil.org&key=$key",
+            "tj://pair?host=tj.example.com/laptop&key=12345", "tj://pair?host=tj.example.com/laptop", "not a link"))
             assertNull(bad, pairingLink(bad))
     }
 }
