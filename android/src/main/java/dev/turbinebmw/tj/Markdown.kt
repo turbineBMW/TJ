@@ -20,8 +20,8 @@ sealed interface Block {
     data class Heading(val level: Int, val text: String) : Block
     data class Item(val marker: String, val text: String, val depth: Int) : Block
     data class Quote(val text: String) : Block
-    /** Fenced code, and tables, which only line up in a fixed-width font. */
-    data class Code(val text: String) : Block
+    /** Fenced code, and tables (without a language), which only line up in a fixed-width font. */
+    data class Code(val text: String, val language: String? = null) : Block
     data object Rule : Block
 }
 
@@ -45,10 +45,11 @@ fun blocks(markdown: String): List<Block> {
             trimmed.startsWith("```") || trimmed.startsWith("~~~") -> {
                 flush()
                 val fence = trimmed.take(3)
+                val language = trimmed.trimStart('`', '~').trim().substringBefore(' ')
                 val code = mutableListOf<String>()
                 i++
                 while (i < lines.size && !lines[i].trimStart().startsWith(fence)) code += lines[i++]
-                out += Block.Code(code.joinToString("\n"))
+                out += Block.Code(code.joinToString("\n"), language)
             }
             trimmed.startsWith("|") -> {
                 flush()
@@ -148,7 +149,7 @@ fun Markdown(text: String, modifier: Modifier = Modifier, color: Color = LocalCo
                     Text(styled(block.text, code), style = body, color = scheme.onSurfaceVariant,
                         modifier = Modifier.padding(start = 10.dp))
                 }
-                is Block.Code -> CodeBlock(block.text)
+                is Block.Code -> if (block.language == null) CodeBlock(block.text) else CodeCard(block.text, block.language)
                 Block.Rule -> HorizontalDivider()
             }
         }

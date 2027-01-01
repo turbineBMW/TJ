@@ -11,7 +11,7 @@ class MarkdownTest {
         assertEquals(Block.Item("•", "one", 0), parsed[2])
         assertEquals(Block.Item("•", "two", 1), parsed[3])
         assertEquals(Block.Item("1.", "first", 0), parsed[4])
-        assertEquals(Block.Code("val x = 1\n\nval y = 2"), parsed[5])
+        assertEquals(Block.Code("val x = 1\n\nval y = 2", "kotlin"), parsed[5])
         assertEquals(Block.Quote("quoted"), parsed[6])
         assertEquals(Block.Rule, parsed[7])
     }
@@ -27,6 +27,6 @@ class MarkdownTest {
     }
 
     @Test fun unclosedFenceKeepsTheRest() {
-        assertEquals(listOf(Block.Paragraph("hi"), Block.Code("code")), blocks("hi\n```\ncode"))
+        assertEquals(listOf(Block.Paragraph("hi"), Block.Code("code", "")), blocks("hi\n```\ncode"))
     }
 }

@@ -33,12 +33,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.*
 import androidx.work.*
@@ -898,15 +901,16 @@ class MainActivity : ComponentActivity() {
         val id=t.getString("id")
         val watch by Hosts.watch.collectAsState()
         val open=LocalPane.current==Pane.List && host==h.name && thread==id
-        val kind=t.optJSONObject("event")?.optString("kind")
-        ListItem(headlineContent={Text(t.getString("title"),maxLines=1,overflow=TextOverflow.Ellipsis)},
-            supportingContent={Text(listOfNotNull(when {
-                kind!=null -> eventLabel(kind)
-                t.optBoolean("busy") -> "Running"
-                t.optBoolean("archived") -> "Archived"
-                else -> null
-            },project,t.getString("agent")).joinToString(" · "),maxLines=1,overflow=TextOverflow.Ellipsis)},
-            leadingContent={ThreadBadge(t,36.dp)},
+        val seen by Hosts.seen.collectAsState()
+        val pose=poseOf(t,seen)
+        val news=pose==Pose.Asking || pose==Pose.Done || pose==Pose.Stopped
+        ListItem(headlineContent={Text(t.getString("title"),maxLines=1,overflow=TextOverflow.Ellipsis,
+                fontWeight=if (news) FontWeight.SemiBold else null)},
+            supportingContent={Text(buildAnnotatedString {
+                poseLabel(pose,t)?.let { withStyle(SpanStyle(color=poseColor(pose))) { append(it) }; append(" · ") }
+                append(listOfNotNull(if (t.optBoolean("archived")) "Archived" else null,project,t.getString("agent")).joinToString(" · "))
+            },maxLines=1,overflow=TextOverflow.Ellipsis)},
+            leadingContent={ThreadBadge(t,40.dp)},
             trailingContent=if (bell && bellKey(h.name,id) in watch.bells) ({ Icon(Icons.Filled.Notifications,"Alerts on",Modifier.size(18.dp)) }) else null,
             colors=ListItemDefaults.colors(containerColor=if (open) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent),
             modifier=Modifier.clip(MaterialTheme.shapes.large).clickable { show(h.name,id) })
@@ -920,7 +924,8 @@ class MainActivity : ComponentActivity() {
             }
             DropdownMenu(expanded=menu,onDismissRequest={menu=false}) {
                 for (agent in listOf("Default","Claude","Codex","Antigravity")) {
-                    DropdownMenuItem(text={Text(if (agent=="Default") "Project default" else agent)},onClick={
+                    DropdownMenuItem(text={Text(if (agent=="Default") "Project default" else agent)},
+                        leadingIcon={ if (agent!="Default") AgentLogo(agent,20.dp) },onClick={
                         menu=false
                         act(h,"new",body=JSONObject().put("project",project).put("agent",agent))
                     })
@@ -946,6 +951,9 @@ class MainActivity : ComponentActivity() {
         val busy=t.optBoolean("busy")
         val archived=t.optBoolean("archived")
         var dialog by remember { mutableStateOf("") }
+        // By a row's place in the thread, which stays as rows arrive: what was folded or unfolded, and the card shown in full.
+        val folds=remember(id) { mutableStateMapOf<Int,Boolean>() }
+        var full by rememberSaveable(id) { mutableIntStateOf(-1) }
         val eventKey=t.optJSONObject("event")?.optString("key")
         LaunchedEffect(eventKey) { Hosts.markSeen(h,id) }
         val subtitle=listOfNotNull(t.optString("agent"),detail?.optString("model")?.takeIf { it.isNotEmpty() },
@@ -958,10 +966,10 @@ class MainActivity : ComponentActivity() {
                 // Reversed: the newest item is first, so the list stays pinned to the bottom as rows arrive.
                 items(h.prompts.filter { it.optString("thread").let { from -> from.isEmpty() || from==id } },key={ it.getString("id") }) { PromptCard(h,it) }
                 Hosts.sending[h.name+":"+id]?.let { text -> item("sending") { Sending(text) } }
-                if (request!=null && pending!=null) item(pending.getString("key")) { Request(h,t,request,pending) }
-                else if (busy) item("working") { Working() }
+                if (request!=null && pending!=null) item(pending.getString("key")) { Request(h,t,request,pending,detail.optJSONObject("request_card")) }
+                else if (busy) item("working") { Working(t,detail?.str("doing")) }
                 if (!h.online && h.status!="Checking") item("offline") { Offline(h) }
-                items(rows.size,contentType={ kindOf(rows[rows.size-1-it].getString("role")) }) { Message(rows[rows.size-1-it]) }
+                items(rows.size,contentType={ kindOf(rows[rows.size-1-it].getString("role")) }) { Message(rows[rows.size-1-it],folds) { ix -> full=ix } }
                 if (detail==null) item("loading") {
                     if (!h.online && h.status!="Checking") EmptyState("No cached messages","")
                     else Column(Modifier.fillMaxWidth().padding(32.dp),horizontalAlignment=Alignment.CenterHorizontally,
@@ -970,6 +978,13 @@ class MainActivity : ComponentActivity() {
                         Text("Loading…",color=MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
+            }
+        }
+        rows.find { full>=0 && it.optInt("ix",-1)==full }?.optJSONObject("card")?.let { card ->
+            FullCard(card,onClose={ full=-1 }) { quote ->
+                val key=h.name+":"+id
+                Hosts.drafts[key]=listOf(Hosts.drafts[key].orEmpty().trimEnd(),quote).filter { it.isNotEmpty() }.joinToString("\n\n")
+                full=-1
             }
         }
         when (dialog) {
@@ -986,22 +1001,34 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun kindOf(role: String)=when (role) { "You" -> 0; "Agent" -> 1; "TJ" -> 2; else -> 3 }
+    private fun kindOf(role: String)=when (role) { "You" -> 0; "Agent" -> 1; "TJ" -> 2; "Footer" -> 4; else -> 3 }
 
-    @Composable private fun Message(row: JSONObject) {
+    @Composable private fun Message(row: JSONObject,folds: MutableMap<Int,Boolean> = mutableMapOf(),onFull: (Int)->Unit={}) {
         val role=row.getString("role")
+        val ix=row.optInt("ix",-1)
+        row.optJSONObject("card")?.let { card ->
+            val open=folds[ix] ?: card.optBoolean("open")
+            return ToolCard(card,open,onFold={ folds[ix]=!open },onFull={ onFull(ix) })
+        }
+        row.optJSONObject("asked")?.let { return AskedCard(it,folds[ix]==true) { folds[ix]=folds[ix]!=true } }
         val text=(if (row.optBoolean("truncated")) "…" else "")+row.getString("text")
         val s=MaterialTheme.colorScheme
         when (role) {
             "You" -> Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End) {
                 Surface(color=s.primaryContainer,shape=RoundedCornerShape(20.dp,20.dp,4.dp,20.dp),
                     modifier=Modifier.fillMaxWidth(0.88f).wrapContentWidth(Alignment.End)) {
-                    SelectionContainer { Text(text,Modifier.padding(horizontal=14.dp,vertical=10.dp),color=s.onPrimaryContainer,
-                        style=MaterialTheme.typography.bodyLarge) }
+                    Column(Modifier.padding(horizontal=14.dp,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                        Pictures(row.optInt("pictures"),s.onPrimaryContainer)
+                        if (text.isNotEmpty()) SelectionContainer { Text(text,color=s.onPrimaryContainer,style=MaterialTheme.typography.bodyLarge) }
+                    }
                 }
             }
-            "Agent" -> Markdown(text,Modifier.fillMaxWidth().padding(horizontal=4.dp))
-            "TJ" -> Text(text,style=MaterialTheme.typography.labelMedium,color=s.onSurfaceVariant,
+            "Agent" -> Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                if (text.isNotBlank()) Markdown(text,Modifier.fillMaxWidth().padding(horizontal=4.dp))
+                row.optJSONObject("summary")?.let { SummaryCard(it) }
+            }
+            "Footer" -> Meta(text,Modifier.padding(horizontal=4.dp))
+            "TJ" -> if (row.optString("tone") in setOf("warning","error")) NoticeCard(text,row.getString("tone")) else Text(text,style=MaterialTheme.typography.labelMedium,color=s.onSurfaceVariant,
                 modifier=Modifier.fillMaxWidth().padding(horizontal=24.dp),textAlign=androidx.compose.ui.text.style.TextAlign.Center)
             else -> ToolRow(role,text)
         }
@@ -1028,11 +1055,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Composable private fun Working() {
+    @Composable private fun Working(t: JSONObject,doing: String?) {
         Row(verticalAlignment=Alignment.CenterVertically,modifier=Modifier.padding(horizontal=4.dp)) {
-            CircularProgressIndicator(Modifier.size(16.dp),strokeWidth=2.dp)
+            ThreadBadge(t,32.dp)
             Spacer(Modifier.width(10.dp))
-            Text("Working…",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            Text((doing ?: "Working")+"…",style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 
@@ -1154,7 +1181,7 @@ class MainActivity : ComponentActivity() {
 
     // ---------------------------------------------------------------- Requests
 
-    @Composable private fun Request(h: Host,t: JSONObject,r: JSONObject,p: JSONObject) {
+    @Composable private fun Request(h: Host,t: JSONObject,r: JSONObject,p: JSONObject,card: JSONObject?) {
         val kind=p.getString("kind")
         val key=p.getString("key")
         val answers=remember(key) { mutableStateMapOf<String,String>() }
@@ -1176,11 +1203,11 @@ class MainActivity : ComponentActivity() {
                         "question" -> "${t.optString("agent")} has a question"
                         "plan" -> "Review the plan"
                         "input" -> "$tool needs input"
-                        else -> "Allow $tool?"
+                        else -> "Allow ${card?.str("title") ?: tool}?"
                     },style=MaterialTheme.typography.titleMedium)
                 }
                 listOfNotNull(r.optString("description").takeIf { it.isNotBlank() && !r.isNull("description") },
-                    r.optString("reason").takeIf { it.isNotBlank() && !r.isNull("reason") }).forEach {
+                    r.optString("reason").takeIf { it.isNotBlank() && !r.isNull("reason") }).filter { it!=card?.str("summary") }.forEach {
                     Text(it,style=MaterialTheme.typography.bodyMedium,color=s.onSurfaceVariant)
                 }
                 when (kind) {
@@ -1190,7 +1217,8 @@ class MainActivity : ComponentActivity() {
                     }
                     "input" -> Text("Fill this in on the computer. From the phone you can only decline it.",
                         style=MaterialTheme.typography.bodyMedium)
-                    else -> ToolInput(input)
+                    else -> if (card==null) ToolInput(input)
+                        else Box(Modifier.heightIn(max=360.dp).verticalScroll(rememberScrollState())) { RequestedCall(card) }
                 }
                 Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp,Alignment.End)) {
                     OutlinedButton(onClick={decide("decline")},enabled=current && !working) { Text("Decline") }

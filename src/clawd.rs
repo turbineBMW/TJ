@@ -300,4 +300,15 @@ mod tests {
             assert_eq!(pose.frame(1), pose.frame(3));
         }
     }
+
+    /// The Android app draws Clawd itself, from its own copy of the frames.
+    #[test]
+    fn the_android_app_has_the_same_frames() {
+        let app = include_str!("../android/src/main/java/dev/turbinebmw/tj/Clawd.kt");
+        let is_row = |l: &&str| l.len() == GRID && l.chars().all(|c| ".oxla".contains(c));
+        let theirs: Vec<&str> = app.lines().map(str::trim).filter(is_row).collect();
+        let beats = |pose: Pose| if pose.moves() { 2 } else { 1 };
+        let ours = Pose::ALL.into_iter().flat_map(|pose| (0..beats(pose)).flat_map(move |step| *pose.frame(step)));
+        assert_eq!(theirs, ours.collect::<Vec<_>>());
+    }
 }

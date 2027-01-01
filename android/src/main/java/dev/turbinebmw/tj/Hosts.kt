@@ -100,7 +100,7 @@ data class Host(
     }
 
     /** What this phone has already, so the computer only sends what it doesn't. */
-    fun have(thread: String) = JSONObject().put("have",data.optString("tag")).put("have_askpass",promptsTag).put("delta",true).also {
+    fun have(thread: String) = JSONObject().put("have",data.optString("tag")).put("have_askpass",promptsTag).put("delta",true).put("cards",true).also {
         if (thread.isNotEmpty()) history[thread]?.let { d -> it.put("have_detail",d.optString("tag")) }
     }
 
