@@ -111,7 +111,14 @@ pub static COMMANDS: &[Command] = &[
     command!("rename_project", "Rename this project", Projects, WS, [], workspace::RenameProject),
     command!("project_image", "Choose this project's image", Projects, WS, [], workspace::ProjectImage),
     command!("remove_project", "Remove this project from TJ", Projects, WS, [], workspace::RemoveProject),
-    command!("new_thread", "New thread in this project", Projects, WS, ["ctrl-shift-o"], workspace::NewThread),
+    command!(
+        "new_thread",
+        "Close this session and start a new thread",
+        Projects,
+        WS,
+        ["ctrl-shift-o"],
+        workspace::NewThread
+    ),
     command!("new_worktree", "New thread in a new worktree", Projects, WS, ["ctrl-alt-w"], workspace::NewWorktree),
     command!("remove_worktree", "Remove this worktree", Projects, WS, [], workspace::RemoveWorktree),
     command!("focus_agent", "Focus the agent's prompt box", Projects, WS, ["ctrl-shift-l"], workspace::FocusAgent),
