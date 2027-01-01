@@ -435,6 +435,8 @@ pub struct Workspace {
     mobile_events: HashMap<String, (AttentionKind, String)>,
     /// Password prompts open on this computer, for phones (see `askpass`).
     pub(crate) askpass: Vec<serde_json::Value>,
+    /// What phones were sent lately, so the next refresh can hold only what changed.
+    pub(crate) mobile_sent: crate::mobile_sync::Sent,
     /// Whether the platform window is currently set to transparent (tracks `Settings::draws_transparent`, so power-saver turns it opaque).
     window_transparent: bool,
     _subscriptions: Vec<Subscription>,
@@ -584,6 +586,7 @@ impl Workspace {
             _watching: None,
             mobile_events: HashMap::new(),
             askpass: Vec::new(),
+            mobile_sent: Default::default(),
             window_active: window.is_window_active(),
             window_transparent: cx
                 .try_global::<Settings>()

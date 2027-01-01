@@ -40,6 +40,23 @@ fun pollDelay(conversation: Boolean, lively: Boolean) = when {
     else -> 12000L
 }
 
+/**
+ * Something the user is waiting for. [quiet] is a refresh in the background, which is only worth
+ * a mention once it's late. A request that waits for news isn't one of these.
+ */
+data class Load(val since: Long, val quiet: Boolean = false)
+
+/** What a screen shows about a [Load]: nothing while it's quick, a thin bar, then how long it has been. */
+enum class Lag { None, Bar, Late }
+
+fun lag(elapsed: Long, quiet: Boolean) = when {
+    elapsed >= 3000 -> Lag.Late
+    elapsed >= 400 && !quiet -> Lag.Bar
+    else -> Lag.None
+}
+
+fun lateText(name: String, elapsed: Long) = "Waiting for ${name.ifEmpty { "the computer" }}… ${elapsed/1000} s"
+
 /** How long live monitoring waits before it connects to the relay again. */
 fun retryDelay(failures: Int) = (5000L shl failures.coerceIn(0,6)).coerceAtMost(300000L)
 

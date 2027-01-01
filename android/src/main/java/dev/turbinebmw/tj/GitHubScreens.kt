@@ -112,7 +112,7 @@ internal fun MainActivity.GitHubScreen(h: Host, p: Panel) {
     var dialog by remember { mutableStateOf("") }
     var revision by remember { mutableIntStateOf(0) }
     val r = repo.data
-    Screen("GitHub", r?.str("repo") ?: p.name, onBack = { back() }, actions = {
+    Screen("GitHub", r?.str("repo") ?: p.name, load = repo.load, onBack = { back() }, actions = {
         IconButton(onClick = { repo.reload(); revision++ }) { Icon(Icons.Filled.Refresh, "Reload") }
         Overflow { close ->
             DropdownMenuItem(text = { Text("Open on GitHub") }, leadingIcon = { Icon(Icons.Filled.Share, null) },
@@ -380,7 +380,7 @@ internal fun MainActivity.RunScreen(h: Host, p: Panel) {
     var fix by remember { mutableStateOf<JSONObject?>(null) }
     fun reload() { runs.reload(); jobs.reload() }
     val title = run?.let { "${it.optString("workflow")} #${it.optInt("number")}" } ?: "Workflow run"
-    Screen(title, run?.optString("title"), onBack = { back() }, actions = {
+    Screen(title, run?.optString("title"), load = jobs.load ?: runs.load, onBack = { back() }, actions = {
         IconButton(onClick = { reload() }) { Icon(Icons.Filled.Refresh, "Reload") }
         Overflow { close ->
             DropdownMenuItem(text = { Text("Open on GitHub") }, leadingIcon = { Icon(Icons.Filled.Share, null) },
@@ -475,7 +475,7 @@ internal fun MainActivity.LogScreen(h: Host, p: Panel) {
     val job = remember(p.extra) { runCatching { JSONObject(p.extra) }.getOrNull() }
     val load = rememberLoad(h, request(p, "log").put("job", p.id))
     var fix by remember { mutableStateOf(false) }
-    Screen(job?.optString("name") ?: "Job log", "Log", onBack = { back() }, actions = {
+    Screen(job?.optString("name") ?: "Job log", "Log", load = load.load, onBack = { back() }, actions = {
         IconButton(onClick = load.reload) { Icon(Icons.Filled.Refresh, "Reload") }
         if (job?.optString("state") == "failed") IconButton(onClick = { fix = true }, enabled = h.online && !working) {
             Icon(Icons.Filled.Build, "Fix with agent")
@@ -648,7 +648,7 @@ internal fun MainActivity.PullScreen(h: Host, p: Panel) {
         body.extra()
         write(h, title, body) { done(); load.reload() }
     }
-    Screen(pr.str("title") ?: "Pull request #$n", "#$n · ${repo.data?.str("repo") ?: p.name}", onBack = { back() }, actions = {
+    Screen(pr.str("title") ?: "Pull request #$n", "#$n · ${repo.data?.str("repo") ?: p.name}", load = load.load, onBack = { back() }, actions = {
         IconButton(onClick = load.reload) { Icon(Icons.Filled.Refresh, "Reload") }
         Overflow { close ->
             DropdownMenuItem(text = { Text("Open in browser") }, leadingIcon = { Icon(Icons.Filled.Share, null) },

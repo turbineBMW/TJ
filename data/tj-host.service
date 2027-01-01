@@ -10,6 +10,9 @@ ExecStart=%h/.local/bin/tj host
 Restart=on-failure
 RestartSec=5
 UMask=0077
+# A core dump would hold the relay key, phones' secrets and any password on its way from a phone.
+# Programs started in TJ can turn theirs on again: ulimit -c unlimited
+LimitCORE=0:infinity
 
 [Install]
 WantedBy=graphical-session.target

@@ -28,6 +28,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -42,8 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.*
 import androidx.work.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.*
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
@@ -66,6 +66,9 @@ val LocalPane = staticCompositionLocalOf { Pane.Single }
  * forgetting a computer always ask again.
  */
 private const val TRUST_MS = 5 * 60 * 1000L
+
+/** How long a computer may keep a request waiting for news. */
+private const val WAIT_MS = 20000L
 
 @OptIn(ExperimentalMaterial3Api::class)
 class MainActivity : ComponentActivity() {
@@ -98,8 +101,15 @@ class MainActivity : ComponentActivity() {
     private var signal: CancellationSignal? = null
     private var trustedUntil = 0L
     private val snackbar = SnackbarHostState()
-    /** Wakes the poll loop at once, for example after opening another screen. */
-    internal val kick = Channel<Unit>(Channel.CONFLATED)
+    private val kick = MutableStateFlow(0)
+    /** Refreshes at once, for a computer that can't say by itself that something changed. */
+    internal fun wake() { kick.update { it+1 } }
+    /** When the command under way was sent. */
+    private var sent by mutableStateOf<Load?>(null)
+    private val network = object: android.net.ConnectivityManager.NetworkCallback() {
+        private var last: android.net.Network? = null
+        override fun onAvailable(n: android.net.Network) { if (last!=null && last!=n) { Link.moved(); wake() }; last=n }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -136,33 +146,50 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Polls while the app is on screen. The computer on screen (or every computer, on the start screen)
-     * polls quickly while something runs and slowly while idle; other computers every 30 seconds.
-     */
-    private suspend fun pollLoop() = coroutineScope {
+    /** What is on screen of one computer: nothing of it, its lists, or those and a [thread]. */
+    private data class Aim(val near: Boolean,val thread: String)
+
+    /** Keeps every computer up to date while the app is on screen, each on its own. */
+    private suspend fun pollLoop() {
         Hosts.foreground = true
-        val polled = mutableMapOf<String, Long>()
         try {
-            while (isActive) {
-                val hosts = Hosts.all.value
-                val selected = host.takeIf { it in hosts }.orEmpty()
-                val focus = if (selected.isEmpty()) hosts.values else listOfNotNull(hosts[selected])
-                val fast = pollDelay(thread.isNotEmpty() && panels.isEmpty(), Hosts.lively(focus))
-                fun every(name: String) = if (selected.isEmpty() || name==selected) fast else 30000L
-                val now = android.os.SystemClock.elapsedRealtime()
-                val due = hosts.keys.filter { now-(polled[it] ?: 0L) >= every(it)-250 }
-                if (due.isNotEmpty()) {
-                    Hosts.poll(selected,thread,names=due)
-                    val done = android.os.SystemClock.elapsedRealtime()
-                    due.forEach { polled[it]=done }
-                }
-                val wait = hosts.keys.minOfOrNull { (polled[it] ?: 0L)+every(it)-android.os.SystemClock.elapsedRealtime() } ?: 30000L
-                if (withTimeoutOrNull(wait.coerceIn(250L,30000L)) { kick.receive() } != null) {
-                    if (host.isEmpty()) polled.clear() else polled.remove(host)
-                }
+            Hosts.all.map { it.keys }.distinctUntilChanged().collectLatest { names ->
+                coroutineScope { for (name in names) launch { follow(name) } }
             }
         } finally { Hosts.foreground = false }
+    }
+
+    /**
+     * A computer on screen gets a request that it answers as soon as something changes, over and
+     * over. An older TJ can't, and is asked every few seconds. Others are asked every 30 seconds.
+     */
+    private suspend fun follow(name: String) = snapshotFlow {
+        Aim(host.isEmpty() || host==name,if (host==name && panels.isEmpty()) thread else "")
+    }.distinctUntilChanged().collectLatest { aim ->
+        // The first one doesn't wait, so the screen knows soon whether what it shows is current.
+        var fresh=false
+        while (true) {
+            val seen=kick.value
+            val before=Hosts.all.value[name] ?: return@collectLatest
+            val waits=aim.near && fresh && before.live && before.online
+            val worked=Hosts.refresh(name,aim.thread,if (waits) WAIT_MS else 0L,quiet=fresh || !aim.near)
+            fresh=worked
+            // The connection went while it waited. Find out at once what is left.
+            if (waits && !worked) continue
+            val now=Hosts.all.value[name] ?: return@collectLatest
+            val pause=when {
+                !aim.near -> 30000L
+                // A reply that streams in changes all the time. A few updates a second are plenty.
+                worked && now.live -> 200L
+                else -> pollDelay(aim.thread.isNotEmpty(),Hosts.lively(listOf(now)))
+            }
+            withTimeoutOrNull(pause) { kick.first { it!=seen } }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        getSystemService(android.net.ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -177,6 +204,8 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         // Leaving the app ends the confirmation window.
         trustedUntil = 0L
+        getSystemService(android.net.ConnectivityManager::class.java).unregisterNetworkCallback(network)
+        lifecycleScope.launch(Dispatchers.IO) { Hosts.flush() }
         super.onStop()
     }
 
@@ -215,11 +244,12 @@ class MainActivity : ComponentActivity() {
         if (working) return
         fun run() {
             working=true
+            sent=Load(android.os.SystemClock.elapsedRealtime())
             lifecycleScope.launch {
                 try { action() }
                 catch (e: CancellationException) { throw e }
                 catch (e: Exception) { say(failure(e,write)) }
-                finally { working=false }
+                finally { working=false; sent=null }
             }
         }
         if (!fresh && android.os.SystemClock.elapsedRealtime()<trustedUntil) { run(); return }
@@ -235,7 +265,8 @@ class MainActivity : ComponentActivity() {
                         say(reason.toString())
                 }
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    trustedUntil=android.os.SystemClock.elapsedRealtime()+TRUST_MS
+                    // One that always asks is about that one thing, such as a password, and unlocks nothing else.
+                    if (!fresh) trustedUntil=android.os.SystemClock.elapsedRealtime()+TRUST_MS
                     working=false
                     run()
                 }
@@ -247,7 +278,21 @@ class MainActivity : ComponentActivity() {
         confirm(op.replaceFirstChar { it.uppercase() }+" · "+shortName(h.name)) {
             val result=Hosts.command(h,target,body.put("op",op).put("text",text))
             if (host==h.name && thread==target) { thread=result; done() }
-            kick.trySend(Unit)
+            wake()
+        }
+    }
+
+    /** Sends [text] to a thread. It stands in the conversation at once, and comes back as a draft if it fails. */
+    private fun send(h: Host,id: String,text: String) {
+        val key=h.name+":"+id
+        confirm("Send · "+shortName(h.name)) {
+            Hosts.sending[key]=text
+            Hosts.drafts.remove(key)
+            try { Hosts.command(h,id,JSONObject().put("op","send").put("text",text)); wake() }
+            catch (e: Exception) {
+                if (Hosts.drafts[key].isNullOrBlank()) Hosts.drafts[key]=text
+                throw e
+            } finally { Hosts.sending.remove(key) }
         }
     }
 
@@ -284,7 +329,6 @@ class MainActivity : ComponentActivity() {
         val hosts by Hosts.all.collectAsState()
         val h=hosts[host]
         BackHandler(pairing || host.isNotEmpty()) { back() }
-        LaunchedEffect(host,thread) { kick.trySend(Unit) }
         LaunchedEffect(h==null) { if (h==null) { host=""; thread=""; project=""; tab="open"; panels=emptyList() } }
         asked?.let { (name,id) ->
             val from=hosts[name]
@@ -292,9 +336,12 @@ class MainActivity : ComponentActivity() {
             // Answered on the computer, or timed out. While only the relay has reported it, or
             // the app was just opened from its notification, its text is still on the way.
             if (from!=null && prompt!=null && prompt.has("kind")) PromptDialog(from,prompt)
-            else if (from==null || (from.online && prompt==null)) LaunchedEffect(id) {
-                delay(4000)
-                if (asked?.second==id) { asked=null; say("That prompt is gone. It was answered on the computer, or it timed out.") }
+            else {
+                PromptLoading(name)
+                if (from==null || (from.online && prompt==null)) LaunchedEffect(id) {
+                    delay(4000)
+                    if (asked?.second==id) { asked=null; say("That prompt is gone. It was answered on the computer, or it timed out.") }
+                }
             }
         }
         val fold by remember { androidx.window.layout.WindowInfoTracker.getOrCreate(this).windowLayoutInfo(this) }.collectAsState(null)
@@ -428,7 +475,7 @@ class MainActivity : ComponentActivity() {
      * What [bottom] draws floats over the page either way.
      */
     @Composable internal fun Screen(
-        title: String, subtitle: String?=null, onBack: (()->Unit)?=null,
+        title: String, subtitle: String?=null, load: Load?=null, onBack: (()->Unit)?=null,
         actions: @Composable RowScope.()->Unit={}, bottom: @Composable ()->Unit={},
         fab: @Composable ()->Unit={}, content: @Composable (PaddingValues)->Unit,
     ) {
@@ -439,13 +486,17 @@ class MainActivity : ComponentActivity() {
         // Beside the list, only a page inside a tool has something to go back to; the tabs do the rest.
         val goBack=onBack.takeIf { pane!=Pane.Detail || pairing || panels.size>1 }
         val s=MaterialTheme.colorScheme
+        // A command belongs to the page it was given on, not to the list beside it.
+        val (lag,elapsed)=lagOf(sent.takeIf { pane!=Pane.List } ?: load)
+        val late=if (lag==Lag.Late) lateText(shortName(host),elapsed) else null
         Scaffold(containerColor=if (sheet) s.surfaceContainer else s.surface,
             topBar={
                 Column(if (sheet) Modifier else Modifier.glass(page)) {
                     TopAppBar(title={
                         Column {
                             Text(title,maxLines=1,overflow=TextOverflow.Ellipsis)
-                            if (!subtitle.isNullOrEmpty()) Text(subtitle,style=MaterialTheme.typography.labelMedium,
+                            val under=late ?: subtitle
+                            if (!under.isNullOrEmpty()) Text(under,style=MaterialTheme.typography.labelMedium,
                                 color=s.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
                         }
                     },navigationIcon={
@@ -455,7 +506,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },actions=actions,colors=TopAppBarDefaults.topAppBarColors(containerColor=Color.Transparent,scrolledContainerColor=Color.Transparent))
                     if (tools!=null && sheet) ToolTabs(tools)
-                    if (working && pane!=Pane.List) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+                    if (lag!=Lag.None) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
                 }
             },
             bottomBar={ CompositionLocalProvider(LocalBackdrop provides page) { bottom() } },floatingActionButton=fab,
@@ -469,7 +520,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** How late [load] is, counted while the screen shows it. */
+    @Composable private fun lagOf(load: Load?): Pair<Lag,Long> {
+        val elapsed by produceState(0L,load) {
+            value=0
+            while (load!=null) { value=android.os.SystemClock.elapsedRealtime()-load.since; delay(200) }
+        }
+        return if (load==null) Lag.None to 0L else lag(elapsed,load.quiet) to elapsed
+    }
+
+    /** The refresh of [h] under way, for the top of its screens. */
+    @Composable private fun loadOf(h: Host): Load? {
+        val loads by Hosts.loads.collectAsState()
+        return loads[h.name]
+    }
+
     internal fun statusLine(h: Host): String {
+        if (h.status=="Checking") return "Connecting…"
         if (h.online) return "Connected"
         val last=if (h.last==0L) "never" else android.text.format.DateUtils.getRelativeTimeSpanString(h.last).toString()
         return "${h.status} · last contact $last"
@@ -503,7 +570,8 @@ class MainActivity : ComponentActivity() {
             else -> "${hosts.count { it.online }} of ${hosts.size} computers connected"
         }
         val running=hosts.flatMap { h -> h.threads.filter { it.optBoolean("busy") && it.optJSONObject("event")?.optString("kind") !in waiting }.map { h to it } }
-        Screen("TJ",subtitle,actions={
+        val loads by Hosts.loads.collectAsState()
+        Screen("TJ",subtitle,load=loads.values.filter { !it.quiet }.minByOrNull { it.since },actions={
             IconButton(onClick={pairing=true}) { Icon(Icons.Filled.Add,"Pair a computer") }
         }) { padding ->
             if (hosts.isEmpty()) {
@@ -612,9 +680,9 @@ class MainActivity : ComponentActivity() {
             ListItem(headlineContent={Text(shortName(h.name),fontWeight=FontWeight.SemiBold)},
                 supportingContent={
                     Text(if (h.online) "${h.projects.size} projects"+(if (running>0) " · $running running" else "")+(if (isHome) " · Default" else "")
-                        else statusLine(h),color=if (h.online) Color.Unspecified else MaterialTheme.colorScheme.error)
+                        else statusLine(h),color=if (h.online || h.status=="Checking") Color.Unspecified else MaterialTheme.colorScheme.error)
                 },
-                leadingContent={StatusDot(h.online)},
+                leadingContent={StatusDot(h.online,h.status=="Checking")},
                 trailingContent={
                     IconToggleButton(isHome,{ on ->
                         Hosts.setHome(if (on) h.name else "")
@@ -709,7 +777,7 @@ class MainActivity : ComponentActivity() {
 
     /** One of a computer's three lists. */
     @Composable private fun HostPage(h: Host,subtitle: String=statusLine(h),actions: @Composable RowScope.()->Unit={},rows: LazyListScope.()->Unit) {
-        Screen(shortName(h.name),subtitle,onBack={ thread=""; project=""; tab="open"; panels=emptyList(); host="" },
+        Screen(shortName(h.name),subtitle,load=loadOf(h),onBack={ thread=""; project=""; tab="open"; panels=emptyList(); host="" },
             actions=actions,bottom={ Dock() }) { padding ->
             LazyColumn(Modifier.fillMaxSize(),contentPadding=padding.plus(8.dp)) {
                 if (!h.online && h.status!="Checking") item { Box(Modifier.padding(8.dp)) { Offline(h) } }
@@ -800,7 +868,7 @@ class MainActivity : ComponentActivity() {
         val id=p.getString("id")
         val (archived,active)=p.items("threads").partition { it.optBoolean("archived") }
         var showArchived by rememberSaveable(id) { mutableStateOf(false) }
-        Screen(p.getString("name"),shortName(h.name),onBack={ project="" },bottom={ Dock() },actions={
+        Screen(p.getString("name"),shortName(h.name),load=loadOf(h),onBack={ project="" },bottom={ Dock() },actions={
             NewThread(h,id)
             // Without a thread to open first, this is the only way to the tools.
             Overflow { close -> ToolItems(Tools(h,id,p.getString("name"),"none",false),close) }
@@ -875,19 +943,25 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(eventKey) { Hosts.markSeen(h,id) }
         val subtitle=listOfNotNull(t.optString("agent"),detail?.optString("model")?.takeIf { it.isNotEmpty() },
             detail?.optDouble("cost",0.0)?.let(::costLabel)?.takeIf { it.isNotEmpty() }).joinToString(" · ")
-        Screen(t.getString("title"),subtitle,onBack={ back() },actions={
+        Screen(t.getString("title"),subtitle,load=loadOf(h),onBack={ back() },actions={
             Bell(h,t)
         },bottom={ Composer(h,t,busy,detail!=null) { dialog=it } }) { padding ->
             LazyColumn(Modifier.fillMaxSize(),contentPadding=padding.plus(16.dp),reverseLayout=true,
                 verticalArrangement=Arrangement.spacedBy(12.dp)) {
                 // Reversed: the newest item is first, so the list stays pinned to the bottom as rows arrive.
                 items(h.prompts.filter { it.optString("thread").let { from -> from.isEmpty() || from==id } },key={ it.getString("id") }) { PromptCard(h,it) }
+                Hosts.sending[h.name+":"+id]?.let { text -> item("sending") { Sending(text) } }
                 if (request!=null && pending!=null) item(pending.getString("key")) { Request(h,t,request,pending) }
                 else if (busy) item("working") { Working() }
-                if (!h.online) item("offline") { Offline(h) }
+                if (!h.online && h.status!="Checking") item("offline") { Offline(h) }
                 items(rows.size,contentType={ kindOf(rows[rows.size-1-it].getString("role")) }) { Message(rows[rows.size-1-it]) }
                 if (detail==null) item("loading") {
-                    EmptyState(if (h.online) "Loading…" else "No cached messages","")
+                    if (!h.online && h.status!="Checking") EmptyState("No cached messages","")
+                    else Column(Modifier.fillMaxWidth().padding(32.dp),horizontalAlignment=Alignment.CenterHorizontally,
+                        verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                        CircularProgressIndicator()
+                        Text("Loading…",color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }
@@ -895,6 +969,13 @@ class MainActivity : ComponentActivity() {
             "rename" -> TextDialog("Rename thread","Title",initial=t.getString("title"),confirm="Rename",
                 onDismiss={dialog=""}) { dialog=""; act(h,"rename",it) }
             "model", "effort" -> ChoiceDialog(h,detail!!,dialog) { dialog="" }
+        }
+    }
+
+    @Composable private fun Sending(text: String) {
+        Column(Modifier.fillMaxWidth(),horizontalAlignment=Alignment.End,verticalArrangement=Arrangement.spacedBy(4.dp)) {
+            Box(Modifier.alpha(0.6f)) { Message(JSONObject().put("role","You").put("text",text)) }
+            Meta("Sending…")
         }
     }
 
@@ -959,7 +1040,7 @@ class MainActivity : ComponentActivity() {
             Row(Modifier.weight(1f).floating().padding(horizontal=4.dp),verticalAlignment=Alignment.Bottom) {
                 ThreadMenu(h,t,busy,loaded,ask)
                 TextField(draft,{Hosts.drafts[draftKey]=it},modifier=Modifier.weight(1f),maxLines=6,enabled=h.online,
-                    placeholder={Text(if (h.online) "Message ${t.optString("agent").ifEmpty { "the agent" }}" else "Offline",
+                    placeholder={Text(if (h.online) "Message ${t.optString("agent").ifEmpty { "the agent" }}" else if (h.status=="Checking") "Connecting…" else "Offline",
                         maxLines=1,overflow=TextOverflow.Ellipsis)},
                     colors=clearField(),keyboardOptions=KeyboardOptions(capitalization=KeyboardCapitalization.Sentences))
                 // They make room for the message once there is one; the menu still has them.
@@ -972,7 +1053,7 @@ class MainActivity : ComponentActivity() {
             if (busy && draft.isBlank()) FilledIconButton(onClick={act(h,"stop")},enabled=ready,
                 modifier=Modifier.size(56.dp),colors=IconButtonDefaults.filledIconButtonColors(containerColor=s.errorContainer,
                     contentColor=s.onErrorContainer,disabledContainerColor=s.surfaceContainerHighest)) { StopGlyph() }
-            else SendButton("Send",ready && draft.isNotBlank()) { act(h,"send",draft) { Hosts.drafts.remove(draftKey) } }
+            else SendButton("Send",ready && draft.isNotBlank()) { send(h,t.getString("id"),draft) }
         }
     }
 
@@ -1169,8 +1250,11 @@ class MainActivity : ComponentActivity() {
 
     @Composable private fun PanelScreen(h: Host,panel: Panel) {
         val op=panel.op
-        var data by remember(panel) { mutableStateOf<JSONObject?>(null) }
+        val terminal=op=="terminal"
+        val key=h.name+" "+request(panel,op)
+        var data by remember(panel) { mutableStateOf(cache[key]) }
         var error by remember(panel) { mutableStateOf("") }
+        var load by remember(panel) { mutableStateOf<Load?>(null) }
         var revision by remember { mutableIntStateOf(0) }
         fun body(action: String,text: String="")=JSONObject().put("op",action).put("project",panel.project)
             .put("number",panel.number).put("target",data?.optString("target")).put("text",text)
@@ -1182,20 +1266,28 @@ class MainActivity : ComponentActivity() {
         }
         LaunchedEffect(panel,revision,h.epoch,h.online) {
             if (!h.online) return@LaunchedEffect
+            var fresh=false
             while (isActive) {
+                // Once it shows the latest, a terminal waits for the computer to have more.
+                val known=data?.str("tag").takeIf { terminal && fresh }
+                if (known==null) load=Load(android.os.SystemClock.elapsedRealtime(),fresh)
                 try {
-                    data=Hosts.panel(h,body(op))
+                    data=Hosts.panel(h,body(op).apply { if (known!=null) put("have",known).put("wait",WAIT_MS) }).also { cache[key]=it }
+                    fresh=true
                     error=""
                 } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { error=failure(e,false); break }
-                if (op!="terminal") break
-                delay(2000)
+                catch (e: Exception) {
+                    if (known!=null) { fresh=false; continue }
+                    error=failure(e,false); break
+                } finally { load=null }
+                if (!terminal) break
+                delay(if (data?.str("tag")!=null) 100 else 2000)
             }
         }
         val title=if (op=="diff") "Changes" else "Terminal"
-        Screen(title,panel.name,onBack={back()},actions={
-            if (op!="terminal") IconButton(onClick={data=null;error="";revision++}) { Icon(Icons.Filled.Refresh,"Reload") }
-        },bottom={ if (op=="terminal") TerminalInput(h,data) { action,text -> write(action,text,"Terminal input") } }) { padding ->
+        Screen(title,panel.name,load=load,onBack={back()},actions={
+            if (!terminal) IconButton(onClick={error="";revision++}) { Icon(Icons.Filled.Refresh,"Reload") }
+        },bottom={ if (terminal) TerminalInput(h,data) { action,text -> write(action,text,"Terminal input") } }) { padding ->
             val entries=data?.items("items").orEmpty()
             when {
                 error.isNotEmpty() -> EmptyState("Couldn't load",error,Modifier.padding(padding)) {

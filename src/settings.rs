@@ -44,6 +44,8 @@ pub struct Settings {
     /// Refresh an account's usage in the background when the saved reading is older than this
     /// many minutes (`0` turns automatic refresh off).
     pub usage_refresh_minutes: u32,
+    /// Show password prompts on paired phones and let them answer (see `askpass`).
+    pub phone_prompts: bool,
     /// The AI tool and account newly added projects start with; when absent, falls back to
     /// Claude on the default account in `accounts.toml`. A table, so after the plain values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +70,7 @@ impl Default for Settings {
             eighty_twenty: true,
             pull_request_style: None,
             usage_refresh_minutes: Self::DEFAULT_USAGE_REFRESH_MINUTES,
+            phone_prompts: true,
             new_project_default: None,
             keybindings: BTreeMap::new(),
             helper_models: BTreeMap::new(),

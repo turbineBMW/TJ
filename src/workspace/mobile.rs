@@ -29,11 +29,60 @@ impl Workspace {
         pending.or_else(|| ended.map(|(kind, key)| json!({"kind":kind,"key":key})))
     }
 
+    /// The password prompts phones may see and answer: none when that is turned off in Settings.
+    pub(crate) fn mobile_prompts(&self, cx: &App) -> &[Value] {
+        let on = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.phone_prompts);
+        if on { &self.askpass } else { &[] }
+    }
+
+    /// Whether a phone may send this answer: the prompt is still open, and it's the one the phone
+    /// showed, word for word. Gives what to tell the user on the computer.
+    pub(crate) fn mobile_answer(&self, b: &Value, cx: &App) -> Result<gpui_kit::SystemNotification> {
+        let prompts = self.mobile_prompts(cx);
+        let prompt = prompts.iter().find(|p| p["id"] == b["prompt"]);
+        let prompt = prompt.context("That prompt is gone. It was answered on the computer, or it timed out.")?;
+        ensure!(b["challenge"].is_string(), "Update TJ on the phone to answer prompts.");
+        ensure!(b["challenge"] == prompt["challenge"], "That prompt has changed. Check it again before you answer.");
+        Ok(crate::askpass::notice(prompt, b["ok"] == true))
+    }
+
+    /// Calls `changed` whenever something a waiting phone asked about in `b` may have changed.
+    pub(crate) fn mobile_watch(
+        workspace: &Entity<Self>,
+        b: &Value,
+        changed: impl Fn() + Clone + 'static,
+        cx: &mut App,
+    ) -> Vec<Subscription> {
+        let w = workspace.read(cx);
+        // Text that streams in only changes the thread, not the workspace.
+        let thread = w.threads.get(b["thread"].as_str().unwrap_or_default()).cloned();
+        let panes = w.panes.get(b["project"].as_str().unwrap_or_default()).filter(|_| b["op"] == "terminal").cloned();
+        let terminal = panes.as_ref().and_then(|p| p.read(cx).any_terminal());
+        let mut watched = Vec::new();
+        if let Some(thread) = thread {
+            let changed = changed.clone();
+            watched.push(cx.observe(&thread, move |_, _| changed()));
+        }
+        if let Some(panes) = panes {
+            let changed = changed.clone();
+            watched.push(cx.observe(&panes, move |_, _| changed()));
+        }
+        if let Some(terminal) = terminal {
+            let changed = changed.clone();
+            watched.push(cx.observe(&terminal, move |_, _| changed()));
+        }
+        if b["op"] == "snapshot" {
+            watched.push(cx.observe(workspace, move |_, _| changed()));
+        }
+        watched
+    }
+
     /// Every thread with an event and every password prompt, for the relay. It sees these
     /// unsealed, so they hold no text. A prompt's thread is empty when no agent of TJ's caused it.
     pub(crate) fn mobile_alerts(&self, cx: &App) -> Vec<Value> {
         let threads = self.state.projects.iter().flat_map(|p| &p.threads);
-        let prompts = self.askpass.iter().map(|p| json!({"thread":p["thread"],"kind":"askpass","key":p["id"]}));
+        let prompts =
+            self.mobile_prompts(cx).iter().map(|p| json!({"thread":p["thread"],"kind":"askpass","key":p["id"]}));
         threads
             .filter_map(|t| {
                 let event = self.mobile_event(&t.id, cx)?;
@@ -68,8 +117,10 @@ impl Workspace {
                     }).collect::<Vec<_>>();
                     json!({"id":p.id,"name":p.name,"pin":pins.iter().position(|id| *id == p.id),"threads":threads})
                 }).collect::<Vec<_>>();
-                let mut reply = snapshot(json!(projects), detail, b, cx.graphical_environment().is_some());
-                reply["askpass"] = json!(self.askpass);
+                let prompts = json!(self.mobile_prompts(cx));
+                let mut reply =
+                    crate::mobile_sync::snapshot(&mut self.mobile_sent, json!(projects), detail, prompts, b);
+                reply["windowed"] = json!(cx.graphical_environment().is_some());
                 return Ok(reply);
             }
             "terminal" | "type" | "spawn" => {
@@ -81,7 +132,9 @@ impl Workspace {
                 };
                 let Some(terminal) = terminal else {
                     ensure!(op == "terminal", "Terminal unavailable");
-                    return Ok(json!({"items":[]}));
+                    let mut reply = json!({"items":[]});
+                    reply["tag"] = json!(crate::mobile_sync::tag(&reply));
+                    return Ok(reply);
                 };
                 let target = terminal.entity_id().to_string();
                 let term = terminal.read(cx);
@@ -89,9 +142,9 @@ impl Workspace {
                     ensure!(b["target"] == target && !term.job_finished(), "Terminal changed or exited");
                     term.type_text(b["text"].as_str().context("Missing input")?);
                 }
-                return Ok(
-                    json!({"target":target,"items":[{"title":term.title().unwrap_or("Shell"),"body":term.job_output()}]}),
-                );
+                let mut reply = json!({"target":target,"items":[{"title":term.title().unwrap_or("Shell"),"body":term.job_output()}]});
+                reply["tag"] = json!(crate::mobile_sync::tag(&reply));
+                return Ok(reply);
             }
             "notes" | "note" => {
                 ensure!(self.notes.read(cx).book(project).is_some_and(|b| b.notes_enabled), "Project notes are off");
@@ -170,56 +223,5 @@ impl Workspace {
             _ => anyhow::bail!("Unsupported operation"),
         }
         Ok(json!({}))
-    }
-}
-
-/// A short digest of a snapshot part. The phone sends back the tags it holds and gets only the
-/// parts that changed, so polling an idle thread costs a few hundred bytes instead of up to 100 KB.
-fn tag(value: &Value) -> String {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(value.to_string());
-    digest[..12].iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Builds the snapshot reply. Older phones send no tags and always get every part.
-fn snapshot(projects: Value, detail: Value, b: &Value, windowed: bool) -> Value {
-    let projects_tag = tag(&projects);
-    let detail_tag = tag(&detail);
-    let mut reply = json!({"windowed":windowed,"tag":projects_tag,"detail_tag":detail_tag});
-    if b["have"] == projects_tag {
-        reply["same"] = json!(true);
-    } else {
-        reply["projects"] = projects;
-    }
-    if b["have_detail"] == detail_tag {
-        reply["detail_same"] = json!(true);
-    } else {
-        reply["detail"] = detail;
-    }
-    reply
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{json, snapshot};
-
-    #[test]
-    fn snapshot_omits_parts_the_phone_already_has() {
-        let projects = json!([{"id":"p","threads":[]}]);
-        let detail = json!({"rows":[{"role":"You","text":"hi"}]});
-        let full = snapshot(projects.clone(), detail.clone(), &json!({"op":"snapshot"}), false);
-        assert_eq!(full["projects"], projects);
-        assert_eq!(full["detail"], detail);
-        assert!(full.get("same").is_none() && full.get("detail_same").is_none());
-
-        let have = json!({"have":full["tag"],"have_detail":full["detail_tag"]});
-        let short = snapshot(projects.clone(), detail, &have, false);
-        assert!(short.get("projects").is_none() && short.get("detail").is_none());
-        assert_eq!(short["same"], true);
-        assert_eq!(short["detail_same"], true);
-
-        let changed = snapshot(projects, json!({"rows":[]}), &have, false);
-        assert_eq!(changed["same"], true);
-        assert_eq!(changed["detail"], json!({"rows":[]}));
     }
 }

@@ -5,19 +5,15 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import java.io.File
-import java.net.URL
 import java.security.KeyStore
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
 fun JSONObject.items(name: String): List<JSONObject> {
@@ -41,8 +37,14 @@ data class Host(
     val last: Long = 0L, val status: String = "Checking", val failures: Int = 0,
     val outage: Boolean = false,
     /** Passwords and permissions the computer asks for now. Never saved on the phone. */
-    val prompts: List<JSONObject> = emptyList()
+    val prompts: List<JSONObject> = emptyList(),
+    /** The computer's tag for [prompts], or empty when they came from the relay. */
+    val promptsTag: String = "",
+    /** The latest snapshot's number. Zero from a TJ that can't keep a request waiting for news. */
+    val seq: Long = 0
 ) {
+    val live get() = seq > 0
+
     val projects get() = data.items("projects")
     val threads get() = projects.flatMap { it.items("threads") }
     val online get() = status == "Connected"
@@ -94,46 +96,88 @@ data class Host(
         val known = prompts.associateBy { it.getString("id") }
         val next = alerts.map { a -> known[a.getString("key")] ?: JSONObject().put("id",a.getString("key")).put("thread",a.getString("thread")) }
         val same = next.map { it.getString("id") } == prompts.map { it.getString("id") }
-        return (if (same) this else copy(prompts=next)) to next.all { it.has("kind") }
+        return (if (same) this else copy(prompts=next,promptsTag="")) to next.all { it.has("kind") }
     }
 
-    fun request(body: JSONObject) = JSONObject(String(exchange(Seal.id(key.substringBefore('.')),key.substringAfter('.'),body,name))).also {
-        if (it.has("error")) error(it.getString("error"))
+    /** What this phone has already, so the computer only sends what it doesn't. */
+    fun have(thread: String) = JSONObject().put("have",data.optString("tag")).put("have_askpass",promptsTag).put("delta",true).also {
+        if (thread.isNotEmpty()) history[thread]?.let { d -> it.put("have_detail",d.optString("tag")) }
     }
+
+    /**
+     * This computer after a snapshot [reply] about [thread], which was asked for with what [base]
+     * had. This one may have moved on since: a newer snapshot stays.
+     */
+    fun merged(base: Host, thread: String, epoch: String, reply: JSONObject, now: Long): Host {
+        val number = reply.optLong("seq")
+        if (epoch == this.epoch && number < seq) return this
+        val tag = reply.optString("tag")
+        val nextData = when {
+            reply.optBoolean("same") -> if (data.optString("tag")==tag) data else base.data
+            else -> JSONObject().put("tag",tag).put("projects",
+                reply.optJSONArray("projects_delta")?.let { whole(base.data.optJSONArray("projects"),it) } ?: reply.getJSONArray("projects"))
+        }
+        val cached = base.history[thread]
+        val change = reply.optJSONObject("detail_delta")
+        val detail = when {
+            thread.isEmpty() -> null
+            reply.optBoolean("detail_same") -> cached?.takeIf { it.optString("epoch") != epoch }?.let { JSONObject(it.toString()) }
+            change != null -> {
+                checkNotNull(cached) { "The reply is incomplete" }
+                change.put("rows",whole(cached.optJSONArray("rows"),change.getJSONArray("rows")))
+                if (!change.has("models")) change.put("models",cached.opt("models"))
+                change
+            }
+            else -> reply.optJSONObject("detail")
+        }
+        var nextHistory = history
+        if (detail != null) {
+            detail.put("tag",reply.optString("detail_tag")).put("epoch",epoch)
+            nextHistory = LinkedHashMap(history).apply {
+                remove(thread)
+                put(thread,detail)
+                while (size>8) remove(keys.first())
+            }
+        }
+        val asked = when {
+            !reply.optBoolean("askpass_same") -> reply.items("askpass")
+            promptsTag==reply.optString("askpass_tag") -> prompts
+            else -> base.prompts
+        }
+        val nextPrompts = if (asked.map { it.toString() }==prompts.map { it.toString() }) prompts else asked
+        val changed = nextPrompts !== prompts || nextData !== data || nextHistory !== history || epoch != this.epoch || !online || outage
+        // Unchanged polls don't touch the UI state, so the screen doesn't recompose every few seconds.
+        if (!changed && number == 0L && now - last < 30000) return this
+        return copy(data=nextData,epoch=epoch,status="Connected",failures=0,last=now,history=nextHistory,outage=false,
+            prompts=nextPrompts,promptsTag=reply.optString("askpass_tag"),seq=number)
+    }
+
+    /** A list from its changes: a number stands for the item at that place in [old]. */
+    private fun whole(old: org.json.JSONArray?, changes: org.json.JSONArray) = org.json.JSONArray().also { out ->
+        for (i in 0 until changes.length()) out.put(changes.get(i).let { if (it is Number) checkNotNull(old).get(it.toInt()) else it })
+    }
+
+    suspend fun request(body: JSONObject) =
+        JSONObject(exchange(Seal.id(key.substringBefore('.')),key.substringAfter('.'),body.put("z",1),name)).also {
+            if (it.has("error")) error(it.getString("error"))
+        }
 }
 
 /** Sends a sealed request through the relay and opens the reply. */
-private fun exchange(device: ByteArray, secret: String, body: JSONObject, name: String): ByteArray {
+private suspend fun exchange(device: ByteArray, secret: String, body: JSONObject, name: String): String {
     val sealed = Seal.request(device,secret,body.toString().toByteArray())
-    val conn = Certificate.open("https://$name")
-    try {
-        conn.connectTimeout = 9000
-        conn.readTimeout = readTimeout(body.optString("op"))
-        conn.requestMethod = "POST"
-        conn.setRequestProperty("Content-Type", "application/octet-stream")
-        conn.doOutput = true
-        conn.setFixedLengthStreamingMode(sealed.size)
-        conn.outputStream.use { it.write(sealed) }
-        val code = conn.responseCode
-        // Read every response to the end and close it without disconnect(), so the pooled
-        // TLS connection is reused. A fresh handshake on every poll costs far more battery
-        // and radio time than the request itself.
-        val reply = (if (code < 400) conn.inputStream else conn.errorStream)?.use { it.readBytes() } ?: ByteArray(0)
-        when (code) {
-            200 -> Unit
-            401 -> error("Device key rejected. Pair again.")
-            403 -> error("Pairing code used or expired. Start pairing again on TJ.")
-            502 -> error("The relay isn't running")
-            503 -> error("Offline")
-            504 -> throw java.net.SocketTimeoutException("No reply")
-            else -> error("HTTP $code")
-        }
-        return Seal.reply(sealed,secret,reply)
-    } catch (e: java.io.IOException) {
-        // A broken pooled connection must not be handed to the next request.
-        conn.disconnect()
-        throw e
+    val wait = body.optInt("wait")
+    val (code,reply) = Link.post("https://$name",sealed,readTimeout(body.optString("op"))+wait,wait>0)
+    when (code) {
+        200 -> Unit
+        401 -> error("Device key rejected. Pair again.")
+        403 -> error("Pairing code used or expired. Start pairing again on TJ.")
+        502 -> error("The relay isn't running")
+        503 -> error("Offline")
+        504 -> throw java.net.SocketTimeoutException("No reply")
+        else -> error("HTTP $code")
     }
+    return Seal.unpack(Seal.reply(sealed,secret,reply))
 }
 
 private object Vault {
@@ -189,6 +233,10 @@ object Hosts {
     val seen = MutableStateFlow<Set<String>>(emptySet())
     /** Unsent messages per computer and thread, kept while the app process lives. */
     val drafts = androidx.compose.runtime.mutableStateMapOf<String, String>()
+    /** Messages on their way, per computer and thread, shown until the computer has them. */
+    val sending = androidx.compose.runtime.mutableStateMapOf<String, String>()
+    /** Refreshes under way per computer, other than requests that just wait for news. */
+    val loads = MutableStateFlow<Map<String, Load>>(emptyMap())
     /** The project tools open in the app, innermost last. */
     val panels = androidx.compose.runtime.mutableStateOf(listOf<Panel>())
     /** Tabs and filters per computer and project. */
@@ -199,9 +247,9 @@ object Hosts {
     val reviewDrafts = androidx.compose.runtime.mutableStateMapOf<String, List<Draft>>()
     /** The app is on screen and polls by itself, so live monitoring can rest. */
     @Volatile var foreground = false
-    private val locks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
-    private val saved = java.util.concurrent.ConcurrentHashMap<String, Long>()
-    private fun lock(name: String) = locks.computeIfAbsent(name) { Mutex() }
+    /** Writes the cache behind the screen's back. */
+    private val disk = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val unsaved = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private lateinit var context: android.app.Application
     private val prefs by lazy { context.getSharedPreferences("tj", Context.MODE_PRIVATE) }
 
@@ -238,103 +286,118 @@ object Hosts {
         context.getSystemService(android.app.NotificationManager::class.java).cancel(h.name + ":" + thread, 3)
     }
 
-    suspend fun remove(name: String) = withContext(Dispatchers.IO) {
-        lock(name).withLock {
-            AtomicFile(Vault.file(context,name)).delete()
-            all.value[name]?.let { Alerts.clear(context,it) }
-            all.update { it - name }
-            if (home.value==name) setHome("")
-            setWatch { w -> w.copy(bells=w.bells.filterNot { it.substringBeforeLast(':')==name }.toSet()) }
+    /** Applies [change] to a computer as it is now, tells the user what's new and saves it a little later. */
+    private fun commit(name: String, change: (Host) -> Host): Host? {
+        val (old,next) = synchronized(this) {
+            val old = all.value[name] ?: return null
+            val next = change(old)
+            if (next === old) return old
+            all.update { it + (name to next) }
+            old to next
         }
+        val changed = next.data !== old.data || next.history !== old.history || next.prompts !== old.prompts ||
+            next.epoch != old.epoch || next.status != old.status || next.outage != old.outage
+        if (changed) Alerts.changed(context,old,next)
+        if (next.outage && !old.outage) write(name) else if (changed || next.last - old.last > 300000) save(name)
+        return next
+    }
+
+    /** Encrypting and writing the cache can take longer than the request did, so it waits its turn. */
+    private fun save(name: String) {
+        unsaved.computeIfAbsent(name) { disk.launch { delay(5000); write(name) } }
+    }
+
+    private fun write(name: String) {
+        unsaved.remove(name)
+        synchronized(disk) { all.value[name]?.let { Vault.save(context,it) } }
+    }
+
+    /** Saves what is still waiting, before the app may be stopped. */
+    fun flush() { for (name in unsaved.keys.toList()) { unsaved[name]?.cancel(); write(name) } }
+
+    suspend fun remove(name: String) = withContext(Dispatchers.IO) {
+        val h = all.value[name]
+        all.update { it - name }
+        unsaved.remove(name)?.cancel()
+        synchronized(disk) { AtomicFile(Vault.file(context,name)).delete() }
+        h?.let { Alerts.clear(context,it) }
+        if (home.value==name) setHome("")
+        setWatch { w -> w.copy(bells=w.bells.filterNot { it.substringBeforeLast(':')==name }.toSet()) }
     }
 
     suspend fun pair(name: String,secret: String) = withContext(Dispatchers.IO) {
-        lock(name).withLock {
-            val result = try {
-                JSONObject(String(exchange(Seal.pairing,secret,JSONObject(),name)))
-            } catch (e: javax.net.ssl.SSLException) {
-                error("The relay refused this phone's certificate. Check it's the right one and still approved.")
-            } catch (e: java.io.IOException) {
-                error("Cannot reach ${name.substringBefore('/')}. Check this phone's internet connection.")
-            }
-            val key=result.getString("key")
-            check(key.matches(Regex("[a-f0-9]{32}[.][a-f0-9]{64}"))) { "Invalid pairing response" }
-            val paired=Host(name,key)
-            // The code was consumed. Keep the credential even if the first refresh fails.
-            Vault.save(context,paired)
-            all.update { it + (name to paired) }
-            runCatching { fetch(paired,"") }
+        val result = try {
+            JSONObject(exchange(Seal.pairing,secret,JSONObject(),name))
+        } catch (e: javax.net.ssl.SSLException) {
+            error("The relay refused this phone's certificate. Check it's the right one and still approved.")
+        } catch (e: java.io.IOException) {
+            error("Cannot reach ${name.substringBefore('/')}. Check this phone's internet connection.")
         }
+        val key=result.getString("key")
+        check(key.matches(Regex("[a-f0-9]{32}[.][a-f0-9]{64}"))) { "Invalid pairing response" }
+        // The code was consumed. Keep the credential even if the first refresh fails.
+        all.update { it + (name to Host(name,key)) }
+        write(name)
+        refresh(name,"")
+        Unit
     }
 
-    private fun fetch(h: Host, thread: String) {
-        val cached = h.history[thread]
-        // Send the tags of what is cached; the host leaves out the parts that haven't changed.
-        val body = JSONObject().put("op","snapshot").put("thread",thread).put("have",h.data.optString("tag"))
-        if (thread.isNotEmpty() && cached != null) body.put("have_detail",cached.optString("tag"))
-        val result = h.request(body)
-        val epoch = result.getString("epoch")
-        val reply = result.getJSONObject("data")
-        val data = if (reply.optBoolean("same")) h.data else reply.also { it.remove("detail") }
-        var history = h.history
-        val detail = when {
-            thread.isEmpty() -> null
-            reply.optBoolean("detail_same") -> cached?.takeIf { it.optString("epoch") != epoch }?.let { JSONObject(it.toString()) }
-            else -> reply.optJSONObject("detail")?.put("tag",reply.optString("detail_tag"))
-        }
-        if (detail != null) {
-            detail.put("epoch",epoch)
-            history = LinkedHashMap(h.history).apply {
-                remove(thread)
-                put(thread,detail)
-                while (size>8) remove(keys.first())
-            }
-        }
-        val asked = reply.items("askpass")
-        val prompts = if (asked.map { it.toString() }==h.prompts.map { it.toString() }) h.prompts else asked
-        val now = System.currentTimeMillis()
-        val changed = prompts !== h.prompts || data !== h.data || history !== h.history || epoch != h.epoch || !h.online || h.outage
-        // Unchanged polls don't touch the UI state, so the screen doesn't recompose every few seconds.
-        if (!changed && now - h.last < 30000) return
-        val next = h.copy(data=data,epoch=epoch,status="Connected",failures=0,last=now,history=history,outage=false,prompts=prompts)
-        if (changed || now - (saved[h.name] ?: 0L) > 300000) {
-            Vault.save(context,next)
-            saved[h.name] = now
-        }
-        all.update { it + (h.name to next) }
-        if (changed) Alerts.changed(context,h,next)
+    /** Takes in a snapshot that was asked for with what [base] had. */
+    private fun accept(base: Host, thread: String, epoch: String, reply: JSONObject) {
+        val before = all.value[base.name]
+        val next = commit(base.name) { now ->
+            // Paired again meanwhile: this is for the old key.
+            if (now.key != base.key) now else now.merged(base,thread,epoch,reply,System.currentTimeMillis())
+        } ?: return
         // A removed thread takes its bell along, or monitoring would run on for nothing.
-        if (data !== h.data) {
-            val ids = next.threads.map { bellKey(h.name,it.getString("id")) }.toSet()
-            setWatch { w -> w.copy(bells=w.bells.filter { it.substringBeforeLast(':')!=h.name || it in ids }.toSet()) }
+        if (next.data !== before?.data) {
+            val ids = next.threads.map { bellKey(next.name,it.getString("id")) }.toSet()
+            setWatch { w -> w.copy(bells=w.bells.filter { it.substringBeforeLast(':')!=next.name || it in ids }.toSet()) }
         }
     }
 
-    /** Polls [names] (every computer by default) at once, skipping any that is already busy. */
-    suspend fun poll(selected: String="", thread: String="", periodic: Boolean=false,
-                     names: Collection<String> = all.value.keys) = coroutineScope {
-        names.map { name -> launch(Dispatchers.IO) {
-            val mutex = lock(name)
-            if (!mutex.tryLock()) return@launch
+    /**
+     * Gets a computer's latest state, with [thread]'s conversation. With [wait], the computer
+     * answers once something changes or that many milliseconds have passed. Whether it worked; a
+     * request that waited and failed changes nothing, since a plain one tells more.
+     */
+    suspend fun refresh(name: String, thread: String, wait: Long = 0, periodic: Boolean = false, quiet: Boolean = true): Boolean =
+        withContext(Dispatchers.IO) {
+            val base = all.value[name] ?: return@withContext false
+            val load = Load(android.os.SystemClock.elapsedRealtime(),quiet)
+            if (wait==0L) loads.update { if (quiet && name in it) it else it + (name to load) }
             try {
-                val h = all.value[name] ?: return@launch
-                try { fetch(h,if (name==selected) thread else "") }
-                catch (e: Exception) {
-                    val reason = when (e) {
-                        is IllegalStateException -> e.message ?: "Host error"
-                        is javax.net.ssl.SSLException -> "Certificate refused"
-                        else -> "Unreachable"
-                    }
-                    val down = outage(h.outage,h.failures,periodic,System.currentTimeMillis()-h.last)
-                    val next = h.copy(status=reason,failures=h.failures+1,outage=down)
-                    all.update { it + (name to next) }
-                    if (down && !h.outage) {
-                        Alerts.changed(context,h,next)
-                        Vault.save(context,next)
-                    }
+                val body = base.have(thread).put("op","snapshot").put("thread",thread)
+                if (wait>0) body.put("wait",wait)
+                // A packet lost at the wrong moment can hold a connection up for many seconds. This
+                // only reads, so it can be asked again on a new one.
+                val reply = if (wait>0) base.request(body)
+                    else try { withTimeoutOrNull(4000) { base.request(body) } } catch (e: java.io.IOException) { null }
+                        ?: run { Link.moved(end=false); base.request(body) }
+                accept(base,thread,reply.getString("epoch"),reply.getJSONObject("data"))
+                true
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (wait>0) return@withContext false
+                val reason = when (e) {
+                    is IllegalStateException -> e.message ?: "Host error"
+                    is javax.net.ssl.SSLException -> "Certificate refused"
+                    is org.json.JSONException -> "Unexpected reply"
+                    else -> "Unreachable"
                 }
-            } finally { mutex.unlock() }
-        } }.joinAll()
+                commit(name) { h ->
+                    if (h.key != base.key) h else h.copy(status=reason,failures=h.failures+1,
+                        outage=outage(h.outage,h.failures,periodic,System.currentTimeMillis()-h.last),
+                        // Whatever was wrong, the next one starts over with everything.
+                        data=if (e is java.io.IOException) h.data else JSONObject(h.data.toString()).apply { remove("tag") })
+                }
+                false
+            } finally { loads.update { if (it[name]==load) it - name else it } }
+        }
+
+    /** Refreshes [names] (every computer by default) at once. */
+    suspend fun poll(periodic: Boolean=false, names: Collection<String> = all.value.keys) = coroutineScope {
+        for (name in names) launch { refresh(name,"",periodic=periodic) }
     }
 
     /**
@@ -342,26 +405,17 @@ object Hosts {
      * back. Asks the computer itself only about a thread this phone hasn't seen.
      */
     suspend fun reported(name: String, online: Boolean, alerts: List<JSONObject>) {
-        val known = lock(name).withLock {
-            val h = all.value[name] ?: return
-            if (!online) {
-                if (h.outage) return
-                val next = h.copy(status="Offline",failures=h.failures+1,outage=true)
-                all.update { it + (name to next) }
-                Alerts.changed(context,h,next)
-                withContext(Dispatchers.IO) { Vault.save(context,next) }
-                return
-            }
+        if (!online) {
+            commit(name) { h -> if (h.outage) h else h.copy(status="Offline",failures=h.failures+1,outage=true) }
+            return
+        }
+        var known = false
+        commit(name) { h ->
             val (asks,events) = alerts.partition { it.getString("kind")=="askpass" }
             val (threads,threadsKnown) = h.withAlerts(events)
             val (next,promptsKnown) = threads.withPrompts(asks)
-            val known = threadsKnown && promptsKnown
-            if (next !== h) {
-                all.update { it + (name to next) }
-                Alerts.changed(context,h,next.copy(outage=h.outage))
-                withContext(Dispatchers.IO) { Vault.save(context,next) }
-            }
-            known && h.online && !h.outage
+            known = threadsKnown && promptsKnown && h.online && !h.outage
+            next
         }
         if (!known) poll(names=listOf(name))
     }
@@ -370,22 +424,23 @@ object Hosts {
     fun lively(hosts: Collection<Host> = all.value.values) =
         hosts.any { h -> h.prompts.isNotEmpty() || h.threads.any { it.optBoolean("busy") || it.optJSONObject("event")?.optString("kind") in waiting } }
 
+    /** Runs a command on a thread and gives the thread it was about, such as the one it started. */
     suspend fun command(h: Host, thread: String, body: JSONObject) = withContext(Dispatchers.IO) {
-        lock(h.name).withLock {
-            val current = all.value[h.name]
-            check(current!=null && current.online && current.epoch==h.epoch && current.key==h.key) { "Refresh first" }
-            val result = current.request(body.put("id",UUID.randomUUID().toString())
-                .put("thread",thread).put("epoch",h.epoch))
-            val target = result.getJSONObject("data").optString("thread",thread)
-            fetch(current,target)
-            target
-        }
+        val current = all.value[h.name]
+        check(current!=null && current.online && current.epoch==h.epoch && current.key==h.key) { "Refresh first" }
+        val result = current.request(body.put("id",UUID.randomUUID().toString())
+            .put("thread",thread).put("epoch",h.epoch).put("snap",current.have(thread)))
+        val data = result.getJSONObject("data")
+        val target = data.optString("thread",thread)
+        val snap = data.optJSONObject("snap")
+        // It worked, whatever becomes of showing it. An older TJ doesn't send along what changed.
+        if (snap!=null) runCatching { accept(current,target,result.getString("epoch"),snap) }
+        else if (!current.live) refresh(h.name,target)
+        target
     }
 
     /** Refreshes [h] with [thread]'s history, for example a thread the host just started. */
-    suspend fun open(h: Host, thread: String) = withContext(Dispatchers.IO) {
-        lock(h.name).withLock { all.value[h.name]?.let { runCatching { fetch(it,thread) } } }
-    }
+    suspend fun open(h: Host, thread: String) { refresh(h.name,thread) }
 
     /** Runs a project panel request (diff, PRs, notes, terminal) on the computer. */
     suspend fun panel(h: Host, body: JSONObject): JSONObject = withContext(Dispatchers.IO) {

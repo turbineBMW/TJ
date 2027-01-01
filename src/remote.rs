@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result, ensure};
 use gpui_kit::*;
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     fs,
     io::Write,
     os::unix::{
@@ -15,6 +16,7 @@ use std::{
         net::UnixDatagram,
     },
     path::PathBuf,
+    rc::Rc,
 };
 
 fn location() -> PathBuf {
@@ -200,11 +202,12 @@ async fn reply(frame: &[u8], requests: &Sender) -> Result<Vec<u8>, Refusal> {
     let device = uuid::Uuid::from_bytes(*id).simple().to_string();
     let secret = directory().ok().and_then(|dir| secret(&dir, &device)).ok_or(Refusal::Device)?;
     let text = relay::open(&secret, Side::Request, id, sealed).ok_or(Refusal::Device)?;
-    let body = serde_json::from_slice(&text).map_err(|_| Refusal::Device)?;
+    let body: Value = serde_json::from_slice(&text).map_err(|_| Refusal::Device)?;
+    let compress = body["z"] == 1;
     let (tx, rx) = tokio::sync::oneshot::channel();
     requests.try_send(Event::Request(device, body, tx)).map_err(|_| Refusal::Unavailable)?;
     let value = rx.await.map_err(|_| Refusal::Unavailable)?;
-    Ok(relay::seal(&secret, Side::Reply, nonce, value.to_string().as_bytes()))
+    Ok(relay::seal(&secret, Side::Reply, nonce, &crate::mobile_sync::pack(&value, compress)))
 }
 pub type Reply = tokio::sync::oneshot::Sender<Value>;
 pub enum Event {
@@ -297,18 +300,26 @@ fn systemctl(args: &[&str]) -> bool {
     std::process::Command::new("systemctl").arg("--user").args(args).status().is_ok_and(|s| s.success())
 }
 
-/// Writes the user unit unless one is installed already (it may have been edited).
+/// The unit as TJ first installed it, without the limit on core dumps.
+fn first_unit(unit: &str) -> String {
+    let (before, after) = unit.split_once("# A core dump").expect("the unit limits core dumps");
+    format!("{before}{}", after.split_once("LimitCORE=0:infinity\n").expect("the unit limits core dumps").1)
+}
+
+/// Writes the user unit unless one is installed already that isn't TJ's own first one (it may
+/// have been edited).
 fn install_unit() -> Result<()> {
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| store::home_dir().join(".config"))
         .join("systemd/user");
     let path = dir.join("tj-host.service");
-    if path.exists() {
+    let unit = include_str!("../data/tj-host.service");
+    if fs::read_to_string(&path).map_or(path.exists(), |installed| installed != first_unit(unit)) {
         return Ok(());
     }
     fs::create_dir_all(&dir)?;
-    fs::write(&path, include_str!("../data/tj-host.service"))?;
+    fs::write(&path, unit)?;
     ensure!(systemctl(&["daemon-reload"]), "systemctl --user daemon-reload failed");
     Ok(())
 }
@@ -397,6 +408,9 @@ impl Host {
         .detach();
         cx.spawn(async move |cx| {
             let mut commands = Commands::default();
+            let mut held = Held::default();
+            // Waiting requests outlive a window, so they look up the latest.
+            let shown = Rc::new(Cell::new(window));
             loop {
                 let event = smol::future::race(async { rx.recv().await.ok() }, async {
                     let _ = closed.1.recv().await;
@@ -427,22 +441,38 @@ impl Host {
                         if body["op"] == "askpass" {
                             let allowed = directory().and_then(|dir| {
                                 ensure!(authorized(&dir, &key), "Device revoked");
-                                commands.validate(&body)
+                                commands.validate(&body)?;
+                                cx.update(|cx| workspace.read(cx).mobile_answer(&body, cx))
                             });
                             let epoch = commands.epoch.clone();
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let result = allowed.and_then(|()| crate::askpass::answer(&body));
-                                    let _ = reply.send(match result {
-                                        Ok(()) => json!({"epoch":epoch,"data":{}}),
-                                        Err(e) => json!({"error":e.to_string()}),
-                                    });
-                                })
-                                .detach();
+                            cx.spawn(async move |cx| {
+                                let answer = async move {
+                                    let notice = allowed?;
+                                    let passed = async move { crate::askpass::answer(&body) };
+                                    cx.background_executor().spawn(passed).await?;
+                                    cx.update(|cx| cx.show_system_notification(notice));
+                                    anyhow::Ok(())
+                                };
+                                let _ = reply.send(match answer.await {
+                                    Ok(()) => json!({"epoch":epoch,"data":{}}),
+                                    Err(e) => json!({"error":e.to_string()}),
+                                });
+                            })
+                            .detach();
                             continue;
                         }
                         if crate::mobile_github::handles(body["op"].as_str().unwrap_or_default()) {
                             github_request(&mut commands, &key, body, reply, window, &workspace, cx);
+                            continue;
+                        }
+                        let waits = body["wait"]
+                            .as_u64()
+                            .filter(|_| matches!(body["op"].as_str(), Some("snapshot" | "terminal")));
+                        if let Some(wait) = waits {
+                            let wait = Duration::from_millis(wait).min(LONGEST_WAIT);
+                            let replaced = held.replace(&key, &body);
+                            let epoch = commands.epoch.clone();
+                            hold(key, body, reply, epoch, wait, replaced, shown.clone(), workspace.clone(), cx);
                             continue;
                         }
                         let result = cx
@@ -453,7 +483,32 @@ impl Host {
                                     workspace.update(cx, |w, cx| w.mobile(&body, win, cx))
                                 })
                             })
-                            .and_then(|r| r);
+                            .and_then(|r| r)
+                            .map(|mut data| {
+                                if !body["snap"].is_object() {
+                                    return data;
+                                }
+                                // What the command changed, in the same round trip. In an update of
+                                // its own, since a thread's changes reach the workspace after the first.
+                                let mut look = body["snap"].clone();
+                                look["op"] = json!("snapshot");
+                                if let Some(thread) = data.get("thread") {
+                                    // A new thread, which the phone has nothing of yet.
+                                    look["thread"] = thread.clone();
+                                    look["have_detail"] = Value::Null;
+                                } else {
+                                    look["thread"] = body["thread"].clone();
+                                }
+                                let snap = cx.update(|cx| {
+                                    window
+                                        .update(cx, |_, win, cx| workspace.update(cx, |w, cx| w.mobile(&look, win, cx)))
+                                });
+                                // The command is done either way.
+                                if let Ok(Ok(snap)) = snap {
+                                    data["snap"] = snap;
+                                }
+                                data
+                            });
                         let _ = reply.send(match result {
                             Ok(data) => json!({"epoch":commands.epoch,"data":data}),
                             Err(e) => json!({"error":e.to_string()}),
@@ -505,6 +560,7 @@ impl Host {
                     }
                     h
                 });
+                shown.set(window);
                 while closed.1.try_recv().is_ok() {}
             }
         })
@@ -558,6 +614,92 @@ fn watch_alerts(workspace: &Entity<Workspace>, cx: &mut App) -> tokio::sync::wat
     })
     .detach();
     rx
+}
+
+/// The longest a phone may ask to be kept waiting. Well under the relay's limit.
+const LONGEST_WAIT: Duration = Duration::from_secs(25);
+/// Changes come in bursts, so a waiting phone is told about a few at once.
+const SETTLE: Duration = Duration::from_millis(80);
+
+/// The waiting requests, by phone and operation. A phone that has moved on can't take its old
+/// request back through the relay, so its next one ends it.
+#[derive(Default)]
+struct Held(std::collections::HashMap<String, smol::channel::Sender<()>>);
+impl Held {
+    /// Ends the phone's earlier request and gives what will end this one.
+    fn replace(&mut self, key: &str, b: &Value) -> smol::channel::Receiver<()> {
+        self.0.retain(|_, held| !held.is_closed());
+        let (held, replaced) = smol::channel::bounded(1);
+        self.0.insert(format!("{key} {}", b["op"]), held);
+        replaced
+    }
+}
+
+/// Answers a snapshot or terminal request once there is something new to say, when its time is
+/// up, or when the phone sends another.
+#[allow(clippy::too_many_arguments)]
+fn hold(
+    key: String,
+    body: Value,
+    reply: Reply,
+    epoch: String,
+    wait: Duration,
+    replaced: smol::channel::Receiver<()>,
+    window: Rc<Cell<AnyWindowHandle>>,
+    workspace: Entity<Workspace>,
+    cx: &mut AsyncApp,
+) {
+    let end = Instant::now() + wait;
+    cx.spawn(async move |cx| {
+        let (changed, changes) = smol::channel::bounded(1);
+        loop {
+            // Looking and watching happen in one go, so no change falls between them.
+            let (result, _watched) = cx.update(|cx| {
+                let result = window.get().update(cx, |_, win, cx| {
+                    // The phone may have been revoked while it waited.
+                    ensure!(authorized(&directory()?, &key), "Device revoked");
+                    workspace.update(cx, |w, cx| w.mobile(&body, win, cx))
+                });
+                let changed = changed.clone();
+                let tell = move || {
+                    let _ = changed.try_send(());
+                };
+                (result, Workspace::mobile_watch(&workspace, &body, tell, cx))
+            });
+            let now = Instant::now();
+            let over = now >= end || replaced.is_closed();
+            let answer = match result {
+                Ok(Ok(data)) if over || crate::mobile_sync::news(&body, &data) => json!({"epoch":epoch,"data":data}),
+                Ok(Ok(_)) => Value::Null,
+                Ok(Err(e)) => json!({"error":e.to_string()}),
+                // The desktop window is opening or closing. The next one is there in a moment.
+                Err(_) if now < end + Duration::from_secs(5) => {
+                    cx.background_executor().timer(Duration::from_millis(200)).await;
+                    continue;
+                }
+                Err(e) => json!({"error":e.to_string()}),
+            };
+            if !answer.is_null() {
+                let _ = reply.send(answer);
+                return;
+            }
+            let time = cx.background_executor().timer(end.saturating_duration_since(now));
+            let woken = smol::future::race(
+                async {
+                    let _ = changes.recv().await;
+                },
+                async {
+                    let _ = replaced.recv().await;
+                },
+            );
+            smol::future::race(woken, time).await;
+            if Instant::now() < end && !replaced.is_closed() {
+                cx.background_executor().timer(SETTLE).await;
+                let _ = changes.try_recv();
+            }
+        }
+    })
+    .detach();
 }
 
 struct Commands {
@@ -724,6 +866,11 @@ mod tests {
         // Nothing else runs this test binary, so only this process (and its /proc/self and
         // /proc/thread-self aliases) could match.
         assert!(!super::standalone_running(&std::env::current_exe().unwrap()));
+    }
+    #[test]
+    fn only_an_unedited_first_unit_is_replaced() {
+        let first = super::first_unit(include_str!("../data/tj-host.service"));
+        assert!(first.contains("UMask=0077\n\n[Install]") && !first.contains("Core"), "{first}");
     }
     #[test]
     fn revoked_and_older_keys_fail() {

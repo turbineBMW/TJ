@@ -144,7 +144,7 @@ pub fn focus_on_hyprland() {
     });
 }
 
-fn escape_markup(text: &str) -> String {
+pub fn escape_markup(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 

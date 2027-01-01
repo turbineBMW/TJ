@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::PathBuf,
     time::Duration,
@@ -15,6 +15,18 @@ use std::{
 
 /// Set for every agent TJ starts, to the thread it works in.
 pub const THREAD_ENV: &str = "TJ_THREAD";
+
+/// How long the plugin may take to accept an answer or to reply to it.
+const PATIENCE: Duration = Duration::from_secs(3);
+/// The longest line read from the plugin.
+const LONGEST: u64 = 1 << 20;
+
+/// The next line, or nothing when the other side closed or sent something too long.
+fn line(from: &mut impl BufRead) -> Option<String> {
+    let mut line = String::new();
+    from.take(LONGEST).read_line(&mut line).ok()?;
+    line.ends_with('\n').then_some(line)
+}
 
 fn socket() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("turbinebmw-askpass/answers.sock"))
@@ -27,7 +39,8 @@ pub fn watch(changed: impl Fn(Vec<Value>) -> bool + Send + 'static) {
     std::thread::spawn(move || {
         loop {
             if let Ok(stream) = UnixStream::connect(&path) {
-                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let mut stream = BufReader::new(stream);
+                while let Some(line) = line(&mut stream) {
                     if let Some(prompts) = prompts(&line, thread_of)
                         && !changed(prompts)
                     {
@@ -38,7 +51,7 @@ pub fn watch(changed: impl Fn(Vec<Value>) -> bool + Send + 'static) {
                     return;
                 }
             }
-            std::thread::sleep(Duration::from_secs(15));
+            std::thread::sleep(Duration::from_secs(3));
         }
     });
 }
@@ -52,8 +65,29 @@ fn prompts(line: &str, thread_of: impl Fn(u64) -> Option<String>) -> Option<Vec<
         let pid = prompt["pid"].as_u64().unwrap_or(0);
         prompt["thread"] = json!(thread_of(pid).unwrap_or_default());
         prompt.as_object_mut()?.remove("pid");
+        prompt["challenge"] = json!(challenge(prompt));
     }
     Some(list)
+}
+
+/// Stands for exactly this prompt as a phone shows it. An answer has to repeat it, so one meant
+/// for a prompt the user read can't reach another that has taken over its ID. The key is this
+/// process's own, so nobody can work it out ahead.
+fn challenge(prompt: &Value) -> String {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    crate::mobile_sync::tag(&json!([KEY.get_or_init(crate::store::new_id), prompt]))
+}
+
+/// Tells the user at the computer that a phone answered `prompt`.
+pub fn notice(prompt: &Value, ok: bool) -> gpui_kit::SystemNotification {
+    let text = |name: &str| prompt[name].as_str().unwrap_or_default();
+    let body = [text("title"), text("command")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+    gpui_kit::SystemNotification {
+        tag: format!("askpass-{}", text("id")).into(),
+        title: if ok { "Approved from your phone" } else { "Declined from your phone" }.into(),
+        body: crate::attention::escape_markup(&body).into(),
+        actions: Vec::new(),
+    }
 }
 
 /// The thread whose agent is `pid` or started it. sudo's own environment can't be read, but the
@@ -92,17 +126,18 @@ fn answer_on(mut stream: UnixStream, body: &Value) -> Result<()> {
         "value": body["value"].as_str().unwrap_or_default(),
         "keep": body["keep"].as_str().unwrap_or_default(),
     });
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.write_all(format!("{message}\n").as_bytes())?;
-    for line in BufReader::new(stream).lines() {
-        let line = line.context("The password dialog didn't reply")?;
+    stream.set_read_timeout(Some(PATIENCE))?;
+    stream.set_write_timeout(Some(PATIENCE))?;
+    stream.write_all(format!("{message}\n").as_bytes()).context("The password dialog didn't take the answer")?;
+    let mut stream = BufReader::new(stream);
+    while let Some(line) = line(&mut stream) {
         let reply: Value = serde_json::from_str(&line).unwrap_or_default();
         if let Some(answered) = reply["answered"].as_bool() {
             ensure!(answered, "That prompt is gone. It was answered on the computer, or it timed out.");
             return Ok(());
         }
     }
-    anyhow::bail!("The password dialog closed")
+    anyhow::bail!("The password dialog didn't reply. Check on the computer whether the answer arrived.")
 }
 
 #[cfg(test)]
@@ -112,10 +147,30 @@ mod tests {
     #[test]
     fn prompts_name_their_thread_instead_of_a_process() {
         let line = r#"{"requests":[{"id":"a","pid":7,"title":"sudo password"},{"id":"b","pid":8},{"pid":7}]}"#;
-        let list = prompts(line, |pid| (pid == 7).then(|| "t1".to_owned())).unwrap();
+        let mut list = prompts(line, |pid| (pid == 7).then(|| "t1".to_owned())).unwrap();
+        for prompt in &mut list {
+            assert!(prompt.as_object_mut().unwrap().remove("challenge").unwrap().is_string());
+        }
         assert_eq!(list, [json!({"id":"a","title":"sudo password","thread":"t1"}), json!({"id":"b","thread":""})]);
         assert!(prompts(r#"{"answered":true}"#, |_| None).is_none());
         assert!(prompts("nonsense", |_| None).is_none());
+    }
+
+    #[test]
+    fn a_challenge_stands_for_one_prompt_as_shown() {
+        let of = |text: &str| {
+            let line = json!({"requests":[{"id":"polkit-1","command":text}]}).to_string();
+            prompts(&line, |_| None).unwrap()[0]["challenge"].clone()
+        };
+        assert_eq!(of("ls"), of("ls"));
+        assert_ne!(of("ls"), of("rm"), "the same ID with another command is another prompt");
+    }
+
+    #[test]
+    fn a_line_without_an_end_is_dropped() {
+        assert_eq!(line(&mut &b"one\ntwo"[..]).as_deref(), Some("one\n"));
+        assert!(line(&mut &b"two"[..]).is_none());
+        assert!(line(&mut &vec![b'x'; LONGEST as usize + 1][..]).is_none());
     }
 
     #[test]

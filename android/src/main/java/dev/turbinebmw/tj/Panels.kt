@@ -109,7 +109,7 @@ fun request(p: Panel, op: String): JSONObject = JSONObject().put("op", op).put("
 // ---------------------------------------------------------------- Loading and writing
 
 /** A panel read: the latest reply (or the cached one while loading), its error, and ways to change it. */
-class Loaded(val data: JSONObject?, val error: String, val reload: () -> Unit, val set: (JSONObject) -> Unit)
+class Loaded(val data: JSONObject?, val error: String, val load: Load?, val reload: () -> Unit, val set: (JSONObject) -> Unit)
 
 /**
  * Reads [body] from [h] and again every [every] milliseconds while it returns more than zero.
@@ -121,15 +121,20 @@ internal fun MainActivity.rememberLoad(h: Host, body: JSONObject, every: (JSONOb
     var data by remember(key) { mutableStateOf(cache[key]) }
     var error by remember(key) { mutableStateOf("") }
     var revision by remember(key) { mutableIntStateOf(0) }
+    var load by remember(key) { mutableStateOf<Load?>(null) }
     val online = h.online
     val interval by rememberUpdatedState(every)
     LaunchedEffect(key, revision, online, h.epoch) {
         if (!online) return@LaunchedEffect
+        var again = false
         while (isActive) {
+            load = Load(android.os.SystemClock.elapsedRealtime(), again)
+            again = true
             val reply = try {
                 Hosts.panel(h, JSONObject(body.toString()))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = failure(e, false); break }
+            finally { load = null }
             data = reply
             cache[key] = reply
             error = ""
@@ -138,7 +143,7 @@ internal fun MainActivity.rememberLoad(h: Host, body: JSONObject, every: (JSONOb
             delay(wait)
         }
     }
-    return Loaded(data, error, { error = ""; revision++ }, { data = it; cache[key] = it })
+    return Loaded(data, error, load, { error = ""; revision++ }, { data = it; cache[key] = it })
 }
 
 /** Shows [load]'s data, or its spinner, error or offline state. A failed refresh of shown data says so briefly. */
@@ -173,7 +178,7 @@ internal fun MainActivity.write(h: Host, title: String, body: JSONObject, done: 
             host = h.name
             panels = emptyList()
             thread = target
-            kick.trySend(Unit)
+            wake()
         }
     }
 }
@@ -189,7 +194,7 @@ internal fun MainActivity.browse(url: String?) {
 internal fun MainActivity.openThread(id: String) {
     panels = emptyList()
     thread = id
-    kick.trySend(Unit)
+    wake()
 }
 
 /** A remembered choice, such as a tab or filter, per computer and project. */
