@@ -102,7 +102,10 @@ impl Workspace {
                 let detail = if id.is_empty() || self.state.thread(id).is_none() {
                     Value::Null
                 } else {
-                    self.ensure_thread(id, window, cx).context("Cannot open thread")?.read(cx).mobile_rows()
+                    self.ensure_thread(id, window, cx)
+                        .context("Cannot open thread")?
+                        .read(cx)
+                        .mobile_rows(b["cards"] == true)
                 };
                 // Where each stands in the sidebar: the sessions open there, and the pinned projects.
                 let open = self.open_sessions().iter().map(|(_, t)| t.id.clone()).collect::<Vec<_>>();
@@ -113,6 +116,7 @@ impl Workspace {
                         json!({"id":t.id,"title":t.title.as_deref().unwrap_or("New thread"),"agent":t.agent.label(),"archived":t.archived,
                             "open":open.iter().position(|id| *id == t.id),
                             "busy":live.is_some_and(|a|a.status!=crate::thread::Status::Idle),
+                            "background":live.is_some_and(|a|a.runs_in_background()),"unseen":t.unseen.is_some(),
                             "event":self.mobile_event(&t.id,cx)})
                     }).collect::<Vec<_>>();
                     json!({"id":p.id,"name":p.name,"pin":pins.iter().position(|id| *id == p.id),"threads":threads})

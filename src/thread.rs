@@ -4459,6 +4459,25 @@ impl ThreadView {
         }
     }
 
+    /// A tool card's extra words, its summary, and a running subagent's current step.
+    fn tool_header(&self, tool: &ToolRow) -> (Option<String>, String, Option<String>) {
+        let sub = tool.subagent.as_ref();
+        // A subagent's row says how far along it is.
+        let label = sub
+            .map(|sub| {
+                let tools = sub.tool_uses.map(|n| format!("{n} tool{}", if n == 1 { "" } else { "s" }));
+                let tokens = sub.tokens.map(|t| format!("{}k tokens", t / 1000));
+                [tools, tokens].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+            })
+            .filter(|label| !label.is_empty());
+        let summary = match sub.and_then(|s| s.agent_type.clone()) {
+            Some(agent_type) => format!("{agent_type} · {}", tool.summary),
+            None => tool_card::header_summary(&tool.name, &tool.input, &tool.summary, &self.project_dir()),
+        };
+        let now = sub.and_then(|s| s.now.clone()).filter(|_| tool.status == ToolStatus::Running);
+        (label, summary, now)
+    }
+
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_elicitation_inputs(ix, window, cx);
         self.ensure_feedback(ix, window, cx);
@@ -4533,24 +4552,7 @@ impl ThreadView {
             }
             Row::Tool(tool) => {
                 let sub = tool.subagent.as_ref();
-                // A subagent's row says how far along it is.
-                let label = sub
-                    .map(|sub| {
-                        let mut parts = Vec::new();
-                        if let Some(n) = sub.tool_uses {
-                            parts.push(format!("{n} tool{}", if n == 1 { "" } else { "s" }));
-                        }
-                        if let Some(t) = sub.tokens {
-                            parts.push(format!("{}k tokens", t / 1000));
-                        }
-                        parts.join(" · ")
-                    })
-                    .filter(|label| !label.is_empty());
-                let summary = match sub.and_then(|s| s.agent_type.clone()) {
-                    Some(agent_type) => format!("{agent_type} · {}", tool.summary),
-                    None => tool_card::header_summary(&tool.name, &tool.input, &tool.summary, &self.project_dir()),
-                };
-                let now = sub.and_then(|s| s.now.clone()).filter(|_| tool.status == ToolStatus::Running);
+                let (label, summary, now) = self.tool_header(tool);
                 let details = sub.filter(|_| tool.expanded).map(|sub| {
                     v_flex()
                         .gap_1()
@@ -6197,13 +6199,41 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn phones_get_cards_when_they_ask_for_them(cx: &mut TestAppContext) {
+        let (window, thread) = open(cx);
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        let ix = until_approval(&thread, fixture("2.1.331-approve.jsonl"), cx);
+        thread.update(cx, |t, cx| {
+            let plain = t.mobile_rows(false);
+            assert!(plain.get("request_card").is_none());
+            assert!(plain["rows"].as_array().unwrap().iter().all(|r| r.get("card").is_none()));
+            let data = t.mobile_rows(true);
+            assert!(!data["request_card"]["parts"].as_array().unwrap().is_empty(), "{data}");
+            assert_eq!(data["request_card"]["status"], serde_json::Value::Null);
+            let rows = data["rows"].as_array().unwrap();
+            assert!(rows.iter().all(|r| r["ix"] != ix), "the open request isn't a row as well");
+            assert!(rows.iter().any(|r| r["card"]["status"] == "running"), "{data}");
+            t.decide(ix, Decision::Approve, cx);
+            let reply = "Done.\n\n---\n\n## 80/20\n\n✅ Result: **Built**.\n🔀 Git: nothing.";
+            t.push_text_row(false, reply, cx);
+            let data = t.mobile_rows(true);
+            assert!(data["request_card"].is_null());
+            let rows = data["rows"].as_array().unwrap();
+            let asked = rows.iter().find(|r| r["ix"] == ix).unwrap();
+            assert_eq!(asked["asked"]["kind"], "approval");
+            let last = rows.last().unwrap();
+            assert_eq!((&last["text"], &last["summary"]["items"][1]["kind"]), (&"Done.".into(), &"Git".into()));
+        });
+    }
+
+    #[gpui_kit::test]
     fn mobile_decisions_are_bound_to_the_live_request(cx: &mut TestAppContext) {
         for fixture_name in ["2.1.331-approve.jsonl", "2.1.331-question.jsonl", "2.1.331-plan.jsonl"] {
             let (window, thread) = open(cx);
             let cx = &mut VisualTestContext::from_window(window, cx);
             let ix = until_approval(&thread, fixture(fixture_name), cx);
             thread.update(cx, |t, cx| {
-                let data = t.mobile_rows();
+                let data = t.mobile_rows(false);
                 let mut body = serde_json::json!({"choice":"approve","key":"wrong"});
                 assert!(t.mobile_action("answer", "", &body, cx).is_err());
                 body["key"] = data["pending"]["key"].clone();

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- From data/agents/opencode.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="25.6dp" android:height="32dp" android:viewportWidth="32" android:viewportHeight="40">
+    <group android:translateX="-0" android:translateY="-0">
+        <path android:fillColor="#000000" android:pathData="M24 32H8V16H24V32Z" android:fillAlpha="0.3"/>
+        <path android:fillColor="#000000" android:pathData="M24 8H8V32H24V8ZM32 40H0V0H32V40Z"/>
+    </group>
+</vector>

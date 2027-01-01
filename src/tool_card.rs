@@ -17,6 +17,8 @@ use serde_json::Value;
 use crate::highlight::{Highlighted, Palette};
 use crate::working::ActivityDot;
 
+pub mod phone;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ToolStatus {
     Running,

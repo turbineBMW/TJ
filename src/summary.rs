@@ -44,7 +44,7 @@ pub enum Kind {
 impl Kind {
     const LABELLED: [Kind; 5] = [Kind::Result, Kind::Next, Kind::Decide, Kind::WatchOut, Kind::Git];
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Kind::Result => "Result",
             Kind::Next => "Next",
@@ -182,7 +182,6 @@ impl SummaryCard {
         self.at = Some(at);
     }
 
-    #[cfg(test)]
     pub fn at(&self) -> Option<i64> {
         self.at
     }
