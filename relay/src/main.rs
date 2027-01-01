@@ -3,13 +3,16 @@
 //!
 //! Requests and replies are sealed between the phone and the computer, so this only sees which
 //! computer they are for. In the clear it learns which threads want the user, and why: an
-//! opaque thread ID and a kind such as "approval". It keeps that in memory and writes nothing.
+//! opaque thread ID and a kind such as "approval". It keeps that in memory. It writes nothing,
+//! unless it may wake phones through Google: see [push].
 //!
 //! The reverse proxy in front checks client certificates and passes the subject on in
 //! `X-Client-Subject`. A computer's name is its certificate's name, so none can pose as another.
 //! Nothing but that proxy may reach this port.
+mod push;
+
 use axum::{
-    Router,
+    Json, Router,
     body::Bytes,
     extract::{
         DefaultBodyLimit, Path, Query, State,
@@ -25,7 +28,7 @@ use axum::{
 };
 use futures_util::{SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     convert::Infallible,
@@ -77,6 +80,7 @@ struct Relay {
     computers: Mutex<HashMap<String, Computer>>,
     /// Goes up whenever what phones are told may have changed.
     version: watch::Sender<u64>,
+    push: Option<Arc<push::Pusher>>,
 }
 
 type Shared = Arc<Relay>;
@@ -97,9 +101,10 @@ fn valid(name: &str) -> bool {
 }
 
 impl Relay {
-    fn new() -> Shared {
-        let relay =
-            Arc::new(Self { started: Instant::now(), computers: Default::default(), version: watch::channel(0).0 });
+    fn new(push: Option<push::Pusher>) -> Shared {
+        let version = watch::channel(0).0;
+        let push = push.map(Arc::new);
+        let relay = Arc::new(Self { started: Instant::now(), computers: Default::default(), version, push });
         relay.announce_after_grace();
         relay
     }
@@ -116,15 +121,24 @@ impl Relay {
         });
     }
 
-    /// What phones are told about a computer; nothing while it may just be reconnecting.
-    fn state(&self, name: &str) -> Option<String> {
+    /// A computer's alerts, or `Some(None)` when it's offline; nothing while it may just be
+    /// reconnecting.
+    fn look(&self, name: &str) -> Option<Option<Vec<Alert>>> {
         let computers = self.computers.lock().unwrap();
         let computer = computers.get(name);
         if let Some(c) = computer.filter(|c| c.link.is_some()) {
-            return Some(json!({"computer":name,"online":true,"alerts":c.alerts}).to_string());
+            return Some(Some(c.alerts.clone()));
         }
         let lost = computer.and_then(|c| c.lost).unwrap_or(self.started);
-        (lost.elapsed() >= GRACE).then(|| json!({"computer":name,"online":false}).to_string())
+        (lost.elapsed() >= GRACE).then_some(None)
+    }
+
+    /// What phones are told about a computer.
+    fn state(&self, name: &str) -> Option<Value> {
+        Some(match self.look(name)? {
+            Some(alerts) => json!({"computer":name,"online":true,"alerts":alerts}),
+            None => json!({"computer":name,"online":false}),
+        })
     }
 
     fn join(&self, name: &str) -> (u64, mpsc::Receiver<Request>) {
@@ -259,6 +273,23 @@ struct Watch {
     computers: String,
 }
 
+impl Watch {
+    fn names(&self) -> Vec<String> {
+        self.computers.split(',').filter(|n| valid(n)).take(32).map(str::to_owned).collect()
+    }
+}
+
+/// How a phone's computers are now, for one that was woken by a push. Leaves out a computer that
+/// may just be reconnecting.
+async fn state(
+    State(relay): State<Shared>,
+    Query(watch): Query<Watch>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Value>>, StatusCode> {
+    device(&headers)?;
+    Ok(Json(watch.names().iter().filter_map(|n| relay.state(n)).collect()))
+}
+
 /// A phone's stream of what its computers want from the user: each one's state now, then again
 /// whenever it changes.
 async fn alerts(
@@ -267,7 +298,7 @@ async fn alerts(
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     device(&headers)?;
-    let names = watch.computers.split(',').filter(|n| valid(n)).take(32).map(str::to_owned).collect::<Vec<_>>();
+    let names = watch.names();
     let version = relay.version.subscribe();
     let sent = vec![None; names.len()];
     let stream = futures_util::stream::unfold(
@@ -276,7 +307,7 @@ async fn alerts(
             loop {
                 version.borrow_and_update();
                 let fresh = names.iter().zip(&mut sent).find_map(|(name, sent)| {
-                    let state = relay.state(name)?;
+                    let state = relay.state(name)?.to_string();
                     (sent.as_ref() != Some(&state)).then(|| sent.insert(state).clone())
                 });
                 if let Some(state) = fresh {
@@ -293,6 +324,8 @@ fn app(relay: Shared) -> Router {
     Router::new()
         .route("/v1/connect", get(connect))
         .route("/v1/alerts", get(alerts))
+        .route("/v1/state", get(state))
+        .route("/v1/push", get(push::config).put(push::register))
         .route("/{computer}", post(request))
         .layer(DefaultBodyLimit::max(MAX_REQUEST))
         .with_state(relay)
@@ -306,11 +339,14 @@ async fn main() {
         .await
         .expect("bind TJ_RELAY_LISTEN")
         .tap_io(|tcp| drop(tcp.set_nodelay(true)));
-    println!("listening on {address}");
+    let push = std::env::var_os("TJ_RELAY_PUSH").map(|dir| push::Pusher::open(dir.as_ref()).expect("TJ_RELAY_PUSH"));
+    println!("listening on {address}{}", if push.is_some() { ", with push" } else { "" });
+    let relay = Relay::new(push);
+    tokio::spawn(push::run(relay.clone()));
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
     // Nothing is worth draining: computers and phones reconnect by themselves.
     tokio::select! {
-        served = axum::serve(listener, app(Relay::new())) => served.expect("serve"),
+        served = axum::serve(listener, app(relay)) => served.expect("serve"),
         _ = stop.recv() => {}
     }
 }
@@ -338,28 +374,28 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_short_drop_is_not_reported() {
-        let relay = Relay::new();
+        let relay = Relay::new(None);
         assert_eq!(relay.state("a"), None, "unknown just after a restart");
         let (first, _rx) = relay.join("a");
         relay.set_alerts("a", first, vec![alert("1")]);
-        let online = relay.state("a").unwrap();
+        let online = relay.state("a").unwrap().to_string();
         assert!(online.contains("approval"));
         relay.leave("a", first);
         assert_eq!(relay.state("a"), None);
         tokio::time::advance(GRACE).await;
-        assert!(relay.state("a").unwrap().contains("false"));
-        assert!(relay.state("never-seen").unwrap().contains("false"));
+        assert!(relay.state("a").unwrap().to_string().contains("false"));
+        assert!(relay.state("never-seen").unwrap().to_string().contains("false"));
     }
 
     #[tokio::test]
     async fn a_replaced_connection_cannot_take_the_new_one_down() {
-        let relay = Relay::new();
+        let relay = Relay::new(None);
         let (old, mut old_requests) = relay.join("a");
         let (new, _rx) = relay.join("a");
         assert!(old_requests.recv().await.is_none(), "the old connection is told to stop");
         relay.set_alerts("a", new, vec![alert("new")]);
         relay.set_alerts("a", old, vec![]);
         relay.leave("a", old);
-        assert!(relay.state("a").unwrap().contains("new"));
+        assert!(relay.state("a").unwrap().to_string().contains("new"));
     }
 }

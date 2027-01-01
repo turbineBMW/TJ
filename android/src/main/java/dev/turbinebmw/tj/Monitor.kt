@@ -84,7 +84,7 @@ object Alerts {
 }
 
 /**
- * Live monitoring: holds one stream from each relay, which says at once when a thread wants the
+ * Live monitoring, for relays without [Push]: holds one stream from each, which says at once when a thread wants the
  * user or a computer goes offline. Nothing is sent while nothing happens, apart from a
  * heartbeat every two minutes.
  */
@@ -92,6 +92,7 @@ class Monitor : Service() {
     private val scope = CoroutineScope(SupervisorJob()+Dispatchers.IO)
     /** Goes up when the network changes, which leaves the old connections dead. */
     private val network = MutableStateFlow(0)
+    private var rest: Job? = null
     private val awake by lazy {
         getSystemService(android.os.PowerManager::class.java).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK,"tj:alert")
     }
@@ -105,16 +106,8 @@ class Monitor : Service() {
         Hosts.monitoring.value=true
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(callback)
         scope.launch {
-            Hosts.watch.drop(1).collect { w ->
-                if (w.live) getSystemService(NotificationManager::class.java).notify(1,notice()) else stopSelf()
-            }
-        }
-        scope.launch {
             // Start again when the computers to follow change, or the network does.
-            val names = combine(Hosts.all.map { it.keys.toSet() }.distinctUntilChanged(),Hosts.watch) { names,w ->
-                if (w.live) names.filter { w.computer(it) }.toSet() else emptySet()
-            }
-            combine(names.distinctUntilChanged(),network) { names,_ -> names }.collectLatest { names ->
+            combine(Push.live.filterNotNull(),network) { names,_ -> names }.collectLatest { names ->
                 coroutineScope {
                     for ((relay,mine) in names.groupBy { it.substringBefore('/') }) launch { follow(relay,mine) }
                 }
@@ -166,7 +159,16 @@ class Monitor : Service() {
 
     override fun onStartCommand(intent: Intent?,flags: Int,startId: Int): Int {
         // Android may refuse when it restarts the service itself. The app starts it again when opened.
-        return try { startForeground(1,notice()); START_STICKY }
+        return try {
+            startForeground(1,notice())
+            // Only now, since a service may not stop before it has shown its notification.
+            if (rest==null) rest=scope.launch {
+                combine(Hosts.watch,Push.live) { _,live -> live }.collect {
+                    if (it==null || it.isNotEmpty()) getSystemService(NotificationManager::class.java).notify(1,notice()) else stopSelf()
+                }
+            }
+            START_STICKY
+        }
         catch (e: IllegalStateException) { stopSelf(); START_NOT_STICKY }
     }
     override fun onDestroy() {
@@ -181,7 +183,7 @@ class Monitor : Service() {
 class CheckHosts(c: Context,p: WorkerParameters): Worker(c,p) {
     override fun doWork(): Result {
         Hosts.init(applicationContext)
-        runBlocking { Hosts.poll(periodic=true) }
+        runBlocking { Hosts.poll(periodic=true); withTimeoutOrNull(30000) { Push.sync() } }
         Hosts.flush()
         return Result.success()
     }

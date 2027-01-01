@@ -225,7 +225,7 @@ private object Vault {
 object Hosts {
     val all = MutableStateFlow<Map<String, Host>>(emptyMap())
     val monitoring = MutableStateFlow(false)
-    /** Which threads to be told about. [Monitor] runs while it asks for any. */
+    /** Which threads to be told about, through [Push] or [Monitor]. */
     val watch = MutableStateFlow(Watch())
     /** The computer the app opens on, or empty to start with all of them. */
     val home = MutableStateFlow("")
@@ -262,6 +262,7 @@ object Hosts {
         seen.value = prefs.getStringSet("seen", emptySet()).orEmpty()
         home.value = prefs.getString("home", "").orEmpty()
         watch.value = Watch(prefs.getBoolean("everything", false), prefs.getStringSet("bells", emptySet()).orEmpty())
+        Push.init(context)
     }
 
     @Synchronized fun setWatch(change: (Watch) -> Watch) {
@@ -402,12 +403,12 @@ object Hosts {
 
     /**
      * Applies what the relay says about a computer: shows its alerts, and reports it offline or
-     * back. Asks the computer itself only about a thread this phone hasn't seen.
+     * back. Asks the computer itself only about a thread this phone hasn't seen. False if that failed.
      */
-    suspend fun reported(name: String, online: Boolean, alerts: List<JSONObject>) {
+    suspend fun reported(name: String, online: Boolean, alerts: List<JSONObject>): Boolean {
         if (!online) {
             commit(name) { h -> if (h.outage) h else h.copy(status="Offline",failures=h.failures+1,outage=true) }
-            return
+            return true
         }
         var known = false
         commit(name) { h ->
@@ -417,7 +418,7 @@ object Hosts {
             known = threadsKnown && promptsKnown && h.online && !h.outage
             next
         }
-        if (!known) poll(names=listOf(name))
+        return known || refresh(name,"")
     }
 
     /** Whether anything on [hosts] is running or waiting, so polls should come quickly. */

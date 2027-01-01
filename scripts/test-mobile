@@ -6,14 +6,16 @@ TJ connects over TLS with a client certificate, to a small proxy here that stand
 Set TJ_TEST_ANDROID=1 as well as TJ_TEST_CADDY=1 to run the Android app's networking against them.
 Set TJ_TEST_CADDY=1 to use the real Caddy, in Docker, with the configuration in relay/Caddyfile.
 """
-import asyncio, http.client, json, os, socket, ssl, subprocess, tempfile, threading, time, uuid, zlib
+import asyncio, http.client, http.server, json, os, socket, ssl, subprocess, tempfile, threading, time, uuid, zlib
 import hashlib, hmac
 from pathlib import Path
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 binary = Path(os.environ.get("TJ_TEST_BINARY","target/debug/tj")).resolve()
 relay_binary = Path(os.environ.get("TJ_TEST_RELAY","relay/target/debug/tj-relay")).resolve()
-RELAY, TLS = 48739, 48740
+RELAY, TLS, GOOGLE = 48739, 48740, 48741
 # A name, since Caddy matches it against the TLS server name. It always resolves to this computer.
 NAME = "tj.localhost"
 
@@ -107,6 +109,58 @@ class Watcher:
             time.sleep(.1)
         raise AssertionError((what,self.seen))
 
+class Google:
+    """Stands in for Google's push service. Holds what was pushed, as (token, news)."""
+    def __init__(self,root):
+        self.pushed=[]
+        folder=Path(root,"push")
+        folder.mkdir()
+        key=rsa.generate_private_key(65537,2048).private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption())
+        Path(folder,"service-account.json").write_text(json.dumps({"client_email":"relay@test","private_key":key.decode(),"token_uri":f"http://127.0.0.1:{GOOGLE}/token"}))
+        Path(folder,"google-services.json").write_text(json.dumps({"project_info":{"project_id":"test","project_number":"7"},"client":[
+            {"client_info":{"mobilesdk_app_id":"app","android_client_info":{"package_name":"dev.turbinebmw.tj"}},"api_key":[{"current_key":"key"}]}]}))
+        google=self
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body=self.rfile.read(int(self.headers["Content-Length"]))
+                status,reply=200,{}
+                if self.path=="/token":
+                    reply={"access_token":"access","expires_in":3600}
+                else:
+                    assert self.path=="/v1/projects/test/messages:send" and self.headers["Authorization"]=="Bearer access"
+                    message=json.loads(body)["message"]
+                    # Google must learn nothing but that there is news.
+                    assert set(message)=={"token","data","android"} and set(message["data"])=={"news"},message
+                    google.pushed.append((message["token"],message["data"]["news"]))
+                    if message["token"]=="gone":
+                        status,reply=404,{"error":{"details":[{"errorCode":"UNREGISTERED"}]}}
+                data=json.dumps(reply).encode()
+                self.send_response(status)
+                self.send_header("Content-Length",str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            def log_message(self,*args):
+                pass
+        server=http.server.ThreadingHTTPServer(("127.0.0.1",GOOGLE),Handler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+    def expect(self,*pushes):
+        for _ in range(50):
+            if sorted(self.pushed)==sorted(pushes):
+                break
+            time.sleep(.1)
+        # Nothing more may follow.
+        time.sleep(.3)
+        assert sorted(self.pushed)==sorted(pushes),(self.pushed,pushes)
+        self.pushed.clear()
+
+def ask(method,path,body=None):
+    """What a phone asks the relay itself."""
+    c=http.client.HTTPConnection("127.0.0.1",RELAY,timeout=8)
+    c.request(method,path,body and json.dumps(body),{"X-Client-Subject":"CN=phone","Content-Type":"application/json"})
+    r=c.getresponse()
+    data=r.read()
+    return r.status,json.loads(data) if r.status==200 else None
+
 class Askpass:
     """Stands in for the askpass shell plugin: one client at a time per thread, one JSON per line."""
     def __init__(self,root):
@@ -173,7 +227,9 @@ for line in sys.stdin:
     def cli(*args):
         return subprocess.check_output([binary, *args], env=env, text=True)
     certificates(root)
-    relay = subprocess.Popen([relay_binary],env=dict(os.environ,TJ_RELAY_LISTEN=f"127.0.0.1:{RELAY}"))
+    google = Google(root)
+    relay = subprocess.Popen([relay_binary],env=dict(os.environ,TJ_RELAY_LISTEN=f"127.0.0.1:{RELAY}",
+        TJ_RELAY_PUSH=root+"/push",TJ_RELAY_FCM=f"http://127.0.0.1:{GOOGLE}"))
     stop_proxy = proxy(root)
     bad=subprocess.run([binary,"relay",f"{NAME}:{TLS}",root+"/laptop.pem"],env=env,capture_output=True,text=True)
     assert bad.returncode==1 and "private key" in bad.stderr, bad
@@ -228,9 +284,17 @@ for line in sys.stdin:
         epoch = call()["epoch"]
         watcher=Watcher()
         watcher.expect("online",lambda s: s["online"] and s["alerts"]==[])
+        assert ask("GET","/v1/push")==(200,{"project_id":"test","sender_id":"7","app_id":"app","api_key":"key"})
+        for token in ["phone","gone"]:
+            assert ask("PUT","/v1/push",{"token":token,"computers":{"laptop":None}})[0]==204
+        # It follows one thread, but this prompt could hold up any of them.
+        assert ask("PUT","/v1/push",{"token":"bell","computers":{"laptop":["elsewhere"]}})[0]==204
+        google.expect()
         # A password prompt: announced without its text, shown in the snapshot, answered once.
         askpass.show({"id":"p1","kind":"password","title":"sudo password","command":"pacman -Syu","pid":1})
         watcher.expect("prompt",lambda s: s["alerts"]==[{"thread":"","kind":"askpass","key":"p1"}])
+        google.expect(("phone","1"),("gone","1"),("bell","1"))
+        assert ask("GET","/v1/state?computers=laptop,unknown")[1][0]["alerts"][0]["key"]=="p1"
         assert call()["data"]["askpass"][0]["command"]=="pacman -Syu"
         shown=call()["data"]["askpass"][0]["challenge"]
         # An older app doesn't say which prompt it showed.
@@ -249,6 +313,10 @@ for line in sys.stdin:
         assert "already" in call("askpass",**once)["error"]
         assert "gone" in call("askpass",**dict(once,id=str(uuid.uuid4())))["error"]
         watcher.expect("answered prompt",lambda s: s["alerts"]==[])
+        # Google said one is gone, so it isn't tried again.
+        google.expect(("phone","0"),("bell","0"))
+        assert ask("PUT","/v1/push",{"token":"bell","computers":{}})[0]==204
+        assert [p["token"] for p in json.loads(Path(root,"push/phones.json").read_text())]==["phone"]
         assert call()["data"]["askpass"]==[]
         # A request that may wait is answered when something happens, not before.
         def held(**fields):
@@ -390,7 +458,7 @@ for line in sys.stdin:
             time.sleep(.1)
         else:
             raise AssertionError("Still connected without a relay")
-        print("Client certificate, pairing, sealing and alerts through the relay passed")
+        print("Client certificate, pairing, sealing, alerts and push through the relay passed")
         print("Headless question and answer, diff, notes, other repos, GitHub errors, PTY, duplicate command and revocation checks passed")
     finally:
         host.terminate()
