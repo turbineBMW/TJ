@@ -3,10 +3,14 @@ package dev.turbinebmw.tj
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
+import android.os.SystemClock
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
 
 object Alerts {
     fun init(c: Context) {
@@ -22,7 +26,7 @@ object Alerts {
         val intent = Intent(c,MainActivity::class.java).setData(Uri.Builder().scheme("tj")
             .authority("open").appendPath(host).appendPath(thread).build())
         val open = PendingIntent.getActivity(c,0,intent,PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Builder(c,channel).setContentTitle(title).setContentText(host.substringBefore('.'))
+        return Notification.Builder(c,channel).setContentTitle(title).setContentText(shortName(host))
             .setSmallIcon(R.drawable.ic_stat_tj).setContentIntent(open)
             .setVisibility(Notification.VISIBILITY_SECRET).setAutoCancel(channel!="monitor")
             .setOngoing(channel=="monitor").build()
@@ -38,7 +42,8 @@ object Alerts {
         val manager = c.getSystemService(NotificationManager::class.java)
         if (!manager.areNotificationsEnabled()) return
         if (old.outage!=h.outage) manager.notify(h.name,2,
-            build(c,"hosts",if (h.outage) h.status else "Reconnected",h.name))
+            build(c,"hosts",
+            if (!h.outage) "Reconnected" else if (h.waits) "Went offline while waiting for you" else h.status,h.name))
         val previous = old.threads.associateBy { it.getString("id") }
         val current = h.threads.associateBy { it.getString("id") }
         for (id in previous.keys + current.keys) {
@@ -61,23 +66,77 @@ object Alerts {
     }
 }
 
+/**
+ * Live monitoring: holds one stream from each relay, which says at once when a thread wants the
+ * user or a computer goes offline. Nothing is sent while nothing happens, apart from a
+ * heartbeat every two minutes.
+ */
 class Monitor : Service() {
     private val scope = CoroutineScope(SupervisorJob()+Dispatchers.IO)
+    /** Goes up when the network changes, which leaves the old connections dead. */
+    private val network = MutableStateFlow(0)
+    private val awake by lazy {
+        getSystemService(android.os.PowerManager::class.java).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK,"tj:alert")
+    }
+    private val callback = object: ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(n: Network) { network.update { it+1 } }
+    }
+
     override fun onCreate() {
         super.onCreate()
         Hosts.init(this)
         startForeground(1,Alerts.build(this,"monitor","Watching your TJ computers"))
         Hosts.monitoring.value=true
+        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(callback)
         scope.launch {
-            while (isActive) {
-                // While the app is open it polls by itself; polling here as well only doubles the traffic.
-                if (!Hosts.foreground) Hosts.poll()
-                delay(monitorDelay(Hosts.lively()))
+            // Start again when computers are paired or forgotten, or the network changes.
+            combine(Hosts.all.map { it.keys.toSet() }.distinctUntilChanged(),network) { names,_ -> names }.collectLatest { names ->
+                coroutineScope {
+                    for ((relay,mine) in names.groupBy { it.substringBefore('/') }) launch { follow(relay,mine) }
+                }
             }
         }
     }
+
+    private suspend fun follow(relay: String,names: List<String>) {
+        var failures=0
+        while (true) {
+            val began=SystemClock.elapsedRealtime()
+            try { listen(relay,names) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { currentCoroutineContext().ensureActive() }
+            failures = if (SystemClock.elapsedRealtime()-began>60000) 0 else failures+1
+            delay(retryDelay(failures))
+        }
+    }
+
+    private suspend fun listen(relay: String,names: List<String>) = coroutineScope {
+        val conn=Certificate.open("https://$relay/v1/alerts?computers="+names.joinToString(",") { shortName(it) })
+        // A blocked read only ends when its connection does.
+        val closer=launch(start=CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { conn.disconnect() } }
+        try {
+            conn.connectTimeout=15000
+            conn.readTimeout=180000
+            conn.setRequestProperty("Accept","text/event-stream")
+            runInterruptible { check(conn.responseCode==200) { "HTTP ${conn.responseCode}" } }
+            conn.inputStream.bufferedReader().use { lines ->
+                while (true) {
+                    val line=lines.readLine() ?: break
+                    if (!line.startsWith("data:")) continue
+                    // The phone may go back to sleep as soon as the packet is read.
+                    awake.acquire(30000)
+                    try {
+                        val state=org.json.JSONObject(line.substring(5))
+                        Hosts.reported(relay+"/"+state.getString("computer"),state.getBoolean("online"),state.items("alerts"))
+                    } finally { if (awake.isHeld) awake.release() }
+                }
+            }
+        } finally { closer.cancel() }
+    }
+
     override fun onStartCommand(intent: Intent?,flags: Int,startId: Int) = START_NOT_STICKY
     override fun onDestroy() {
+        getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback)
         scope.cancel()
         Hosts.monitoring.value=false
         super.onDestroy()

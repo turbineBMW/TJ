@@ -1,0 +1,20 @@
+[package]
+name = "tj-relay"
+version = "0.1.0"
+edition = "2024"
+
+# Its own workspace, so the Mac mini builds it without TJ's dependencies.
+[workspace]
+
+[dependencies]
+axum = { version = "0.8.9", features = ["ws"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[profile.release]
+strip = true

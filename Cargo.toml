@@ -6,10 +6,16 @@ edition = "2024"
 [dependencies]
 alacritty_terminal = "0.26"
 anyhow = "1.0.105"
-axum = "0.8.9"
-tokio = { version = "1", features = ["rt","net","sync","time"] }
-sha2 = "0.10"
+tokio = { version = "1", features = ["macros","rt","net","sync","time"] }
 base64 = "0.22"
+sha2 = "0.10"
+# The connection to the relay, and the encryption between TJ and a phone. ring and rustls are
+# already built for gpui's HTTP client.
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 # Already built for gpui; TJ uses it for local dates in the thread and usage histories.
 chrono = { version = "0.4", features = ["serde"] }
 gpui-kit = { version = "0.11.0", features = ["tree-sitter-languages"] }

@@ -1,0 +1,8 @@
+# The part of a Caddyfile that puts the relay behind client certificates. `devices_only` is the
+# snippet that requires them. Caddy replaces any X-Client-Subject a device sends itself.
+tj.example.com {
+	import devices_only
+	reverse_proxy tj-relay:8080 {
+		header_up X-Client-Subject {tls_client_subject}
+	}
+}

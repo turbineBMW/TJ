@@ -2,7 +2,7 @@
 
 ## Agreed implementation plan
 
-1. Run one independent user service per Linux computer. Use GPUI's headless platform to keep the existing workspace, agents, transcripts and approval logic alive across desktop window closes. Reattach the same workspace on desktop launch. Expose an opt-in, loopback-only versioned JSON API through Tailscale Serve. Pair each phone independently and support local revocation.
+1. Run one independent user service per Linux computer. Use GPUI's headless platform to keep the existing workspace, agents, transcripts and approval logic alive across desktop window closes. Reattach the same workspace on desktop launch. Expose an opt-in, versioned JSON API through the user's own [relay](relay/README.md), sealed between phone and computer. Pair each phone independently and support local revocation.
 2. Ship an Android 12+ APK from this repository using Kotlin, Compose, wallpaper colors and system light/dark mode. Combine attention across computers, keep actions scoped to their computer, browse and add projects, create and resume threads, send and stop turns, review and answer requests. Require a biometric or device credential for sensitive commands. Keep notifications private and open the request for review.
 3. Refresh snapshots during use and user-started live monitoring. Check periodically when idle. Show last contact, debounce outages, notify on recovery and reconcile pending requests. Keep recent history encrypted, label stale data and never queue offline writes. No external push service.
 4. Follow the core release with diffs, line review, Git and PR workflows, then interactive terminals, then the remaining TJ features including attachments, agent controls, history, notes, council, handoff, usage, account and settings management. Keep the protocol usable by a future Swift client.
@@ -10,7 +10,7 @@
 
 ## Try the personal build
 
-The personal APK requires Android 12 or newer. Install `android/build/outputs/apk/personal/TJ-personal.apk` on the phone. Allow notifications and connect Tailscale. The personal build uses release settings and this computer's Android debug signing key. Keep that key for in-place updates. Do not distribute this build as a production release.
+The personal APK requires Android 12 or newer. Install `android/build/outputs/apk/personal/TJ-personal.apk` on the phone. Allow notifications, and install the phone's client certificate for the relay. The personal build uses release settings and this computer's Android debug signing key. Keep that key for in-place updates. Do not distribute this build as a production release.
 
 ### Set up each computer
 
@@ -54,41 +54,37 @@ systemctl --user reenable tj-host.service
 
 Plain `tj` requests a window from the host, forwarding the Wayland display name. Other desktop command-line options start a separate instance, so avoid those while hosting. Close the window or run `tj detach` to return to headless operation. Quitting or restarting the service stops agents and shells.
 
-Check existing Serve routes and choose a free HTTPS port. The example uses 8443. Only expose this route through [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve). Keep Funnel disabled for it. Restrict access to your own devices in the tailnet policy.
+TJ has no listening port. It dials out to a [relay](relay/README.md) on a computer that is always on, and phones reach it there, so it works from any network. Set the relay up once, then give each computer its address and a PEM file holding that computer's client certificate and unencrypted private key. TJ keeps its own copy in `~/.config/tj/relay.toml`, readable only by you.
 
 ```bash
-tailscale serve status
+tj relay tj.example.com laptop.pem
 ```
 
-```bash
-tailscale serve --bg --https=8443 http://127.0.0.1:48732
-```
+A running host connects at once. **Settings → General → Pair phone** shows the connection, or why there isn't one. `tj relay off` removes it.
 
 ### Pair a phone
 
-1. In desktop TJ open **Settings → General → Pair Android phone → Start pairing**. Check the address matches. This shows a six-digit code and a QR code for 30 seconds.
-2. On Android, open **Pair a computer** and tap **Scan QR code**, or scan it with the phone's camera app. Google Play services provides the scanner, so TJ doesn't ask for camera access. Confirm using biometrics or the phone's PIN. A code scanned with the camera app only fills in the form; check the address and tap **Pair**.
-3. To pair without the QR code, enter the full Serve hostname with its port, such as `laptop.example.ts.net:8443`, and the six digits. The leading `https://` is optional. A short MagicDNS name alone won't match the HTTPS certificate. Each code works once and locks after five incorrect attempts. **New code** invalidates the previous code and its QR code.
+1. Install the phone's client certificate in Android's settings (a `.p12` file, as a **VPN & app user certificate**).
+2. In desktop TJ open **Settings → General → Pair phone → Start pairing**. It shows a QR code for 60 seconds.
+3. On Android, open **Pair a computer** and tap **Scan QR code**, or scan it with the phone's camera app. Google Play services provides the scanner, so TJ doesn't ask for camera access. Confirm using biometrics or the phone's PIN. The first time, Android asks which certificate to use. A code scanned with the camera app only fills in the form; check the address and tap **Pair**.
 
-The CLI can also start a 30-second pairing window on the running host. It prints the QR code in the terminal when Tailscale Serve points at TJ.
+The CLI can also start pairing on the running host. It prints the QR code and the same link as text, which you can paste on the phone instead.
 
 ```bash
 ~/.local/bin/tj pair
 ```
 
-A successful pairing creates a separate credential on the phone. The host stores its SHA-256 digest in `~/.local/state/tj/remote/`. Keep the device ID shown on desktop after pairing. Treat the code as private because a paired client can control the host account, including its shell. Device PIN checks happen in the app. Forgetting the computer clears the local cache. Revoke lost credentials on the computer, replacing DEVICE_ID below.
+Each code works once, and **New code** invalidates the previous one. It holds a secret that goes straight from the screen to the phone, so the relay can't take part in the pairing. There is no short code to type, because the relay could guess one.
+
+A successful pairing creates a separate credential on the phone. The host stores its secret in `~/.local/state/tj/remote/`, readable only by you. Phones paired before the relay have to pair again. Keep the device ID shown on desktop after pairing. Treat the code as private because a paired client can control the host account, including its shell. Device PIN checks happen in the app. Forgetting the computer clears the local cache. Revoke lost credentials on the computer, replacing DEVICE_ID below.
 
 ```bash
 ~/.local/bin/tj revoke DEVICE_ID
 ```
 
-If a ping works but pairing fails, check both `systemctl --user status tj-host.service` and `tailscale serve status`. The HTTPS route must point at TJ on the same computer. If the code expires during biometric confirmation, start again.
+If pairing fails, check `systemctl --user status tj-host.service`, then the connection shown beside **Pair phone**. If the code expires during biometric confirmation, start again.
 
-To undo the example route and stop hosting, use the same HTTPS port you configured. Close active work first.
-
-```bash
-tailscale serve --https=8443 off
-```
+To stop hosting, close active work first.
 
 ```bash
 systemctl --user disable --now tj-host.service
@@ -97,7 +93,8 @@ systemctl --user disable --now tj-host.service
 ## What this build covers
 
 - The inbox combines the latest event per thread with a computer filter. Open a computer for its projects, notes, diffs, PRs and terminal. Add an existing folder by absolute path or with a leading tilde. Start a thread with the project default or choose Claude, Codex or Antigravity. Send, interrupt, rename, archive, restore and pick a model or effort from the host's list. Review one pending request at a time. MCP forms currently support decline only.
-- While open, the app polls the computer on screen every 2 seconds in a conversation with a running turn or open request and every 6 seconds in an idle one. Lists poll every 5 seconds while anything runs or waits and every 12 seconds otherwise. Other computers poll every 30 seconds while you look at one. Requests reuse one HTTPS connection, and the phone sends tags of what it has cached so the host leaves out unchanged projects and conversations. Live monitoring checks every 10 seconds while something runs and every 30 seconds otherwise, and rests while the app is open. Android schedules a periodic check at a minimum 15-minute interval when a network is available. Two consecutive failed active checks trigger an alert. An idle check can alert immediately if the last contact is over two minutes old. Unreachable includes connectivity problems on the phone. Doze, force-stop and disabled notifications can delay or prevent alerts. Short events between polls can be missed.
+- While open, the app polls the computer on screen every 2 seconds in a conversation with a running turn or open request and every 6 seconds in an idle one. Lists poll every 5 seconds while anything runs or waits and every 12 seconds otherwise. Other computers poll every 30 seconds while you look at one. Requests reuse one HTTPS connection, and the phone sends tags of what it has cached so the host leaves out unchanged projects and conversations. Android schedules a periodic check at a minimum 15-minute interval when a network is available.
+- Live monitoring holds one connection to the relay instead of polling. Questions, approvals and finished turns arrive at once, and it says when a computer has been offline for 45 seconds, and whether it was waiting for you. It reconnects when the phone changes networks. If the connection dies without the phone noticing, it takes up to three minutes of the phone being awake to start again. Force-stop and disabled notifications prevent alerts.
 - Commands ask for a biometric or the device PIN. After one confirmation, further commands run without asking for five minutes while the app stays in the foreground. Leaving the app ends that window. Pairing and forgetting a computer always ask.
 - The inbox lists waiting requests, then finished and stopped turns you haven't opened on the phone.
 - Android Keystore protects the AES-GCM key for pairing credentials, project lists and the eight most recently fetched threads per computer. Each thread snapshot has up to 100 recent rows with a 96 KB text budget. The app does not queue offline commands. After a timeout, refresh and check the state before resending.
@@ -108,7 +105,16 @@ systemctl --user disable --now tj-host.service
 
 ## Client contract
 
-Pair by sending HTTPS POST to `/v1/pair` with a JSON object containing `code` as a six-character decimal string, preserving leading zeros. A 403 response means pairing is closed or the code is invalid. Store the returned `key` securely. Use HTTPS POST to `/v1` with JSON and an Authorization header containing Bearer followed by the pairing key. The loopback listener defaults to port 48732. The API version is in the URL. HTTP 401 means invalid or revoked credentials. HTTP 503 means the service is busy. A successful transport response contains either an error string under `error` or a server generation under `epoch` and an object under `data`.
+Send HTTPS POST to the computer's address, `https://RELAY/COMPUTER`, with a client certificate. The body is a version byte (1), the 16-byte device ID, a 12-byte random nonce and the sealed request. The reply is a nonce and the sealed response. Both are AES-256-GCM, with the 16-byte tag at the end:
+
+- The key is HMAC-SHA256 of `tj1 request` or `tj1 reply`, keyed with the shared secret's text.
+- A request's additional data is its device ID. A reply's is the request's nonce.
+
+To pair, read `host` and `key` from the QR code's `tj://pair` link. Send `{}` with a device ID of zeros, sealed with `key`. The response's `key` is the new device ID and secret, in hex with a dot between. Store it securely.
+
+HTTP 401 means invalid or revoked credentials, or no certificate name from the proxy. 403 means pairing is closed or the code was used. 503 means the computer isn't connected or is busy, and 504 that it didn't answer. An opened response contains either an error string under `error` or a server generation under `epoch` and an object under `data`.
+
+For alerts, hold a GET to `https://RELAY/v1/alerts?computers=NAME,NAME` open. It's a server-sent event stream: each `data:` line has `computer`, `online` and, while online, `alerts` with each thread's ID, kind and key. A computer's state comes once at the start, then whenever it changes. The relay sends a comment every two minutes as a heartbeat.
 
 First send `{"op":"snapshot"}`. The data contains projects with nested threads, their IDs, titles, agent, archived and busy flags and nullable event objects with kind and key. Add a thread ID in `thread` to obtain `detail` with rows, model, cost, pending, request, the `models` catalog with each model's `value`, `name` and `efforts`, and the current `choice` and `effort`. The data also carries `tag` and `detail_tag`. Send them back as `have` and `have_detail` and the host omits `projects` or `detail` when they haven't changed, setting `same` or `detail_same` instead. Use the same computer for every subsequent ID. Refresh after reconnection. For every write include the current epoch and a fresh UUID in `id`. Reusing the command ID fails. After 10,000 writes the generation rotates. A new host process rejects the old generation.
 
@@ -210,7 +216,7 @@ Use JDK 21 and Android SDK 36. From the android directory run the following.
 ./gradlew assemblePersonal lintDebug testDebugUnitTest
 ```
 
-From the repository root run the Rust tests, then build the debug executable for the isolated loopback test.
+From the repository root run the Rust tests, then build the debug executables for the isolated end-to-end test.
 
 ```bash
 scripts/cargo-wayland test --locked
@@ -221,7 +227,11 @@ scripts/cargo-wayland build --locked
 ```
 
 ```bash
+cargo build --locked --manifest-path relay/Cargo.toml
+```
+
+```bash
 scripts/test-mobile
 ```
 
-The loopback test uses temporary data and a recorded Claude question. It exercises real HTTP, Git, a shell and device revocation. On Omarchy, setting `TJ_TEST_WINDOW=1` also tests a desktop attach and detach during a pending question. The test does not validate real agent credentials, GitHub access, Tailscale, biometric prompts or delivery while the phone sleeps.
+The test uses temporary data and a recorded Claude question. It exercises a real relay behind a client certificate check, pairing, sealed requests, alerts, Git, a shell and device revocation. `TJ_TEST_CADDY=1` uses the real Caddy in Docker. On Omarchy, setting `TJ_TEST_WINDOW=1` also tests a desktop attach and detach during a pending question. The test does not validate real agent credentials, GitHub access, Tailscale, biometric prompts or delivery while the phone sleeps.

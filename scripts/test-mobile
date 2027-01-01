@@ -1,11 +1,110 @@
 #!/usr/bin/env python3
-"""Exercise a real host using temporary TJ data and no external agents."""
-import http.client, json, os, subprocess, tempfile, time, uuid
+"""Exercise a real host through a real relay, using temporary TJ data and no external agents.
+
+Needs python-cryptography, a debug build of TJ and one of the relay (`cargo build` in relay/).
+TJ connects over TLS with a client certificate, to a small proxy here that stands in for Caddy.
+Set TJ_TEST_CADDY=1 to use the real Caddy, in Docker, with the configuration in relay/Caddyfile.
+"""
+import asyncio, http.client, json, os, ssl, subprocess, tempfile, threading, time, uuid
+import hashlib, hmac
 from pathlib import Path
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 binary = Path(os.environ.get("TJ_TEST_BINARY","target/debug/tj")).resolve()
+relay_binary = Path(os.environ.get("TJ_TEST_RELAY","relay/target/debug/tj-relay")).resolve()
+RELAY, TLS = 48739, 48740
+# A name, since Caddy matches it against the TLS server name. It always resolves to this computer.
+NAME = "tj.localhost"
+
+def certificates(root):
+    """A CA, a server certificate, the laptop's certificate and one of another CA."""
+    def openssl(*args):
+        subprocess.run(["openssl",*args],cwd=root,check=True,capture_output=True)
+    def issue(name,ca,extension):
+        Path(root,"ext").write_text(extension)
+        openssl("req","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1","-nodes","-keyout",name+".key","-out","csr","-subj","/CN="+name)
+        openssl("x509","-req","-in","csr","-CA",ca+".pem","-CAkey",ca+".key","-CAcreateserial","-days","2","-extfile","ext","-out",name+".pem")
+        Path(root,name+".both.pem").write_text(Path(root,name+".pem").read_text()+Path(root,name+".key").read_text())
+    for ca in ["ca","stranger-ca"]:
+        openssl("req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1","-nodes","-keyout",ca+".key","-out",ca+".pem","-days","2","-subj","/CN="+ca)
+    issue("server","ca","subjectAltName=DNS:"+NAME)
+    issue("laptop","ca","extendedKeyUsage=clientAuth")
+    issue("stranger","stranger-ca","extendedKeyUsage=clientAuth")
+
+def proxy(root):
+    """Requires a client certificate and passes its name on, as Caddy does. Returns a stop function."""
+    if os.environ.get("TJ_TEST_CADDY"):
+        site=Path("relay/Caddyfile").read_text().replace("tj.example.com",f"https://{NAME}:{TLS}").replace("tj-relay:8080",f"127.0.0.1:{RELAY}")
+        tls="tls /certs/server.pem /certs/server.key {\n client_auth {\n mode require_and_verify\n trust_pool file {\n pem_file /certs/ca.pem\n }\n }\n }"
+        Path(root,"Caddyfile").write_text("{\n admin off\n auto_https off\n}\n"+site.replace("import devices_only",tls))
+        name="tj-test-caddy"
+        # Readable by the container's user, and only test keys.
+        os.chmod(root,0o755)
+        subprocess.run(["docker","run","-d","--rm","--name",name,"--network","host","-v",root+":/certs:ro","caddy:2",
+            "caddy","run","--config","/certs/Caddyfile"],check=True,stdout=subprocess.DEVNULL)
+        return lambda: subprocess.run(["docker","stop","-t","1",name],stdout=subprocess.DEVNULL)
+    context=ssl.create_default_context(ssl.Purpose.CLIENT_AUTH,cafile=Path(root,"ca.pem"))
+    context.verify_mode=ssl.CERT_REQUIRED
+    # The test certificates leave out identifiers that only this strict mode needs.
+    context.verify_flags&=~ssl.VERIFY_X509_STRICT
+    context.load_cert_chain(Path(root,"server.pem"),Path(root,"server.key"))
+    async def pump(reader,writer):
+        try:
+            while data:=await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+        except (ConnectionError,ssl.SSLError):
+            pass
+        finally:
+            writer.close()
+    async def serve(reader,writer):
+        name=dict(pair for part in writer.get_extra_info("peercert")["subject"] for pair in part)["commonName"]
+        head=await reader.readuntil(b"\r\n")
+        up,down=await asyncio.open_connection("127.0.0.1",RELAY)
+        down.write(head+f"X-Client-Subject: CN={name}\r\n".encode())
+        await asyncio.gather(pump(reader,down),pump(up,writer))
+    async def main():
+        server=await asyncio.start_server(serve,"127.0.0.1",TLS,ssl=context)
+        await server.serve_forever()
+    threading.Thread(target=lambda: asyncio.run(main()),daemon=True).start()
+    return lambda: None
+
+def derived(secret,side):
+    return AESGCM(hmac.new(secret.encode(),b"tj1 "+side,hashlib.sha256).digest())
+
+def post(device,secret,body,change=lambda sealed: sealed):
+    """What a phone does: the HTTP status, and the opened reply when it is 200."""
+    nonce=os.urandom(12)
+    sealed=b"\1"+device+nonce+derived(secret,b"request").encrypt(nonce,json.dumps(body).encode(),device)
+    c=http.client.HTTPConnection("127.0.0.1",RELAY,timeout=8)
+    c.request("POST","/laptop",change(sealed),{"X-Client-Subject":"CN=phone"})
+    r=c.getresponse()
+    data=r.read()
+    if r.status!=200:
+        return r.status,None
+    return 200,json.loads(derived(secret,b"reply").decrypt(data[:12],data[12:],nonce))
+
+class Watcher:
+    """A phone's alert stream."""
+    def __init__(self):
+        self.seen=[]
+        c=http.client.HTTPConnection("127.0.0.1",RELAY,timeout=60)
+        c.request("GET","/v1/alerts?computers=laptop",headers={"X-Client-Subject":"CN=phone"})
+        self.lines=c.getresponse()
+        threading.Thread(target=self.read,daemon=True).start()
+    def read(self):
+        for line in self.lines:
+            if line.startswith(b"data:"):
+                self.seen.append(json.loads(line[5:]))
+    def expect(self,what,test):
+        for _ in range(60):
+            if self.seen and test(self.seen[-1]):
+                return
+            time.sleep(.1)
+        raise AssertionError((what,self.seen))
+
 with tempfile.TemporaryDirectory() as root:
-    env = dict(os.environ, TJ_HOME=root, TJ_PORT="48739", HOME=root)
+    env = dict(os.environ, TJ_HOME=root, HOME=root, SSL_CERT_FILE=root+"/ca.pem")
     env["SHELL"]="/bin/sh"
     # Only the recorded CLI may receive a prompt, regardless of the user's PATH.
     env["PATH"]=root+":/usr/bin"
@@ -32,37 +131,61 @@ for line in sys.stdin:
     Path(repo,"sample.txt").write_text("test change")
     def cli(*args):
         return subprocess.check_output([binary, *args], env=env, text=True)
+    certificates(root)
+    relay = subprocess.Popen([relay_binary],env=dict(os.environ,TJ_RELAY_LISTEN=f"127.0.0.1:{RELAY}"))
+    stop_proxy = proxy(root)
+    bad=subprocess.run([binary,"relay",f"{NAME}:{TLS}",root+"/laptop.pem"],env=env,capture_output=True,text=True)
+    assert bad.returncode==1 and "private key" in bad.stderr, bad
     key = ""
     host = subprocess.Popen([binary, "host"], cwd=root, env=env)
     try:
         def call(op="snapshot", expect=200, **fields):
-            c = http.client.HTTPConnection("127.0.0.1", 48739, timeout=8)
-            c.request("POST", "/v1", json.dumps(dict(op=op, **fields)),
-                      {"Content-Type":"application/json", "Authorization":"Bearer "+key})
-            r = c.getresponse()
-            data = r.read()
-            assert r.status == expect, (r.status,data)
-            return json.loads(data) if expect==200 else None
-        def exchange(code,expected):
-            c=http.client.HTTPConnection("127.0.0.1",48739,timeout=8)
-            c.request("POST","/v1/pair",json.dumps({"code":code}),{"Content-Type":"application/json"})
-            response=c.getresponse()
-            assert response.status==expected,response.status
-            if expected==200:
-                return json.loads(response.read())["key"]
-        for _ in range(100):
-            assert host.poll() is None
-            try:
-                call(expect=401)
-                exchange("000000",403)
-                code=cli("pair").splitlines()[-1].split()[2]
-                assert len(code)==6 and code.isdigit()
-                key=exchange(code,200)
-                exchange(code,403)
-                epoch = call()["epoch"]
-                break
-            except ConnectionRefusedError:
+            status,reply = post(uuid.UUID(key.split(".")[0]).bytes,key.split(".")[1],dict(op=op,**fields))
+            assert status==expect,(status,reply)
+            return reply
+        pairing=bytes(16)
+        def pair():
+            """The secret in a fresh pairing link, once TJ has reached the relay."""
+            for _ in range(100):
+                assert host.poll() is None
+                done=subprocess.run([binary,"pair"],env=env,capture_output=True,text=True)
+                if done.returncode==0:
+                    link=next(l for l in done.stdout.splitlines() if l.startswith("tj://"))
+                    assert link.startswith(f"tj://pair?host={NAME}:{TLS}/laptop&key="),link
+                    return link.rsplit("=",1)[1]
                 time.sleep(.1)
+            raise AssertionError(done.stderr)
+        def refused(certificate,message):
+            cli("relay",f"{NAME}:{TLS}",root+"/"+certificate)
+            for _ in range(60):
+                error=subprocess.run([binary,"pair"],env=env,capture_output=True,text=True).stderr
+                if message in error:
+                    return
+                time.sleep(.1)
+            raise AssertionError(error)
+        for _ in range(100):
+            if Path(root,"remote/desktop.sock").exists():
+                break
+            time.sleep(.1)
+        assert "already running" in subprocess.run([binary,"host"],cwd=root,env=env,capture_output=True,text=True).stderr
+        assert post(pairing,"none",{})[0]==503
+        # The proxy turns away a certificate from another CA. Caddy says why; the stand-in just hangs up.
+        refused("stranger.both.pem","refused this computer" if os.environ.get("TJ_TEST_CADDY") else "close_notify")
+        cli("relay",f"{NAME}:{TLS}",root+"/laptop.both.pem")
+        assert Path(root,"config/relay.toml").stat().st_mode & 0o777 == 0o600
+        once=pair()
+        assert post(pairing,"0"*32,{})[0]==403
+        status,reply=post(pairing,once,{})
+        assert status==200
+        key=reply["key"]
+        assert post(pairing,once,{})[0]==403
+        device,secret=uuid.UUID(key.split(".")[0]).bytes,key.split(".")[1]
+        assert post(uuid.uuid4().bytes,secret,{"op":"snapshot"})[0]==401
+        assert post(device,"f"*64,{"op":"snapshot"})[0]==401
+        assert post(device,secret,{"op":"snapshot"},lambda s: s[:-1]+bytes([s[-1]^1]))[0]==401
+        epoch = call()["epoch"]
+        watcher=Watcher()
+        watcher.expect("online",lambda s: s["online"] and s["alerts"]==[])
         command = dict(epoch=epoch,id=str(uuid.uuid4()),text=repo)
         assert "data" in call("add",**command)
         assert "error" in call("add",**command)
@@ -119,6 +242,7 @@ for line in sys.stdin:
             time.sleep(.1)
         else:
             raise AssertionError(detail["rows"][-2:])
+        watcher.expect("question",lambda s: [(a["thread"],a["kind"],a["key"]) for a in s["alerts"]]==[(thread,"question",detail["pending"]["key"])])
         if os.environ.get("TJ_TEST_WINDOW"):
             subprocess.run(["omarchy","agent","computer","launch","env","TJ_HOME="+root,str(binary)],check=True)
             assert call()["data"]["windowed"]
@@ -134,9 +258,21 @@ for line in sys.stdin:
         answers={q["question"]:"Other" for q in detail["request"]["input"]["questions"]}
         action("answer",thread=thread,key=detail["pending"]["key"],choice="answer",answers=answers)
         assert not call(thread=thread)["data"]["detail"]["request"]
+        watcher.expect("answered",lambda s: all(a["kind"]!="question" for a in s["alerts"]))
         cli("revoke",key.split(".")[0])
         call(expect=401)
+        cli("relay","off")
+        for _ in range(50):
+            if post(device,secret,{"op":"snapshot"})[0]==503:
+                break
+            time.sleep(.1)
+        else:
+            raise AssertionError("Still connected without a relay")
+        print("Client certificate, pairing, sealing and alerts through the relay passed")
         print("Headless question and answer, diff, notes, other repos, GitHub errors, PTY, duplicate command and revocation checks passed")
     finally:
         host.terminate()
         host.wait()
+        relay.terminate()
+        relay.wait()
+        stop_proxy()

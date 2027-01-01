@@ -1,15 +1,12 @@
-//! Opt-in host. The HTTP runtime never touches GPUI entities.
-use crate::{store, workspace::Workspace};
-use anyhow::{Result, ensure};
-use axum::{
-    Json, Router,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    routing::post,
+//! Opt-in host: answers phones through the relay. The network runtime never touches GPUI entities.
+use crate::{
+    relay::{self, Side},
+    store,
+    workspace::Workspace,
 };
+use anyhow::{Context as _, Result, ensure};
 use gpui_kit::*;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
@@ -31,54 +28,55 @@ fn directory() -> Result<PathBuf> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     Ok(dir)
 }
-fn digest(token: &str) -> String {
-    format!("{:x}", Sha256::digest(token))
+/// The secret shared with a paired phone. Files from before the relay hold a digest instead,
+/// without the prefix; those phones have to pair again.
+fn secret(dir: &std::path::Path, id: &str) -> Option<String> {
+    uuid::Uuid::parse_str(id).ok()?;
+    fs::read_to_string(dir.join(id)).ok()?.strip_prefix("tj1 ").map(str::to_owned)
 }
-fn authorized(dir: &std::path::Path, token: &str) -> bool {
-    let Some((id, _)) = token.split_once('.') else { return false };
-    uuid::Uuid::parse_str(id).is_ok() && fs::read_to_string(dir.join(id)).is_ok_and(|s| s == digest(token))
+fn authorized(dir: &std::path::Path, id: &str) -> bool {
+    secret(dir, id).is_some()
 }
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
 
+/// How long a pairing code works.
+const PAIRING_TIME: Duration = Duration::from_secs(60);
+
+/// A pairing under way. The secret goes from this screen to the phone's camera and never
+/// through the relay, and works once.
 #[derive(Default)]
 struct Pairing {
-    code: String,
-    expires: Option<Instant>,
-    remaining: u8,
+    secret: Option<(String, Instant)>,
     device: Option<String>,
 }
 
 impl Pairing {
     fn begin(&mut self, now: Instant) -> String {
-        // The first 32 bits of a UUIDv4 are random (the version bits come later).
-        let random = u32::from_be_bytes(uuid::Uuid::new_v4().as_bytes()[..4].try_into().unwrap());
-        self.code = format!("{:06}", random % 1_000_000);
-        self.expires = Some(now + Duration::from_secs(30));
-        self.remaining = 5;
-        self.device = None;
-        self.code.clone()
+        let secret = store::new_id().replace('-', "");
+        *self = Self { secret: Some((secret.clone(), now + PAIRING_TIME)), device: None };
+        secret
     }
-    fn accept(&mut self, input: &str, now: Instant) -> bool {
-        if self.remaining == 0 || self.expires.is_none_or(|end| now >= end) {
-            return false;
-        }
-        self.remaining -= 1;
-        if input != self.code {
-            return false;
-        }
-        self.remaining = 0;
-        true
+    fn live(&self, now: Instant) -> Option<&str> {
+        self.secret.as_ref().filter(|(_, end)| now < *end).map(|(secret, _)| secret.as_str())
+    }
+    /// The secret, if it opens `sealed`. It's then used up.
+    fn accept(&mut self, sealed: &[u8], now: Instant) -> Option<String> {
+        relay::open(self.live(now)?, Side::Request, &PAIRING_ID, sealed)?;
+        self.secret.take().map(|(secret, _)| secret)
     }
 }
+/// The device ID in a request to pair, before the phone has one.
+const PAIRING_ID: [u8; 16] = [0; 16];
 static PAIRING: Mutex<Option<Pairing>> = Mutex::new(None);
 
-pub fn start_pairing() -> Result<String> {
+pub fn start_pairing() -> Result<()> {
     let mut guard = PAIRING.lock().unwrap();
     let p = guard.as_mut().ok_or_else(|| anyhow::anyhow!("Start the TJ host service and reopen TJ first."))?;
-    Ok(p.begin(Instant::now()))
+    p.begin(Instant::now());
+    Ok(())
 }
 pub fn pairing_status() -> (String, bool) {
     let guard = PAIRING.lock().unwrap();
@@ -86,27 +84,23 @@ pub fn pairing_status() -> (String, bool) {
     if let Some(id) = &p.device {
         return (format!("Paired · Device ID {id}"), false);
     }
-    if let Some(end) = p.expires {
+    if let Some((_, end)) = &p.secret {
         let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() || p.remaining == 0 {
-            return ("Code expired or locked. Start again.".into(), false);
+        if left.is_zero() {
+            return ("Code expired. Start again.".into(), false);
         }
-        return (format!("{}   ·   {}s", p.code, left.as_secs() + 1), true);
+        return (format!("Scan the code within {}s", left.as_secs() + 1), true);
     }
-    ("Enter this address on your phone, then start pairing.".into(), false)
+    (String::new(), false)
 }
-/// The live pairing code, while one can still be used.
-pub fn pairing_code() -> Option<String> {
+/// What the pairing QR code holds, while the relay is connected and the code can still be used.
+/// Scanning it opens TJ on the phone, which still asks for a biometric or PIN before pairing.
+pub fn pairing_link() -> Option<String> {
     let guard = PAIRING.lock().unwrap();
-    let p = guard.as_ref()?;
-    let live = p.device.is_none() && p.remaining > 0 && p.expires.is_some_and(|end| Instant::now() < end);
-    live.then(|| p.code.clone())
+    Some(link(&relay::address()?, guard.as_ref()?.live(Instant::now())?))
 }
-
-/// What the pairing QR code holds. Scanning it opens TJ on the phone with the address and
-/// code filled in; the phone still asks for a biometric or PIN before pairing.
-pub fn pairing_link(address: &str, code: &str) -> String {
-    format!("tj://pair?host={address}&code={code}")
+fn link(address: &str, secret: &str) -> String {
+    format!("tj://pair?host={address}&key={secret}")
 }
 
 /// A QR code for `text`: its width in modules and whether each module is dark, row by row.
@@ -136,30 +130,22 @@ fn terminal_qr(width: usize, dark: &[bool]) -> String {
     out
 }
 
-pub fn serve_address() -> Option<String> {
-    let output = std::process::Command::new("tailscale").args(["serve", "status", "--json"]).output().ok()?;
-    let status: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let port = std::env::var("TJ_PORT").unwrap_or_else(|_| "48732".into());
-    let target = format!("http://127.0.0.1:{port}");
-    status["Web"]
-        .as_object()?
-        .iter()
-        .find_map(|(name, route)| (route["Handlers"]["/"]["Proxy"] == target).then(|| name.clone()))
-}
 pub fn pair_cli() -> Result<()> {
     let dir = directory()?;
     let temp = tempfile::tempdir_in(&dir)?;
     let socket = UnixDatagram::bind(temp.path().join("reply"))?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-    socket.send_to(b"pair", dir.join("desktop.sock"))?;
-    let mut buf = [0; 6];
-    ensure!(socket.recv(&mut buf)? == 6, "Pairing unavailable");
-    let code = std::str::from_utf8(&buf)?;
-    if let Some((width, dark)) = serve_address().and_then(|address| qr(&pairing_link(&address, code))) {
+    socket.send_to(b"pair", dir.join("desktop.sock")).context("TJ host unavailable. Start tj-host.service first.")?;
+    let mut buf = [0; 1024];
+    let length = socket.recv(&mut buf)?;
+    let link = std::str::from_utf8(&buf[..length])?;
+    ensure!(link.starts_with("tj://"), "{link}");
+    if let Some((width, dark)) = qr(link) {
         print!("{}", terminal_qr(width, &dark));
-        println!("Scan this with the phone's camera or the Scan button in TJ.");
     }
-    println!("Pairing code {code} (30 seconds)");
+    println!("Scan this with the Scan button in TJ on the phone, or paste this link there:");
+    println!("{link}");
+    println!("It works once, for {} seconds.", PAIRING_TIME.as_secs());
     Ok(())
 }
 pub fn revoke(id: &str) -> Result<()> {
@@ -169,59 +155,77 @@ pub fn revoke(id: &str) -> Result<()> {
 }
 fn issue() -> Result<(String, String)> {
     let id = store::new_id();
-    let token = format!("{id}.{}{}", store::new_id(), store::new_id());
+    let secret = format!("{}{}", store::new_id(), store::new_id()).replace('-', "");
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(directory()?.join(&id))?
-        .write_all(digest(&token).as_bytes())?;
-    Ok((id, token))
+        .write_all(format!("tj1 {secret}").as_bytes())?;
+    Ok((id, secret))
 }
 
-async fn exchange(
-    Json(body): Json<Value>,
-) -> Result<([(axum::http::HeaderName, &'static str); 1], Json<Value>), StatusCode> {
-    let mut guard = PAIRING.lock().unwrap();
-    let p = guard.as_mut().ok_or(StatusCode::FORBIDDEN)?;
-    if !p.accept(body["code"].as_str().unwrap_or_default(), Instant::now()) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let (id, key) = issue().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    p.device = Some(id);
-    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(json!({"key":key}))))
+/// A refusal the relay turns into an HTTP status for the phone.
+#[derive(Clone, Copy)]
+enum Refusal {
+    Device = 1,
+    Pairing = 2,
+    Unavailable = 3,
 }
-type Reply = tokio::sync::oneshot::Sender<Value>;
-enum Event {
+
+/// Answers one frame from the relay: a version byte, the phone's device ID (16 bytes) and the
+/// sealed request. The answer is a zero and the sealed reply, or a [`Refusal`].
+pub async fn answer(frame: &[u8], requests: &Sender) -> Vec<u8> {
+    match reply(frame, requests).await {
+        Ok(sealed) => [&[0], &sealed[..]].concat(),
+        Err(refusal) => vec![refusal as u8],
+    }
+}
+
+async fn reply(frame: &[u8], requests: &Sender) -> Result<Vec<u8>, Refusal> {
+    let (id, sealed) = match frame {
+        [1, rest @ ..] => rest.split_first_chunk::<16>().ok_or(Refusal::Device)?,
+        _ => return Err(Refusal::Device),
+    };
+    let nonce = sealed.get(..relay::NONCE).ok_or(Refusal::Device)?;
+    if *id == PAIRING_ID {
+        let mut guard = PAIRING.lock().unwrap();
+        let pairing = guard.as_mut().ok_or(Refusal::Pairing)?;
+        let once = pairing.accept(sealed, Instant::now()).ok_or(Refusal::Pairing)?;
+        let (id, secret) = issue().map_err(|_| Refusal::Unavailable)?;
+        let text = json!({"key": format!("{id}.{secret}")}).to_string();
+        pairing.device = Some(id);
+        return Ok(relay::seal(&once, Side::Reply, nonce, text.as_bytes()));
+    }
+    let device = uuid::Uuid::from_bytes(*id).simple().to_string();
+    let secret = directory().ok().and_then(|dir| secret(&dir, &device)).ok_or(Refusal::Device)?;
+    let text = relay::open(&secret, Side::Request, id, sealed).ok_or(Refusal::Device)?;
+    let body = serde_json::from_slice(&text).map_err(|_| Refusal::Device)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    requests.try_send(Event::Request(device, body, tx)).map_err(|_| Refusal::Unavailable)?;
+    let value = rx.await.map_err(|_| Refusal::Unavailable)?;
+    Ok(relay::seal(&secret, Side::Reply, nonce, value.to_string().as_bytes()))
+}
+pub type Reply = tokio::sync::oneshot::Sender<Value>;
+pub enum Event {
     Request(String, Value, Reply),
     Show(String),
     Detach,
 }
-type Sender = smol::channel::Sender<Event>;
+pub type Sender = smol::channel::Sender<Event>;
 
-async fn api(State(tx): State<Sender>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Json<Value>, StatusCode> {
-    let key = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if !authorized(&directory().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?, key) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let (reply, rx) = tokio::sync::oneshot::channel();
-    tx.try_send(Event::Request(key.into(), body, reply)).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    rx.await.map(Json).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+/// Send the running host a message; whether there is one.
+pub fn tell_host(message: &str) -> bool {
+    UnixDatagram::unbound().is_ok_and(|s| s.send_to(message.as_bytes(), location().join("desktop.sock")).is_ok())
 }
 
 pub fn desktop(detach: bool) -> bool {
-    let dir = location();
-    let Ok(socket) = UnixDatagram::unbound() else { return false };
     let display = if detach {
         "detach".to_owned()
     } else {
         format!("show {}", std::env::var("WAYLAND_DISPLAY").unwrap_or_default())
     };
-    socket.send_to(display.as_bytes(), dir.join("desktop.sock")).is_ok()
+    tell_host(&display)
 }
 
 /// Whether this process is the host service.
@@ -331,37 +335,41 @@ fn standalone_running(exe: &std::path::Path) -> bool {
 /// host or a helper command.
 fn standalone_args(cmdline: &[u8]) -> bool {
     let first = cmdline.split(|b| *b == 0).nth(1).unwrap_or_default();
-    !matches!(first, b"host" | b"notes-mcp" | b"pair" | b"revoke" | b"detach")
+    !matches!(first, b"host" | b"notes-mcp" | b"relay" | b"pair" | b"revoke" | b"detach")
 }
 
 pub struct Host {
     socket: UnixDatagram,
-    listener: std::net::TcpListener,
 }
 impl Host {
     pub fn bind() -> Result<Self> {
-        let port = std::env::var("TJ_PORT").unwrap_or_else(|_| "48732".into()).parse::<u16>()?;
-        let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
-        listener.set_nonblocking(true)?;
+        // Two hosts would write the same sessions.
+        ensure!(!tell_host("hello"), "TJ's host is already running");
         let path = directory()?.join("desktop.sock");
         if path.exists() {
             fs::remove_file(&path)?
         }
-        Ok(Self { socket: UnixDatagram::bind(path)?, listener })
+        Ok(Self { socket: UnixDatagram::bind(path)? })
     }
     pub fn start(self, mut window: AnyWindowHandle, workspace: Entity<Workspace>, transparent: bool, cx: &mut App) {
         *PAIRING.lock().unwrap() = Some(Pairing::default());
         let (tx, rx) = smol::channel::bounded(32);
+        let (reload, reloaded) = tokio::sync::watch::channel(0);
+        let alerts = watch_alerts(&workspace, cx);
         let local = tx.clone();
         std::thread::spawn(move || {
             let mut buf = [0; 256];
             while let Ok((n, peer)) = self.socket.recv_from(&mut buf) {
                 if &buf[..n] == b"pair" {
-                    if let Some(path) = peer.as_pathname()
-                        && let Ok(code) = start_pairing()
-                    {
-                        let _ = self.socket.send_to(code.as_bytes(), path);
+                    if let Some(path) = peer.as_pathname() {
+                        let answer = start_pairing().and_then(|()| pairing_link().with_context(relay::status));
+                        let text = answer.unwrap_or_else(|e| e.to_string());
+                        let _ = self.socket.send_to(text.as_bytes(), path);
                     }
+                    continue;
+                }
+                if &buf[..n] == b"relay" {
+                    reload.send_modify(|n| *n += 1);
                     continue;
                 }
                 let message = String::from_utf8_lossy(&buf[..n]);
@@ -376,10 +384,8 @@ impl Host {
             }
         });
         std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
-                let app = Router::new().route("/v1", post(api)).route("/v1/pair", post(exchange)).with_state(tx);
-                axum::serve(tokio::net::TcpListener::from_std(self.listener).unwrap(), app).await.unwrap();
-            })
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(relay::run(reloaded, alerts, tx));
         });
         let closed = smol::channel::unbounded();
         cx.on_window_closed(move |cx, _| {
@@ -488,6 +494,36 @@ impl Host {
     }
 }
 
+/// The threads that want the user, as the relay's status message, kept up to date.
+fn watch_alerts(workspace: &Entity<Workspace>, cx: &mut App) -> tokio::sync::watch::Receiver<String> {
+    let status =
+        |workspace: &Entity<Workspace>, cx: &App| json!({"alerts": workspace.read(cx).mobile_alerts(cx)}).to_string();
+    let (tx, rx) = tokio::sync::watch::channel(status(workspace, cx));
+    let tx = std::rc::Rc::new(tx);
+    let due = std::rc::Rc::new(std::cell::Cell::new(false));
+    cx.observe(workspace, move |workspace, cx| {
+        // The workspace changes many times a second during a turn.
+        if due.replace(true) {
+            return;
+        }
+        let (tx, due) = (tx.clone(), due.clone());
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            due.set(false);
+            let now = cx.update(|cx| status(&workspace, cx));
+            tx.send_if_modified(|old| {
+                *old != now && {
+                    *old = now;
+                    true
+                }
+            });
+        })
+        .detach();
+    })
+    .detach();
+    rx
+}
+
 struct Commands {
     epoch: String,
     seen: std::collections::HashSet<String>,
@@ -569,7 +605,6 @@ fn github_request(
 // Git and GitHub can block on disk, credentials or the network. Never run them on the UI thread.
 fn review(project: &store::Project, b: &Value) -> Result<Value> {
     use crate::{changes, github};
-    use anyhow::Context as _;
     if b["op"] == "diff" {
         let changes = changes::collect(&project.path)?;
         ensure!(changes.is_repo, "Not a Git checkout");
@@ -597,7 +632,7 @@ fn review(project: &store::Project, b: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Commands, authorized, digest, fs, json, store};
+    use super::{Commands, PAIRING_ID, Side, authorized, fs, json, relay, store};
     #[test]
     fn commands_are_single_use_and_bound_to_host_lifetime() {
         let mut c = Commands::default();
@@ -607,30 +642,26 @@ mod tests {
         assert!(Commands::default().validate(&b).is_err());
     }
     #[test]
-    fn codes_are_short_lived_single_use_and_attempt_limited() {
+    fn pairing_secrets_are_short_lived_and_single_use() {
         let now = std::time::Instant::now();
         let mut p = super::Pairing::default();
-        assert!(!p.accept("", now));
-        let code = p.begin(now);
-        assert_eq!(code.len(), 6);
-        assert!(!p.accept(&code, now + std::time::Duration::from_secs(30)));
-        let code = p.begin(now);
-        for _ in 0..5 {
-            assert!(!p.accept("wrong", now));
-        }
-        assert!(!p.accept(&code, now));
-        let code = p.begin(now);
-        assert!(p.accept(&code, now));
-        assert!(!p.accept(&code, now));
+        let sealed = |secret: &str| relay::seal(secret, Side::Request, &PAIRING_ID, b"{}");
+        assert!(p.accept(&sealed(""), now).is_none());
+        let secret = p.begin(now);
+        assert_eq!(secret.len(), 32);
+        assert!(p.accept(&sealed(&secret), now + super::PAIRING_TIME).is_none());
+        let old = std::mem::replace(&mut p.begin(now), secret);
+        assert!(p.accept(&sealed("wrong"), now).is_none(), "a wrong guess doesn't use the secret up");
+        assert!(p.accept(&sealed(&old), now).is_some());
+        assert!(p.accept(&sealed(&old), now).is_none());
     }
     #[test]
     fn pairing_link_fits_a_small_qr_code() {
-        let link = super::pairing_link("laptop.example-tailnet.ts.net:8443", "012345");
-        assert_eq!(link, "tj://pair?host=laptop.example-tailnet.ts.net:8443&code=012345");
+        let link = super::link("tj.example-domain.com/long-laptop", "0123456789abcdef0123456789abcdef");
         let (width, dark) = super::qr(&link).unwrap();
         assert_eq!(dark.len(), width * width);
-        // Version 4 or smaller, so each module stays large enough to scan from a screen.
-        assert!(width <= 33, "{width}");
+        // Version 6 or smaller, so each module stays large enough to scan from a screen.
+        assert!(width <= 41, "{width}");
         let text = super::terminal_qr(width, &dark);
         assert_eq!(text.lines().count(), (width + 8).div_ceil(2));
     }
@@ -639,7 +670,7 @@ mod tests {
         assert!(super::standalone_args(b"/home/u/.local/bin/tj\0"));
         assert!(super::standalone_args(b"tj\0--project\0/tmp\0"));
         assert!(super::standalone_args(b"tj"));
-        for helper in ["host", "notes-mcp", "pair", "revoke", "detach"] {
+        for helper in ["host", "notes-mcp", "relay", "pair", "revoke", "detach"] {
             assert!(!super::standalone_args(format!("tj\0{helper}\0").as_bytes()), "{helper}");
         }
     }
@@ -659,15 +690,16 @@ mod tests {
         assert!(!super::standalone_running(&std::env::current_exe().unwrap()));
     }
     #[test]
-    fn revoked_keys_fail() {
+    fn revoked_and_older_keys_fail() {
         let dir = tempfile::tempdir().unwrap();
         let id = store::new_id();
-        let key = format!("{id}.secret");
         let path = dir.path().join(&id);
-        fs::write(&path, digest(&key)).unwrap();
-        assert!(authorized(dir.path(), &key));
-        assert!(!authorized(dir.path(), &format!("{id}.other")));
+        fs::write(&path, "tj1 secret").unwrap();
+        assert_eq!(super::secret(dir.path(), &id).unwrap(), "secret");
+        assert!(!authorized(dir.path(), "../secret"));
+        fs::write(&path, "0".repeat(64)).unwrap();
+        assert!(!authorized(dir.path(), &id), "a digest from before the relay is no secret");
         fs::remove_file(path).unwrap();
-        assert!(!authorized(dir.path(), &key));
+        assert!(!authorized(dir.path(), &id));
     }
 }

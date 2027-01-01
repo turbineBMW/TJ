@@ -226,9 +226,6 @@ pub struct SettingsView {
     account_editor: Option<AccountEditor>,
     /// The guidance for pull request drafts being edited, in place of the Models rows.
     style_editor: Option<Entity<TextareaState>>,
-    pairing_host: Option<String>,
-    /// This computer's Tailscale Serve address, once found: what the pairing QR code points the phone at.
-    pairing_address: Option<String>,
     opacity_slider: Entity<SliderState>,
     glide_slider: Entity<SliderState>,
     scroll: ScrollHandle,
@@ -340,8 +337,6 @@ impl SettingsView {
             opacity_slider,
             glide_slider,
             scroll: ScrollHandle::new(),
-            pairing_host: None,
-            pairing_address: None,
             _subscriptions: vec![opacity_events, glide_events, guard_observer, recorder],
         }
     }
@@ -1128,20 +1123,12 @@ impl SettingsView {
 
     fn pair_phone(&mut self, cx: &mut Context<Self>) {
         self.pick(RowKind::PairPhone, cx);
-        self.pairing_host = Some("Checking Tailscale…".into());
+        let started = crate::remote::start_pairing().is_ok();
         cx.notify();
+        if !started {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            let address = cx.background_executor().spawn(async { crate::remote::serve_address() }).await;
-            let started = this.update(cx, |v, cx| {
-                v.pairing_address = address.clone();
-                v.pairing_host = Some(address.unwrap_or_else(|| "Check Tailscale Serve for this computer.".into()));
-                let started = crate::remote::start_pairing().is_ok();
-                cx.notify();
-                started
-            });
-            if !matches!(started, Ok(true)) {
-                return;
-            }
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                 if this.update(cx, |_, cx| cx.notify()).is_err() || !crate::remote::pairing_status().1 {
@@ -1220,10 +1207,8 @@ impl SettingsView {
                     }))
             }));
         let (status, active) = crate::remote::pairing_status();
-        let hint = match &self.pairing_host {
-            Some(host) => format!("{host}\n{status}"),
-            None => status,
-        };
+        let hint =
+            [crate::relay::status(), status].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
         let mut rows = vec![
             self.row(
                 RowKind::NewProjectDefault,
@@ -1256,7 +1241,7 @@ impl SettingsView {
                 usage_refresh.into_any_element(),
                 cx,
             ),
-            self.row(RowKind::PairPhone,picked,"Pair Android phone",Some(hint),
+            self.row(RowKind::PairPhone,picked,"Pair phone",Some(hint),
                 Button::new("pair-phone").small().primary().label(if active{"New code"}else{"Start pairing"})
                     .on_click(cx.listener(|this,_,_,cx|this.pair_phone(cx))).into_any_element(),cx),
         ];
@@ -1266,12 +1251,10 @@ impl SettingsView {
         rows
     }
 
-    /// The QR code for the live pairing code, which the phone scans instead of typing the
-    /// address and code. Drawn black on white whatever the theme, as scanners expect.
+    /// The QR code for the live pairing code, which the phone scans. Drawn black on white whatever
+    /// the theme, as scanners expect.
     fn pairing_qr(&self, cx: &App) -> Option<AnyElement> {
-        let address = self.pairing_address.as_deref()?;
-        let code = crate::remote::pairing_code()?;
-        let (width, dark) = crate::remote::qr(&crate::remote::pairing_link(address, &code))?;
+        let (width, dark) = crate::remote::qr(&crate::remote::pairing_link()?)?;
         let module = 5.;
         let quiet = 4.;
         let side = px((width as f32 + 2. * quiet) * module);

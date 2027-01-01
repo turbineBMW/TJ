@@ -22,6 +22,24 @@ impl Workspace {
         self.state.project(b["project"].as_str().unwrap_or_default()).cloned().context("Unknown project")
     }
 
+    /// The event a phone shows for a thread: an open request, or else a turn that ended.
+    fn mobile_event(&self, thread: &str, cx: &App) -> Option<Value> {
+        let pending = self.threads.get(thread).and_then(|t| t.read(cx).mobile_pending());
+        let ended = self.mobile_events.get(thread).filter(|(kind, _)| !kind.is_waiting());
+        pending.or_else(|| ended.map(|(kind, key)| json!({"kind":kind,"key":key})))
+    }
+
+    /// Every thread with an event, for the relay. It sees these unsealed, so they hold no text.
+    pub(crate) fn mobile_alerts(&self, cx: &App) -> Vec<Value> {
+        let threads = self.state.projects.iter().flat_map(|p| &p.threads);
+        threads
+            .filter_map(|t| {
+                let event = self.mobile_event(&t.id, cx)?;
+                Some(json!({"thread":t.id,"kind":event["kind"],"key":event["key"]}))
+            })
+            .collect()
+    }
+
     pub(crate) fn mobile(&mut self, b: &Value, window: &mut Window, cx: &mut Context<Self>) -> Result<Value> {
         let op = b["op"].as_str().context("Missing operation")?;
         let id = b["thread"].as_str().unwrap_or_default();
@@ -37,11 +55,9 @@ impl Workspace {
                 let projects=self.state.projects.iter().map(|p|{
                     let threads=p.threads.iter().map(|t|{
                         let live=self.threads.get(&t.id).map(|a|a.read(cx));
-                        let pending=live.and_then(|a|a.mobile_pending());
-                        let event=self.mobile_events.get(&t.id).filter(|(k,_)|!k.is_waiting());
                         json!({"id":t.id,"title":t.title.as_deref().unwrap_or("New thread"),"agent":t.agent.label(),"archived":t.archived,
                             "busy":live.is_some_and(|a|a.status!=crate::thread::Status::Idle),
-                            "event":pending.or_else(||event.map(|(kind,key)|json!({"kind":kind,"key":key})))})
+                            "event":self.mobile_event(&t.id,cx)})
                     }).collect::<Vec<_>>();
                     json!({"id":p.id,"name":p.name,"threads":threads})
                 }).collect::<Vec<_>>();

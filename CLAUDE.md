@@ -20,3 +20,5 @@ cargo test
 `rustfmt.toml` sets `max_width = 120` and `use_small_heuristics = "Max"`, so
 rustfmt often joins builder chains onto one line. Don't hand-format them; let
 `cargo fmt` decide, or `cargo fmt --check` fails in CI.
+
+`relay/` is a separate crate with its own lockfile. When you change it, run the same three there.
