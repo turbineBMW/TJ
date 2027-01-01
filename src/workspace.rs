@@ -3341,7 +3341,8 @@ impl Workspace {
         }
     }
 
-    /// A new thread in the project on show: its start screen, with the prompt box focused.
+    /// A new thread in the project on show, in place of its session, which is closed: the start
+    /// screen, with the prompt box focused.
     fn new_thread_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project =
             self.active_project().map(|p| p.id.clone()).or_else(|| self.state.projects.first().map(|p| p.id.clone()));
@@ -3353,7 +3354,7 @@ impl Workspace {
             {
                 return;
             }
-            self.new_thread(&project, window, cx);
+            self.replace_session(&project, window, cx);
         }
     }
 

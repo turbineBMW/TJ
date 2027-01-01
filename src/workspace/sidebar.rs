@@ -230,6 +230,21 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Close the session on show, as [`Self::close_session`] does, with a new thread in its place
+    /// in the sidebar. One with only an unsent draft stays open, as nothing else leads back to it.
+    pub(super) fn replace_session(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let closing = self.active_thread().filter(|view| !view.read(cx).is_fresh()).zip(self.active.clone());
+        let Some(new) = self.state.new_thread(project_id) else { return };
+        if let Some((view, old)) = closing {
+            if let Some(slot) = self.state.open_threads.iter_mut().flatten().find(|id| **id == old) {
+                *slot = new.clone();
+            }
+            // Only an idle one: an agent at work goes on.
+            view.update(cx, |t, _| t.stop_idle_process());
+        }
+        self.open_thread(&new, window, cx);
+    }
+
     /// The session under this one in the sidebar, or else the one over it.
     pub(super) fn beside(&self, thread_id: &str) -> Option<String> {
         let open: Vec<&String> = self
@@ -1003,20 +1018,51 @@ mod tests {
     fn a_new_thread_joins_the_list_and_goes_if_left_blank(cx: &mut TestAppContext) {
         let (mut cx, workspace, _, [first, second]) = two_sessions(cx);
         let cx = &mut cx;
-        press("ctrl-shift-o", cx);
+        // As a project's + does.
+        let start = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |w, window, cx| {
+                let project = w.active_project_id().unwrap();
+                w.new_thread(&project, window, cx)
+            });
+            settle(cx);
+        };
+        start(cx);
         let blank = active(&workspace, cx);
         assert_eq!(open(&workspace, cx), [blank.clone(), first.clone(), second.clone()]);
         press("ctrl-2", cx);
         assert_eq!(open(&workspace, cx), [first.clone(), second.clone()], "left without a word");
 
         // One with something typed in its prompt box stays.
-        press("ctrl-shift-o", cx);
+        start(cx);
         let draft = active(&workspace, cx);
         assert_ne!(draft, first);
         let view = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
         view.update_in(cx, |t, window, cx| t.set_prompt("Half a thought", window, cx));
         press("ctrl-2", cx);
         assert_eq!(open(&workspace, cx), [draft, first, second]);
+    }
+
+    #[gpui_kit::test]
+    fn the_new_thread_key_closes_the_session_on_show_and_takes_its_place(cx: &mut TestAppContext) {
+        let (mut cx, workspace, paths, [first, second]) = two_sessions(cx);
+        let cx = &mut cx;
+        press("ctrl-2", cx);
+        press("ctrl-shift-o", cx);
+        let new = active(&workspace, cx);
+        assert!(new != first && new != second);
+        assert_eq!(open(&workspace, cx), [first.clone(), new.clone()]);
+        assert_eq!(State::load(&paths).unwrap().open_threads, Some(vec![first.clone(), new.clone()]));
+        let kept = workspace.read_with(cx, |w, _| w.state.thread(&second).is_some_and(|(_, t)| !t.archived));
+        assert!(kept, "closed, not archived or deleted");
+
+        // A draft left behind another tab isn't closed with it.
+        let view = workspace.read_with(cx, |w, _| w.active_thread().unwrap());
+        view.update_in(cx, |t, window, cx| t.set_prompt("Half a thought", window, cx));
+        press("ctrl-shift-g", cx);
+        press("ctrl-shift-o", cx);
+        let newest = active(&workspace, cx);
+        assert_ne!(newest, new);
+        assert_eq!(open(&workspace, cx), [newest, first, new]);
     }
 
     #[gpui_kit::test]
