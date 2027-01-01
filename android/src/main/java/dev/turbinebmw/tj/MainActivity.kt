@@ -21,6 +21,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -28,7 +29,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -40,6 +42,7 @@ import androidx.lifecycle.*
 import androidx.work.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.map
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
@@ -52,6 +55,10 @@ import java.util.concurrent.TimeUnit
 data class Panel(val project: String, val name: String, val op: String, val number: Int = 0,
                  val id: Long = 0, val run: Long = 0, val extra: String = "")
 
+/** Where a screen is shown: alone, or on one side of an unfolded phone. */
+enum class Pane { Single, List, Detail }
+val LocalPane = staticCompositionLocalOf { Pane.Single }
+
 /**
  * After the user confirms with a biometric or the device PIN, further commands run without
  * another prompt for this long, as long as the app stays in the foreground. Pairing and
@@ -61,6 +68,9 @@ private const val TRUST_MS = 5 * 60 * 1000L
 
 @OptIn(ExperimentalMaterial3Api::class)
 class MainActivity : ComponentActivity() {
+    /** The dock's selection: `inbox`, `computers` or `alerts`. */
+    internal var tab by mutableStateOf("inbox")
+    /** The computer whose projects, thread or tool is open. Outside the computers tab, only with one of the last two. */
     internal var host by mutableStateOf("")
     internal var thread by mutableStateOf("")
     // These live in Hosts, like message drafts, so they survive rotation and other
@@ -76,6 +86,8 @@ class MainActivity : ComponentActivity() {
     internal val cache get() = Hosts.cache
     /** Line comments written on a pull request's files, sent with its next review. */
     internal val drafts get() = Hosts.reviewDrafts
+    /** The computer and ID of the password prompt being answered. */
+    internal var asked by mutableStateOf<Pair<String,String>?>(null)
     private var pairing by mutableStateOf(false)
     private var pairLink by mutableStateOf("")
     private var certificate by mutableStateOf<String?>(null)
@@ -89,9 +101,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // The app's own bars reach behind the system's; its scrim would cut them off.
+        window.isNavigationBarContrastEnforced = false
         Hosts.init(this)
         certificate = Certificate.alias
         savedInstanceState?.let {
+            tab = it.getString("tab") ?: "inbox"
             host = it.getString("host").orEmpty()
             thread = it.getString("thread").orEmpty()
             pairing = it.getBoolean("pairing")
@@ -104,6 +119,10 @@ class MainActivity : ComponentActivity() {
         // A fresh start opens no project tools; a recreated activity keeps the ones open.
         if (savedInstanceState==null) { panels=emptyList(); open(intent) }
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { pollLoop() } }
+        // Live monitoring follows the bells; started here, since Android lets only an app on screen do it.
+        lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { Hosts.watch.map { it.live }.collect { live ->
+            if (live && !Hosts.monitoring.value) startForegroundService(Intent(this@MainActivity,Monitor::class.java))
+        } } }
         setContent {
             val dark = isSystemInDarkTheme()
             val colors = if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
@@ -144,6 +163,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putString("tab",tab)
         outState.putString("host",host)
         outState.putString("thread",thread)
         outState.putBoolean("pairing",pairing)
@@ -168,8 +188,12 @@ class MainActivity : ComponentActivity() {
             return
         }
         val path = data.pathSegments ?: return
+        tab = "inbox"
         host = path.getOrNull(0).orEmpty().takeIf { it in Hosts.all.value }.orEmpty()
         thread = if (host.isEmpty()) "" else path.getOrNull(1).orEmpty()
+        asked = if (host.isEmpty()) null else data.getQueryParameter("prompt")?.let { host to it }
+        // A computer went offline or came back: show the computer itself.
+        if (thread.isEmpty() && host.isNotEmpty()) tab = "computers"
         panels = emptyList()
         pairing = false
     }
@@ -225,25 +249,88 @@ class MainActivity : ComponentActivity() {
 
     internal fun push(p: Panel) { panels=panels+p }
 
+    internal fun show(h: String,id: String) { panels=emptyList(); host=h; thread=id }
+
     internal fun back() {
         when {
             pairing -> pairing=false
             panels.isNotEmpty() -> panels=panels.dropLast(1)
             thread.isNotEmpty() -> thread=""
-            else -> host=""
+            host.isNotEmpty() -> host=""
+            else -> tab="inbox"
         }
+        closeHost()
+    }
+
+    /** Only the computers tab keeps a computer open by itself. */
+    private fun closeHost() { if (tab!="computers" && thread.isEmpty() && panels.isEmpty()) host="" }
+
+    private fun select(name: String) {
+        // A second tap goes back to the list of computers.
+        if (tab==name) { host=""; thread=""; panels=emptyList() } else tab=name
+        closeHost()
     }
 
     @Composable private fun App() {
         val hosts by Hosts.all.collectAsState()
         val h=hosts[host]
-        BackHandler(pairing || host.isNotEmpty()) { back() }
+        BackHandler(pairing || host.isNotEmpty() || tab!="inbox") { back() }
         LaunchedEffect(host,thread) { kick.trySend(Unit) }
         LaunchedEffect(h==null) { if (h==null) { host=""; thread=""; panels=emptyList() } }
+        asked?.let { (name,id) ->
+            val from=hosts[name]
+            val prompt=from?.prompts?.find { it.getString("id")==id }
+            // Answered on the computer, or timed out. While only the relay has reported it, or
+            // the app was just opened from its notification, its text is still on the way.
+            if (from!=null && prompt!=null && prompt.has("kind")) PromptDialog(from,prompt)
+            else if (from==null || (from.online && prompt==null)) LaunchedEffect(id) {
+                delay(4000)
+                if (asked?.second==id) { asked=null; say("That prompt is gone. It was answered on the computer, or it timed out.") }
+            }
+        }
+        val fold by remember { androidx.window.layout.WindowInfoTracker.getOrCreate(this).windowLayoutInfo(this) }.collectAsState(null)
+        val (width,height)=with(LocalDensity.current) { LocalWindowInfo.current.containerSize.let { it.width.toDp() to it.height.toDp() } }
+        // Half open like a book, each page gets one pane.
+        val crease=fold?.displayFeatures?.filterIsInstance<androidx.window.layout.FoldingFeature>()
+            ?.find { it.isSeparating && it.orientation==androidx.window.layout.FoldingFeature.Orientation.VERTICAL }
+            ?.let { with(LocalDensity.current) { it.bounds.left.toDp() } }
+        val side=listPane(width.value,height.value)?.let { crease ?: it.dp }
+        val saved=androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+        // Moved rather than made again when the phone folds, so lists stay where they were scrolled.
+        val list=remember { movableContentOf { hosts: Map<String,Host> ->
+            val open=hosts[host].takeIf { tab=="computers" }
+            saved.SaveableStateProvider(tab+":"+open?.name.orEmpty()) {
+                when {
+                    open!=null -> HostScreen(open)
+                    tab=="computers" -> ComputersScreen(hosts.values)
+                    tab=="alerts" -> AlertsScreen(hosts.values)
+                    else -> InboxScreen(hosts.values)
+                }
+            }
+        } }
+        Row(Modifier.fillMaxSize()) {
+            if (side!=null) {
+                CompositionLocalProvider(LocalPane provides Pane.List) {
+                    Box(Modifier.width(side).consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.End))) { list(hosts) }
+                }
+                VerticalDivider()
+            }
+            CompositionLocalProvider(LocalPane provides if (side!=null) Pane.Detail else Pane.Single) {
+                Box(Modifier.weight(1f).then(if (side!=null) Modifier.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start)) else Modifier)) {
+                    if (pairing || h!=null && (panel!=null || thread.isNotEmpty())) Detail(h)
+                    else if (side==null) list(hosts)
+                    else Screen("") { padding ->
+                        EmptyState("Nothing open","Pick a thread or a project tool on the left.",Modifier.padding(padding).padding(top=120.dp))
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable private fun Detail(h: Host?) {
         val p=panel
         when {
-            pairing -> PairScreen()
-            h==null -> InboxScreen(hosts.values)
+            pairing || h==null -> PairScreen()
             p!=null -> key(p) {
                 when (p.op) {
                     "notes" -> NotesScreen(h,p)
@@ -255,8 +342,25 @@ class MainActivity : ComponentActivity() {
                     else -> PanelScreen(h,p)
                 }
             }
-            thread.isNotEmpty() -> key(host,thread) { ConversationScreen(h,h.threads.find { it.getString("id")==thread }) }
-            else -> HostScreen(h)
+            else -> key(host,thread) { ConversationScreen(h,h.threads.find { it.getString("id")==thread }) }
+        }
+    }
+
+    /** The bottom bar of the list screens. */
+    @Composable private fun Dock() {
+        val hosts by Hosts.all.collectAsState()
+        val watch by Hosts.watch.collectAsState()
+        val waits=hosts.values.sumOf { h -> h.prompts.size+h.threads.count { it.optJSONObject("event")?.optString("kind") in waiting } }
+        NavigationBar(Modifier.height(64.dp+WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()),
+            containerColor=Color.Transparent,tonalElevation=0.dp) {
+            for ((name,label,icon) in listOf(
+                Triple("inbox","Inbox",Icons.Filled.Email),
+                Triple("computers","Computers",Icons.Filled.Home),
+                Triple("alerts","Alerts",if (watch.live) Icons.Filled.Notifications else Icons.Outlined.Notifications))) {
+                NavigationBarItem(tab==name,{ select(name) },{
+                    BadgedBox({ if (name=="inbox" && waits>0) Badge { Text("$waits") } }) { Icon(icon,null) }
+                },label={Text(label)})
+            }
         }
     }
 
@@ -265,10 +369,13 @@ class MainActivity : ComponentActivity() {
         actions: @Composable RowScope.()->Unit={}, bottom: @Composable ()->Unit={},
         fab: @Composable ()->Unit={}, content: @Composable (PaddingValues)->Unit,
     ) {
-        val scroll=TopAppBarDefaults.pinnedScrollBehavior()
-        Scaffold(Modifier.nestedScroll(scroll.nestedScrollConnection),
+        val page=rememberBackdrop()
+        val pane=LocalPane.current
+        // Beside the list, the first screen has nothing to go back to.
+        val goBack=onBack.takeIf { pane!=Pane.Detail || pairing || panels.size+(if (thread.isEmpty()) 0 else 1)>1 }
+        Scaffold(
             topBar={
-                Column {
+                Column(Modifier.glass(page,lineOnTop=false)) {
                     TopAppBar(title={
                         Column {
                             Text(title,maxLines=1,overflow=TextOverflow.Ellipsis)
@@ -276,12 +383,15 @@ class MainActivity : ComponentActivity() {
                                 color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
                         }
                     },navigationIcon={
-                        if (onBack!=null) IconButton(onClick=onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack,"Back") }
-                    },actions=actions,scrollBehavior=scroll)
-                    if (working) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
+                        if (goBack!=null) IconButton(onClick=goBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack,"Back") }
+                    },actions=actions,colors=TopAppBarDefaults.topAppBarColors(containerColor=Color.Transparent,scrolledContainerColor=Color.Transparent))
+                    if (working && pane!=Pane.List) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
                 }
             },
-            bottomBar=bottom,floatingActionButton=fab,snackbarHost={ SnackbarHost(snackbar) },content=content)
+            bottomBar={ Box(Modifier.glass(page,lineOnTop=true)) { bottom() } },floatingActionButton=fab,
+            snackbarHost={ if (pane!=Pane.List) SnackbarHost(snackbar) }) { padding ->
+            Box(Modifier.fillMaxSize().backdrop(page)) { content(padding) }
+        }
     }
 
     internal fun statusLine(h: Host): String {
@@ -312,14 +422,14 @@ class MainActivity : ComponentActivity() {
                 Attention(h,p.getString("name"),t,e.getString("kind"),e.optString("key"))
             } }
         }.filter { it.kind in waiting || it.key !in seen }.sortedBy { if (it.kind in waiting) 0 else 1 }
+        val waits=attention.count { it.kind in waiting }+shown.sumOf { it.prompts.size }
         val subtitle=when {
             hosts.isEmpty() -> null
-            attention.any { it.kind in waiting } -> "${attention.count { it.kind in waiting }} waiting on you"
+            waits>0 -> "$waits waiting on you"
             else -> "${hosts.count { it.online }} of ${hosts.size} computers connected"
         }
-        Screen("TJ",subtitle,actions={
-            if (hosts.isNotEmpty()) IconButton(onClick={pairing=true}) { Icon(Icons.Filled.Add,"Pair a computer") }
-        }) { padding ->
+        val running=shown.flatMap { h -> h.threads.filter { it.optBoolean("busy") && it.optJSONObject("event")?.optString("kind") !in waiting }.map { h to it } }
+        Screen("TJ",subtitle,bottom={ Dock() }) { padding ->
             if (hosts.isEmpty()) {
                 EmptyState("Pair a computer","Control TJ on your computers from this phone, wherever they are. Start pairing in TJ on the computer first.",
                     Modifier.padding(padding).padding(top=48.dp)) {
@@ -336,7 +446,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 item { SectionHeader("Needs you") }
-                if (attention.isEmpty()) item {
+                for (h in shown) items(h.prompts,key={ h.name+":"+it.getString("id") }) { PromptCard(h,it) }
+                if (attention.isEmpty() && shown.all { it.prompts.isEmpty() }) item {
                     Card(Modifier.fillMaxWidth(),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surfaceContainerLow)) {
                         ListItem(headlineContent={Text("All caught up")},
                             supportingContent={Text("Questions, approvals and finished turns show up here.")},
@@ -345,23 +456,96 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 items(attention,key={ it.host.name+":"+it.thread.getString("id") }) { a ->
-                    Card(onClick={host=a.host.name;thread=a.thread.getString("id")},modifier=Modifier.fillMaxWidth()) {
+                    Card(onClick={ show(a.host.name,a.thread.getString("id")) },modifier=Modifier.fillMaxWidth()) {
                         ListItem(headlineContent={Text(a.thread.getString("title"),maxLines=2,overflow=TextOverflow.Ellipsis)},
                             overlineContent={Text(eventLabel(a.kind))},
                             supportingContent={Text(listOf(a.thread.optString("agent"),a.project,shortName(a.host.name)).joinToString(" · "))},
                             leadingContent={ThreadBadge(a.thread)},colors=listColors())
                     }
                 }
-                item { SectionHeader("Computers") }
-                items(hosts.toList(),key={ it.name }) { h -> HostCard(h) }
-                item { LiveMonitoring() }
+                if (running.isNotEmpty()) item { SectionHeader("Running") }
+                items(running,key={ (h,t) -> "running:"+h.name+":"+t.getString("id") }) { (h,t) ->
+                    Card(Modifier.fillMaxWidth(),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surfaceContainerLow)) { ThreadRow(h,t) }
+                }
             }
         }
     }
 
+    @Composable private fun ComputersScreen(hosts: Collection<Host>) {
+        Screen("Computers","${hosts.count { it.online }} of ${hosts.size} connected",actions={
+            IconButton(onClick={pairing=true}) { Icon(Icons.Filled.Add,"Pair a computer") }
+        },bottom={ Dock() }) { padding ->
+            LazyColumn(Modifier.fillMaxSize(),contentPadding=padding.plus(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                if (hosts.isEmpty()) item {
+                    EmptyState("No computers","Pair one to see its projects and threads here.") { Button(onClick={pairing=true}) { Text("Pair a computer") } }
+                }
+                items(hosts.toList(),key={ it.name }) { h -> HostCard(h) }
+            }
+        }
+    }
+
+    @Composable private fun AlertsScreen(hosts: Collection<Host>) {
+        val watch by Hosts.watch.collectAsState()
+        val belled=hosts.flatMap { h -> h.threads.filter { bellKey(h.name,it.getString("id")) in watch.bells }.map { h to it } }
+        Screen("Alerts",when {
+            watch.everything -> "Every thread, as it happens"
+            belled.isNotEmpty() -> "Only threads with the bell on"
+            else -> "About every 15 minutes"
+        },bottom={ Dock() }) { padding ->
+            LazyColumn(Modifier.fillMaxSize(),contentPadding=padding.plus(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                item {
+                    Card(Modifier.fillMaxWidth(),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surfaceContainerLow)) {
+                        ListItem(headlineContent={Text("Every thread")},
+                            supportingContent={Text("Questions, approvals, passwords and finished turns on all your computers, at once.")},
+                            trailingContent={Switch(watch.everything,{ on -> Hosts.setWatch { it.copy(everything=on) }; if (on) checkAllowed() })},
+                            colors=listColors())
+                    }
+                }
+                item { SectionHeader("Threads with the bell on") }
+                if (belled.isEmpty()) item {
+                    Text("Tap the bell in a thread to hear about that one only. With no bells and the switch above off, TJ checks every thread about every 15 minutes.",
+                        Modifier.padding(horizontal=4.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                items(belled,key={ (h,t) -> h.name+":"+t.getString("id") }) { (h,t) ->
+                    Card(Modifier.fillMaxWidth(),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surfaceContainerLow)) {
+                        Row(verticalAlignment=Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) { ThreadRow(h,t,bell=false) }
+                            Bell(h,t)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Turns alerts for one thread on or off. Turning it on means this thread, not every one. */
+    @Composable private fun Bell(h: Host,t: JSONObject) {
+        val watch by Hosts.watch.collectAsState()
+        val key=bellKey(h.name,t.getString("id"))
+        val on=key in watch.bells
+        IconToggleButton(on,{ now ->
+            val all=watch.everything
+            Hosts.setWatch { if (now) Watch(false,it.bells+key) else it.copy(bells=it.bells-key) }
+            if (now && checkAllowed()) say(when {
+                all -> "Alerts are now only for threads with the bell on"
+                Hosts.watch.value.bells.size>1 -> "You'll hear about this thread too"
+                else -> "You'll hear about this thread only"
+            })
+        }) {
+            Icon(if (on) Icons.Filled.Notifications else Icons.Outlined.Notifications,if (on) "Alerts on for this thread" else "Alerts off for this thread")
+        }
+    }
+
+    /** Says so when Android would hide the alerts just asked for. */
+    private fun checkAllowed(): Boolean {
+        val allowed=getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled()
+        if (!allowed) say("Notifications are off for TJ. Turn them on in Android's settings.")
+        return allowed
+    }
+
     @Composable private fun HostCard(h: Host) {
         val running=h.threads.count { it.optBoolean("busy") }
-        Card(onClick={host=h.name;thread=""},modifier=Modifier.fillMaxWidth()) {
+        Card(onClick={ show(h.name,"") },modifier=Modifier.fillMaxWidth()) {
             ListItem(headlineContent={Text(shortName(h.name),fontWeight=FontWeight.SemiBold)},
                 supportingContent={
                     Text(if (h.online) "${h.projects.size} projects"+(if (running>0) " · $running running" else "") else statusLine(h),
@@ -369,19 +553,6 @@ class MainActivity : ComponentActivity() {
                 },
                 leadingContent={StatusDot(h.online)},
                 trailingContent={Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight,null)},colors=listColors())
-        }
-    }
-
-    @Composable private fun LiveMonitoring() {
-        val live by Hosts.monitoring.collectAsState()
-        val service=Intent(this,Monitor::class.java)
-        Card(Modifier.fillMaxWidth().padding(top=8.dp),
-            colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surfaceContainerLow)) {
-            ListItem(headlineContent={Text("Live monitoring")},
-                supportingContent={Text(if (live) "On. Questions, approvals and finished turns arrive at once."
-                    else "Off. Background checks run about every 15 minutes.")},
-                trailingContent={Switch(live,{ if (it) startForegroundService(service) else stopService(service) })},
-                colors=listColors())
         }
     }
 
@@ -471,7 +642,7 @@ class MainActivity : ComponentActivity() {
     @Composable private fun HostScreen(h: Host) {
         var adding by remember { mutableStateOf(false) }
         var forgetting by remember { mutableStateOf(false) }
-        Screen(shortName(h.name),statusLine(h),onBack={host=""},actions={
+        Screen(shortName(h.name),statusLine(h),onBack={ host=""; thread=""; panels=emptyList() },bottom={ Dock() },actions={
             IconButton(onClick={adding=true},enabled=h.online) { Icon(Icons.Filled.Add,"Add project") }
             Overflow { close ->
                 DropdownMenuItem(text={Text("Forget this computer")},leadingIcon={Icon(Icons.Filled.Delete,null)},
@@ -480,6 +651,7 @@ class MainActivity : ComponentActivity() {
         }) { padding ->
             LazyColumn(contentPadding=padding.plus(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
                 if (!h.online) item { Offline(h) }
+                items(h.prompts,key={ it.getString("id") }) { PromptCard(h,it) }
                 if (h.projects.isEmpty()) item {
                     EmptyState("No projects","Add a folder on ${shortName(h.name)} to start threads in it.") {
                         Button(onClick={adding=true},enabled=h.online) { Text("Add project") }
@@ -532,18 +704,21 @@ class MainActivity : ComponentActivity() {
             }
             if (active.isEmpty() && archived.isEmpty())
                 Text("No threads yet",color=MaterialTheme.colorScheme.onSurfaceVariant,modifier=Modifier.padding(16.dp))
-            for (t in active) ThreadRow(t)
+            for (t in active) ThreadRow(h,t)
             if (archived.isNotEmpty()) {
                 TextButton(onClick={showArchived=!showArchived},modifier=Modifier.padding(horizontal=8.dp)) {
                     Text(if (showArchived) "Hide archived" else "${archived.size} archived")
                 }
-                if (showArchived) for (t in archived) ThreadRow(t)
+                if (showArchived) for (t in archived) ThreadRow(h,t)
             }
             Spacer(Modifier.height(8.dp))
         }
     }
 
-    @Composable private fun ThreadRow(t: JSONObject) {
+    @Composable private fun ThreadRow(h: Host,t: JSONObject,bell: Boolean=true) {
+        val id=t.getString("id")
+        val watch by Hosts.watch.collectAsState()
+        val open=LocalPane.current==Pane.List && host==h.name && thread==id
         val kind=t.optJSONObject("event")?.optString("kind")
         ListItem(headlineContent={Text(t.getString("title"),maxLines=1,overflow=TextOverflow.Ellipsis)},
             supportingContent={Text(t.getString("agent")+when {
@@ -552,8 +727,10 @@ class MainActivity : ComponentActivity() {
                 t.optBoolean("archived") -> " · Archived"
                 else -> ""
             })},
-            leadingContent={ThreadBadge(t,36.dp)},colors=listColors(),
-            modifier=Modifier.clickable { thread=t.getString("id") })
+            leadingContent={ThreadBadge(t,36.dp)},
+            trailingContent=if (bell && bellKey(h.name,id) in watch.bells) ({ Icon(Icons.Filled.Notifications,"Alerts on",Modifier.size(18.dp)) }) else null,
+            colors=ListItemDefaults.colors(containerColor=if (open) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent),
+            modifier=Modifier.clickable { show(h.name,id) })
     }
 
     @Composable private fun NewThread(h: Host,project: String) {
@@ -577,7 +754,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable private fun ConversationScreen(h: Host,t: JSONObject?) {
         if (t==null) {
-            Screen("Thread",onBack={thread=""}) { padding ->
+            Screen("Thread",onBack={ back() }) { padding ->
                 EmptyState("Thread unavailable","It may have been removed on ${shortName(h.name)}.",Modifier.padding(padding))
             }
             return
@@ -594,7 +771,8 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(eventKey) { Hosts.markSeen(h,id) }
         val subtitle=listOfNotNull(t.optString("agent"),detail?.optString("model")?.takeIf { it.isNotEmpty() },
             detail?.optDouble("cost",0.0)?.let(::costLabel)?.takeIf { it.isNotEmpty() }).joinToString(" · ")
-        Screen(t.getString("title"),subtitle,onBack={thread=""},actions={
+        Screen(t.getString("title"),subtitle,onBack={ back() },actions={
+            Bell(h,t)
             if (busy) IconButton(onClick={act(h,"stop")},enabled=h.online && !working) { StopGlyph(MaterialTheme.colorScheme.error) }
             Overflow { close ->
                 DropdownMenuItem(text={Text("Rename")},leadingIcon={Icon(Icons.Filled.Edit,null)},
@@ -611,6 +789,7 @@ class MainActivity : ComponentActivity() {
             LazyColumn(Modifier.fillMaxSize(),contentPadding=padding.plus(16.dp),reverseLayout=true,
                 verticalArrangement=Arrangement.spacedBy(12.dp)) {
                 // Reversed: the newest item is first, so the list stays pinned to the bottom as rows arrive.
+                items(h.prompts.filter { it.optString("thread").let { from -> from.isEmpty() || from==id } },key={ it.getString("id") }) { PromptCard(h,it) }
                 if (request!=null && pending!=null) item(pending.getString("key")) { Request(h,t,request,pending) }
                 else if (busy) item("working") { Working() }
                 if (!h.online) item("offline") { Offline(h) }
@@ -681,7 +860,7 @@ class MainActivity : ComponentActivity() {
         val draftKey=h.name+":"+t.getString("id")
         val draft=Hosts.drafts[draftKey].orEmpty()
         val canSend=h.online && draft.isNotBlank() && !working
-        Surface(color=MaterialTheme.colorScheme.surfaceContainer) {
+        Box {
             Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
                 .padding(horizontal=12.dp,vertical=8.dp),verticalAlignment=Alignment.Bottom) {
                 TextField(draft,{Hosts.drafts[draftKey]=it},modifier=Modifier.weight(1f),maxLines=6,enabled=h.online,
@@ -933,7 +1112,7 @@ class MainActivity : ComponentActivity() {
         var input by rememberSaveable { mutableStateOf("") }
         val attached=data?.has("target")==true
         val enabled=h.online && !working
-        Surface(color=MaterialTheme.colorScheme.surfaceContainer) {
+        Box {
             Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)).padding(8.dp)) {
                 Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                     if (attached) for ((name,seq) in listOf("Ctrl C" to "\u0003","Esc" to "\u001b","Tab" to "\t","↑" to "\u001b[A","↓" to "\u001b[B"))
