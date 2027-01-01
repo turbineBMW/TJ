@@ -177,6 +177,9 @@ impl ClaudeSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(thread) = options.notes.as_ref().and_then(|n| n.context.thread.as_ref()) {
+            command.env(crate::askpass::THREAD_ENV, thread);
+        }
         let launched_home = apply_config_dir(&mut command, options.config_dir.as_deref());
         let mut child = command.spawn().with_context(|| format!("could not start {}", binary.display()))?;
         let stdin = child.stdin.take().context("claude stdin")?;

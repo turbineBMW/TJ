@@ -29,14 +29,17 @@ impl Workspace {
         pending.or_else(|| ended.map(|(kind, key)| json!({"kind":kind,"key":key})))
     }
 
-    /// Every thread with an event, for the relay. It sees these unsealed, so they hold no text.
+    /// Every thread with an event and every password prompt, for the relay. It sees these
+    /// unsealed, so they hold no text. A prompt's thread is empty when no agent of TJ's caused it.
     pub(crate) fn mobile_alerts(&self, cx: &App) -> Vec<Value> {
         let threads = self.state.projects.iter().flat_map(|p| &p.threads);
+        let prompts = self.askpass.iter().map(|p| json!({"thread":p["thread"],"kind":"askpass","key":p["id"]}));
         threads
             .filter_map(|t| {
                 let event = self.mobile_event(&t.id, cx)?;
                 Some(json!({"thread":t.id,"kind":event["kind"],"key":event["key"]}))
             })
+            .chain(prompts)
             .collect()
     }
 
@@ -61,7 +64,9 @@ impl Workspace {
                     }).collect::<Vec<_>>();
                     json!({"id":p.id,"name":p.name,"threads":threads})
                 }).collect::<Vec<_>>();
-                return Ok(snapshot(json!(projects), detail, b, cx.graphical_environment().is_some()));
+                let mut reply = snapshot(json!(projects), detail, b, cx.graphical_environment().is_some());
+                reply["askpass"] = json!(self.askpass);
+                return Ok(reply);
             }
             "terminal" | "type" | "spawn" => {
                 let panes = self.project_panes(project, None, window, cx).context("Unknown project")?;

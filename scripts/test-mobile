@@ -5,7 +5,7 @@ Needs python-cryptography, a debug build of TJ and one of the relay (`cargo buil
 TJ connects over TLS with a client certificate, to a small proxy here that stands in for Caddy.
 Set TJ_TEST_CADDY=1 to use the real Caddy, in Docker, with the configuration in relay/Caddyfile.
 """
-import asyncio, http.client, json, os, ssl, subprocess, tempfile, threading, time, uuid
+import asyncio, http.client, json, os, socket, ssl, subprocess, tempfile, threading, time, uuid
 import hashlib, hmac
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -103,9 +103,46 @@ class Watcher:
             time.sleep(.1)
         raise AssertionError((what,self.seen))
 
+class Askpass:
+    """Stands in for the askpass shell plugin: one client at a time per thread, one JSON per line."""
+    def __init__(self,root):
+        folder=Path(root,"run/turbinebmw-askpass")
+        folder.mkdir(parents=True,mode=0o700)
+        self.requests,self.answers,self.clients=[],[],[]
+        self.server=socket.socket(socket.AF_UNIX)
+        self.server.bind(str(folder/"answers.sock"))
+        self.server.listen()
+        threading.Thread(target=self.accept,daemon=True).start()
+    def accept(self):
+        while True:
+            client=self.server.accept()[0].makefile("rw")
+            self.clients.append(client)
+            self.tell(client)
+            threading.Thread(target=self.serve,args=(client,),daemon=True).start()
+    def tell(self,client,message=None):
+        try:
+            client.write(json.dumps(message or {"requests":self.requests})+"\n")
+            client.flush()
+        except OSError:
+            pass
+    def show(self,*requests):
+        self.requests=list(requests)
+        for client in self.clients:
+            self.tell(client)
+    def serve(self,client):
+        for line in client:
+            answer=json.loads(line)
+            found=any(r["id"]==answer["id"] for r in self.requests)
+            if found:
+                self.answers.append(answer)
+                self.show(*[r for r in self.requests if r["id"]!=answer["id"]])
+            self.tell(client,{"answered":found})
+
 with tempfile.TemporaryDirectory() as root:
     env = dict(os.environ, TJ_HOME=root, HOME=root, SSL_CERT_FILE=root+"/ca.pem")
     env["SHELL"]="/bin/sh"
+    # Never the real password dialog's socket.
+    env["XDG_RUNTIME_DIR"]=root+"/run"
     # Only the recorded CLI may receive a prompt, regardless of the user's PATH.
     env["PATH"]=root+":/usr/bin"
     env["TJ_FIXTURE"]=str(Path("tests/fixtures/claude/2.1.331-question.jsonl").resolve())
@@ -137,6 +174,7 @@ for line in sys.stdin:
     bad=subprocess.run([binary,"relay",f"{NAME}:{TLS}",root+"/laptop.pem"],env=env,capture_output=True,text=True)
     assert bad.returncode==1 and "private key" in bad.stderr, bad
     key = ""
+    askpass = Askpass(root)
     host = subprocess.Popen([binary, "host"], cwd=root, env=env)
     try:
         def call(op="snapshot", expect=200, **fields):
@@ -186,6 +224,17 @@ for line in sys.stdin:
         epoch = call()["epoch"]
         watcher=Watcher()
         watcher.expect("online",lambda s: s["online"] and s["alerts"]==[])
+        # A password prompt: announced without its text, shown in the snapshot, answered once.
+        askpass.show({"id":"p1","kind":"password","title":"sudo password","command":"pacman -Syu","pid":1})
+        watcher.expect("prompt",lambda s: s["alerts"]==[{"thread":"","kind":"askpass","key":"p1"}])
+        assert call()["data"]["askpass"][0]["command"]=="pacman -Syu"
+        once=dict(epoch=epoch,id=str(uuid.uuid4()),prompt="p1",ok=True,value="hunter2")
+        assert "data" in call("askpass",**once)
+        assert askpass.answers==[{"id":"p1","ok":True,"value":"hunter2","keep":""}],askpass.answers
+        assert "already" in call("askpass",**once)["error"]
+        assert "gone" in call("askpass",**dict(once,id=str(uuid.uuid4())))["error"]
+        watcher.expect("answered prompt",lambda s: s["alerts"]==[])
+        assert call()["data"]["askpass"]==[]
         command = dict(epoch=epoch,id=str(uuid.uuid4()),text=repo)
         assert "data" in call("add",**command)
         assert "error" in call("add",**command)
