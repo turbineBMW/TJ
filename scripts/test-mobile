@@ -5,7 +5,7 @@ Needs python-cryptography, a debug build of TJ and one of the relay (`cargo buil
 TJ connects over TLS with a client certificate, to a small proxy here that stands in for Caddy.
 Set TJ_TEST_CADDY=1 to use the real Caddy, in Docker, with the configuration in relay/Caddyfile.
 """
-import asyncio, http.client, json, os, socket, ssl, subprocess, tempfile, threading, time, uuid
+import asyncio, http.client, json, os, socket, ssl, subprocess, tempfile, threading, time, uuid, zlib
 import hashlib, hmac
 from pathlib import Path
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -82,7 +82,10 @@ def post(device,secret,body,change=lambda sealed: sealed):
     data=r.read()
     if r.status!=200:
         return r.status,None
-    return 200,json.loads(derived(secret,b"reply").decrypt(data[:12],data[12:],nonce))
+    text=derived(secret,b"reply").decrypt(data[:12],data[12:],nonce)
+    # A large reply is compressed for a phone that asked for it.
+    assert text[:1]==b"{" or body.get("z")==1,text[:20]
+    return 200,json.loads(zlib.decompress(text[1:]) if text[0]==1 else text)
 
 class Watcher:
     """A phone's alert stream."""
@@ -193,11 +196,11 @@ for line in sys.stdin:
                     return link.rsplit("=",1)[1]
                 time.sleep(.1)
             raise AssertionError(done.stderr)
-        def refused(certificate,message):
+        def refused(certificate,messages):
             cli("relay",f"{NAME}:{TLS}",root+"/"+certificate)
             for _ in range(60):
                 error=subprocess.run([binary,"pair"],env=env,capture_output=True,text=True).stderr
-                if message in error:
+                if any(m in error for m in messages):
                     return
                 time.sleep(.1)
             raise AssertionError(error)
@@ -208,7 +211,7 @@ for line in sys.stdin:
         assert "already running" in subprocess.run([binary,"host"],cwd=root,env=env,capture_output=True,text=True).stderr
         assert post(pairing,"none",{})[0]==503
         # The proxy turns away a certificate from another CA. Caddy says why; the stand-in just hangs up.
-        refused("stranger.both.pem","refused this computer" if os.environ.get("TJ_TEST_CADDY") else "close_notify")
+        refused("stranger.both.pem",["refused this computer"] if os.environ.get("TJ_TEST_CADDY") else ["close_notify","reset by peer"])
         cli("relay",f"{NAME}:{TLS}",root+"/laptop.both.pem")
         assert Path(root,"config/relay.toml").stat().st_mode & 0o777 == 0o600
         once=pair()
@@ -228,13 +231,56 @@ for line in sys.stdin:
         askpass.show({"id":"p1","kind":"password","title":"sudo password","command":"pacman -Syu","pid":1})
         watcher.expect("prompt",lambda s: s["alerts"]==[{"thread":"","kind":"askpass","key":"p1"}])
         assert call()["data"]["askpass"][0]["command"]=="pacman -Syu"
-        once=dict(epoch=epoch,id=str(uuid.uuid4()),prompt="p1",ok=True,value="hunter2")
+        shown=call()["data"]["askpass"][0]["challenge"]
+        # An older app doesn't say which prompt it showed.
+        assert "Update TJ" in call("askpass",epoch=epoch,id=str(uuid.uuid4()),prompt="p1",ok=True,value="hunter2")["error"]
+        # Another prompt takes over the ID: the answer to the one shown before is refused.
+        askpass.show({"id":"p1","kind":"password","title":"sudo password","command":"rm -r /","pid":1})
+        for _ in range(50):
+            if call()["data"]["askpass"][0]["command"]=="rm -r /":
+                break
+            time.sleep(.1)
+        stale=call("askpass",epoch=epoch,id=str(uuid.uuid4()),prompt="p1",ok=True,value="hunter2",challenge=shown)
+        assert "changed" in stale["error"] and askpass.answers==[],(stale,askpass.answers)
+        once=dict(epoch=epoch,id=str(uuid.uuid4()),prompt="p1",ok=True,value="hunter2",challenge=call()["data"]["askpass"][0]["challenge"])
         assert "data" in call("askpass",**once)
         assert askpass.answers==[{"id":"p1","ok":True,"value":"hunter2","keep":""}],askpass.answers
         assert "already" in call("askpass",**once)["error"]
         assert "gone" in call("askpass",**dict(once,id=str(uuid.uuid4())))["error"]
         watcher.expect("answered prompt",lambda s: s["alerts"]==[])
         assert call()["data"]["askpass"]==[]
+        # A request that may wait is answered when something happens, not before.
+        def held(**fields):
+            """Starts a waiting request. Gives a function for its reply and how long it took."""
+            out=[]
+            def run():
+                began=time.monotonic()
+                reply=call(**fields)
+                out.extend([reply,time.monotonic()-began])
+            t=threading.Thread(target=run)
+            t.start()
+            def done():
+                t.join(9)
+                assert out,"no reply"
+                return out
+            return done
+        def have(thread=""):
+            d=call(thread=thread)["data"]
+            return dict(thread=thread,have=d["tag"],have_detail=d["detail_tag"],have_askpass=d["askpass_tag"],delta=True,z=1)
+        reply,took=held(wait=1500,**have())()
+        assert reply["data"]["same"] and reply["data"]["askpass_same"] and 1.4<took<3,(reply,took)
+        waiting=held(wait=7000,**have())
+        time.sleep(1)
+        askpass.show({"id":"p2","kind":"confirm","title":"Allow","pid":1})
+        reply,took=waiting()
+        assert reply["data"]["askpass"][0]["id"]=="p2" and 1<=took<2,(reply,took)
+        askpass.show()
+        time.sleep(.3)
+        # The phone's next waiting request ends the one before.
+        first=held(wait=7000,**have())
+        time.sleep(.5)
+        second=held(wait=1000,**have())
+        assert first()[1]<1.5 and second()[1]<2.5
         command = dict(epoch=epoch,id=str(uuid.uuid4()),text=repo)
         assert "data" in call("add",**command)
         assert "error" in call("add",**command)
@@ -245,7 +291,16 @@ for line in sys.stdin:
             result=call(op,epoch=epoch,id=str(uuid.uuid4()),project=project,**fields)
             assert "data" in result, result
             return result["data"]
-        action("rename",thread=thread,text="Mobile")
+        # Another command isn't held up by a waiting request, and brings what it changed.
+        before=have(thread)
+        waiting=held(wait=7000,**before)
+        time.sleep(.5)
+        began=time.monotonic()
+        snap=action("rename",thread=thread,text="Mobile",snap=before)["snap"]
+        assert time.monotonic()-began<1
+        assert snap["projects_delta"][-1]["threads"][0]["title"]=="Mobile" and snap["detail_same"],snap
+        reply,took=waiting()
+        assert reply["data"]["projects_delta"] and took<2,(reply,took)
         def sidebar():
             p=call()["data"]["projects"][-1]
             return p["pin"],[t["open"] for t in p["threads"] if t["id"]==thread]
@@ -283,10 +338,12 @@ for line in sys.stdin:
         assert "restarted" in call("git_fetch",epoch="old",id=str(uuid.uuid4()),project=project)["error"]
         shell=action("spawn")
         action("type",target=shell["target"],text="echo 123$((2+2))\r")
+        seen=None
         for _ in range(30):
-            if "1234" in action("terminal")["items"][0]["body"]:
+            reply=call("terminal",project=project,wait=3000,have=seen)["data"]
+            seen=reply["tag"]
+            if "1234" in reply["items"][0]["body"]:
                 break
-            time.sleep(.1)
         else:
             raise AssertionError("No terminal output")
         action("send",thread=thread,text="Fixture question")
@@ -314,7 +371,11 @@ for line in sys.stdin:
         action("answer",thread=thread,key=detail["pending"]["key"],choice="answer",answers=answers)
         assert not call(thread=thread)["data"]["detail"]["request"]
         watcher.expect("answered",lambda s: all(a["kind"]!="question" for a in s["alerts"]))
+        # A phone revoked while it waits gets nothing more.
+        waiting=held(wait=2000,**have())
+        time.sleep(.5)
         cli("revoke",key.split(".")[0])
+        assert "revoked" in waiting()[0]["error"]
         call(expect=401)
         cli("relay","off")
         for _ in range(50):

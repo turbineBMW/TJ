@@ -108,6 +108,7 @@ enum RowKind {
     EightyTwenty,
     UsageRefresh,
     PairPhone,
+    PhonePrompts,
     /// A configured Claude account on the Accounts tab, by index in `Accounts::accounts`.
     ClaudeAccount(usize),
     /// The "Add Claude account" action row on the Accounts tab.
@@ -391,7 +392,13 @@ impl SettingsView {
     fn rows(&self, cx: &App) -> Vec<RowKind> {
         match self.tab {
             SettingsTab::General => {
-                vec![RowKind::NewProjectDefault, RowKind::EightyTwenty, RowKind::UsageRefresh, RowKind::PairPhone]
+                vec![
+                    RowKind::NewProjectDefault,
+                    RowKind::EightyTwenty,
+                    RowKind::UsageRefresh,
+                    RowKind::PairPhone,
+                    RowKind::PhonePrompts,
+                ]
             }
             SettingsTab::Accounts => {
                 let Some(workspace) = self.workspace.upgrade() else { return Vec::new() };
@@ -484,6 +491,7 @@ impl SettingsView {
         match self.current(cx) {
             Some(RowKind::NewProjectDefault) => self.step_project_default(1, cx),
             Some(RowKind::EightyTwenty) => self.change(cx, |s| s.eighty_twenty = !s.eighty_twenty),
+            Some(RowKind::PhonePrompts) => self.change(cx, |s| s.phone_prompts = !s.phone_prompts),
             Some(RowKind::UsageRefresh) => self.step_usage_refresh(1, true, cx),
             Some(RowKind::PairPhone) => self.pair_phone(cx),
             Some(RowKind::ClaudeAccount(ix)) => {
@@ -520,6 +528,7 @@ impl SettingsView {
             Some(RowKind::PairPhone | RowKind::PullRequestStyle) => {}
             Some(RowKind::NewProjectDefault) => self.step_project_default(step as isize, cx),
             Some(RowKind::EightyTwenty) => self.change(cx, |s| s.eighty_twenty = on),
+            Some(RowKind::PhonePrompts) => self.change(cx, |s| s.phone_prompts = on),
             Some(RowKind::UsageRefresh) => self.step_usage_refresh(step as isize, false, cx),
             Some(RowKind::FollowTheme) => self.change(cx, |s| s.follow_omarchy_theme = on),
             Some(RowKind::TransparentSidebar) => self.change(cx, |s| s.transparent_sidebar = on),
@@ -1191,6 +1200,14 @@ impl SettingsView {
                 this.change(cx, |s| s.eighty_twenty = checked);
             }))
             .into_any_element();
+        let phone_prompts = Switch::new("phone-prompts")
+            .checked(cx.try_global::<Settings>().is_none_or(|s| s.phone_prompts))
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                let checked = *checked;
+                this.pick(RowKind::PhonePrompts, cx);
+                this.change(cx, |s| s.phone_prompts = checked);
+            }))
+            .into_any_element();
         let current_refresh =
             cx.try_global::<Settings>().map_or(Settings::DEFAULT_USAGE_REFRESH_MINUTES, |s| s.usage_refresh_minutes);
         let usage_refresh =
@@ -1248,6 +1265,14 @@ impl SettingsView {
         if active && let Some(qr) = self.pairing_qr(cx) {
             rows.push(qr);
         }
+        rows.push(self.row(
+            RowKind::PhonePrompts,
+            picked,
+            "Answer password prompts on the phone",
+            Some("Paired phones show sudo, pkexec, SSH and Vord prompts and can answer them. This computer tells you each time one does.".into()),
+            phone_prompts,
+            cx,
+        ));
         rows
     }
 

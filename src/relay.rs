@@ -225,7 +225,7 @@ async fn connection(relay: &Relay, mut alerts: watch::Receiver<String>, requests
     let url = format!("wss://{}/v1/connect", relay.address);
     let (socket, _) = tokio::time::timeout(
         Duration::from_secs(20),
-        connect_async_tls_with_config(url, Some(limits), false, Some(tls)),
+        connect_async_tls_with_config(url, Some(limits), true, Some(tls)),
     )
     .await
     .context("no answer")??;

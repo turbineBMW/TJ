@@ -21,6 +21,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post},
+    serve::ListenerExt,
 };
 use futures_util::{SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -300,7 +301,11 @@ fn app(relay: Shared) -> Router {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let address = std::env::var("TJ_RELAY_LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into());
-    let listener = tokio::net::TcpListener::bind(&address).await.expect("bind TJ_RELAY_LISTEN");
+    // Messages are small and wanted at once, so none waits to be joined with the next.
+    let listener = tokio::net::TcpListener::bind(&address)
+        .await
+        .expect("bind TJ_RELAY_LISTEN")
+        .tap_io(|tcp| drop(tcp.set_nodelay(true)));
     println!("listening on {address}");
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
     // Nothing is worth draining: computers and phones reconnect by themselves.

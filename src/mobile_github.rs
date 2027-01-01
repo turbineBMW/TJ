@@ -7,6 +7,10 @@ use crate::store::Project;
 use crate::tracked::{Fresh, TrackedPr};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 /// Phone operations that only read, so they need no epoch or command ID.
 const READS: &[&str] = &["gh", "pulls", "pull", "checks", "runs", "jobs", "log", "tracked_refresh"];
@@ -50,6 +54,7 @@ pub enum Done {
 }
 
 /// The project's GitHub remote, with the account to use for it.
+#[derive(Clone)]
 struct Repo {
     remote: github::Remote,
     login: String,
@@ -57,9 +62,33 @@ struct Repo {
     info: Option<github::RepoInfo>,
 }
 
+/// How long an account and its token are used again. Finding them takes several programs and
+/// requests to GitHub, and a phone's page makes a few calls at once.
+const ACCOUNT_TIME: Duration = Duration::from_secs(300);
+type Known = (github::Remote, Option<String>);
+static ACCOUNTS: Mutex<Vec<(Known, Instant, Repo)>> = Mutex::new(Vec::new());
+
 fn connect(project: &Project) -> Result<Repo> {
-    ensure!(github::gh_installed(), "The GitHub CLI (gh) isn't installed on the computer");
     let remote = github::remote(&project.path)?.context("No GitHub remote")?;
+    let known = (remote.clone(), project.github_account.clone());
+    let mut accounts = ACCOUNTS.lock().unwrap();
+    accounts.retain(|(_, found, _)| found.elapsed() < ACCOUNT_TIME);
+    if let Some((_, _, repo)) = accounts.iter().find(|(k, _, _)| *k == known) {
+        return Ok(repo.clone());
+    }
+    drop(accounts);
+    let repo = find_account(project, remote)?;
+    ACCOUNTS.lock().unwrap().push((known, Instant::now(), repo.clone()));
+    Ok(repo)
+}
+
+/// After a failure the token may be out of date, so the next call looks it up again.
+fn forget(repo: &Repo) {
+    ACCOUNTS.lock().unwrap().retain(|(_, _, r)| r.token != repo.token);
+}
+
+fn find_account(project: &Project, remote: github::Remote) -> Result<Repo> {
+    ensure!(github::gh_installed(), "The GitHub CLI (gh) isn't installed on the computer");
     match &project.github_account {
         Some(login) => Ok(Repo { token: github::token(login)?, login: login.clone(), remote, info: None }),
         None => {
@@ -89,10 +118,18 @@ pub fn run(project: &Project, tracked: Vec<TrackedPr>, b: &Value) -> Result<Done
         return Ok(Done::Tracked(crate::tracked::fetch_all(tracked)));
     }
     let repo = connect(project)?;
+    let done = call(project, &repo, op, b);
+    if done.is_err() {
+        forget(&repo);
+    }
+    done
+}
+
+fn call(project: &Project, repo: &Repo, op: &str, b: &Value) -> Result<Done> {
     let (token, remote, root) = (repo.token.as_str(), &repo.remote, project.path.as_path());
     let said = |text: String| Ok(Done::Data(json!({ "message": text })));
     match op {
-        "gh" | "gh_account" => Ok(Done::Data(repository(project, &repo)?)),
+        "gh" | "gh_account" => Ok(Done::Data(repository(project, repo)?)),
         "pulls" => {
             let filter = match b["filter"].as_str() {
                 Some("merged") => PrFilter::Merged,
@@ -236,7 +273,7 @@ pub fn run(project: &Project, tracked: Vec<TrackedPr>, b: &Value) -> Result<Done
             github::cancel_run(token, remote, b["run"].as_u64().context("Missing run")?)?;
             said("Cancelling the run.".into())
         }
-        "fix" => Ok(Done::Send(fix_prompt(project, &repo, b)?)),
+        "fix" => Ok(Done::Send(fix_prompt(project, repo, b)?)),
         _ => bail!("Unsupported operation"),
     }
 }
@@ -338,18 +375,22 @@ fn drafts(v: &Value) -> Result<Vec<github::DraftComment>> {
 // ---------- replies ----------
 
 fn repository(project: &Project, repo: &Repo) -> Result<Value> {
-    let info = match &repo.info {
-        Some(info) => info.clone(),
-        None => github::repo_info(&repo.token, &repo.remote)?,
-    };
-    let local = github::local_status(&project.path).unwrap_or_default();
-    let branches = github::branches(&project.path, &repo.remote.name).unwrap_or_default();
+    // Each waits on a program or on GitHub, so they run side by side. The settings are read
+    // again even when they came with the account, which may have been found minutes ago.
+    let (info, local, branches, accounts) = std::thread::scope(|s| {
+        let info = s.spawn(|| github::repo_info(&repo.token, &repo.remote));
+        let local = s.spawn(|| github::local_status(&project.path).unwrap_or_default());
+        let branches = s.spawn(|| github::branches(&project.path, &repo.remote.name).unwrap_or_default());
+        let accounts = github::accounts().unwrap_or_default();
+        (info.join().unwrap(), local.join().unwrap(), branches.join().unwrap(), accounts)
+    });
+    let info = info?;
     let current = local.branch.clone();
     Ok(json!({
         "repo": repo.remote.slug(),
         "url": repo.remote.web_url(),
         "account": repo.login,
-        "accounts": github::accounts().unwrap_or_default(),
+        "accounts": accounts,
         "chosen": project.github_account,
         "info": {
             "default_branch": info.default_branch,
