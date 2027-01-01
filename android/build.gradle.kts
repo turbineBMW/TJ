@@ -8,8 +8,8 @@ android {
     defaultConfig {
         minSdk = 31
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.8"
+        versionCode = 9
+        versionName = "0.9"
     }
     buildTypes {
         create("personal") {
@@ -32,6 +32,8 @@ dependencies {
     // Where the fold is, and whether it is half open.
     implementation("androidx.window:window:1.5.0")
     implementation("androidx.work:work-runtime:2.10.0")
+    // Wakes the app for alerts. The relay says which Firebase project, so there's no google-services.json.
+    implementation("com.google.firebase:firebase-messaging:26.0.3")
     // Google's QR scanner UI from Play services: no camera permission or camera code in the app.
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 }

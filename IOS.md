@@ -61,4 +61,4 @@ Most of what's left is missing from the host's API, not only from the app. Add e
 2. **The project.** Commit and create a pull request, worktrees, project commands, what a turn changed, rewind and fork, `/btw`, `/watch`, renaming and removing projects, deleting threads, branches in lists.
 3. **Everything else.** Search in transcripts, usage history and limits, ecosystems and change sets, settings and accounts.
 4. **Terminal.** A real terminal over a WebSocket, with colors, resizing and several terminals.
-5. **Alerts and system features.** Push, Live Activities for running turns, widgets, Shortcuts, and an iPad layout with a conversation beside its diff. Push needs a paid developer account and something that sends to Apple; the plan in ANDROID.md rules out an external push service, so this needs a decision.
+5. **Alerts and system features.** Push, Live Activities for running turns, widgets, Shortcuts, and an iPad layout with a conversation beside its diff. Push needs a paid developer account and something that sends to Apple. The relay already wakes Android phones through Google (relay/src/push.rs) and could do the same through Apple.

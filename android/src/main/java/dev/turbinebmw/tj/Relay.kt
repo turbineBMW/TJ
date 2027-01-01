@@ -131,6 +131,23 @@ object Certificate {
         instanceFollowRedirects = false
     }
 
+    /** A plain request to a relay, for what it knows itself: the status and the reply. */
+    fun call(method: String,url: String,body: String? = null): Pair<Int,String> {
+        val conn = open(url)
+        try {
+            conn.requestMethod = method
+            conn.connectTimeout = 9000
+            conn.readTimeout = 9000
+            if (body!=null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type","application/json")
+                conn.outputStream.use { it.write(body.toByteArray()) }
+            }
+            val code = conn.responseCode
+            return code to if (code==200) conn.inputStream.use { String(it.readBytes()) } else ""
+        } finally { conn.disconnect() }
+    }
+
     private class Keys(val name: String,val key: PrivateKey,val chain: Array<X509Certificate>): X509ExtendedKeyManager() {
         override fun chooseClientAlias(types: Array<String>?,issuers: Array<Principal>?,socket: Socket?) = name
         override fun chooseEngineClientAlias(types: Array<String>?,issuers: Array<Principal>?,engine: SSLEngine?) = name
@@ -182,6 +199,9 @@ object Link {
         }
         if (end) old.dispatcher.runningCalls().filter { it.request().tag(Patient::class.java)!=null }.forEach { it.cancel() }
     }
+
+    /** Closes idle connections, whose pings would keep a phone in the background awake. */
+    fun rest() { synchronized(this) { made?.second }?.connectionPool?.evictAll() }
 
     private object Patient
 

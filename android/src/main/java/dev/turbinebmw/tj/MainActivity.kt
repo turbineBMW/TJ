@@ -133,9 +133,10 @@ class MainActivity : ComponentActivity() {
         // A fresh start opens no project tools; a recreated activity keeps the ones open.
         if (savedInstanceState==null) { panels=emptyList(); host=Hosts.home.value; open(intent) }
         lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { pollLoop() } }
-        // Live monitoring follows the bells; started here, since Android lets only an app on screen do it.
-        lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { Hosts.watch.map { it.live }.collect { live ->
-            if (live && !Hosts.monitoring.value) startForegroundService(Intent(this@MainActivity,Monitor::class.java))
+        Push.renew()
+        // For bells on computers that can't push; started here, since Android lets only an app on screen do it.
+        lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { Push.live.collect { live ->
+            if (!live.isNullOrEmpty() && !Hosts.monitoring.value) startForegroundService(Intent(this@MainActivity,Monitor::class.java))
         } } }
         setContent {
             val dark = isSystemInDarkTheme()
@@ -612,6 +613,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable private fun AlertsScreen(h: Host,hosts: Collection<Host>) {
         val watch by Hosts.watch.collectAsState()
+        val live by Push.live.collectAsState()
         // This computer's first: alerts cover them all.
         val belled=hosts.sortedBy { it.name!=h.name }.map { o -> o to o.threads.filter { bellKey(o.name,it.getString("id")) in watch.bells } }
             .filter { it.second.isNotEmpty() }
@@ -627,6 +629,11 @@ class MainActivity : ComponentActivity() {
                         trailingContent={Switch(watch.everything,{ on -> Hosts.setWatch { it.copy(everything=on) }; if (on) checkAllowed() })},
                         colors=listColors())
                 }
+            }
+            if (watch.live) item {
+                Text(if (live.isNullOrEmpty()) "Alerts arrive through Google push. Google sees when, but not what they say."
+                    else "TJ keeps a connection to your relay open for alerts, because the relay isn't set up for Google push or couldn't be reached.",
+                    Modifier.padding(horizontal=16.dp,vertical=8.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (belled.isEmpty()) {
                 item { Header("Threads with the bell on") }
