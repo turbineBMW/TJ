@@ -47,6 +47,23 @@ data class Host(
     val threads get() = projects.flatMap { it.items("threads") }
     val online get() = status == "Connected"
 
+    /** Whether the computer says what is open in its sidebar; TJ before 2027 doesn't. */
+    val sorted get() = threads.isEmpty() || threads.any { it.has("open") }
+
+    /**
+     * The threads open in the computer's sidebar, in its order, then any other that waits on the
+     * user. An older TJ doesn't say which are open: the ones with something going on stand in.
+     */
+    val open: List<JSONObject> get() {
+        fun waits(t: JSONObject) = t.optJSONObject("event")?.optString("kind") in waiting
+        if (!sorted) return threads.filter { it.optBoolean("busy") || it.optJSONObject("event") != null }
+        val (shown, rest) = threads.partition { !it.isNull("open") }
+        return shown.sortedBy { it.getInt("open") } + rest.filter(::waits)
+    }
+
+    /** The projects pinned in the sidebar, in its order. */
+    val pinned get() = projects.filter { !it.isNull("pin") }.sortedBy { it.getInt("pin") }
+
     /** Whether a request on this computer waits for the user. */
     val waits get() = threads.any { it.optJSONObject("event")?.optString("kind") in waiting }
 
@@ -166,6 +183,8 @@ object Hosts {
     val monitoring = MutableStateFlow(false)
     /** Which threads to be told about. [Monitor] runs while it asks for any. */
     val watch = MutableStateFlow(Watch())
+    /** The computer the app opens on, or empty to start with all of them. */
+    val home = MutableStateFlow("")
     /** Event keys the user has opened on this phone. Finished turns they have seen leave the inbox. */
     val seen = MutableStateFlow<Set<String>>(emptySet())
     /** Unsent messages per computer and thread, kept while the app process lives. */
@@ -193,6 +212,7 @@ object Hosts {
         Certificate.init(context)
         all.value = Vault.load(context)
         seen.value = prefs.getStringSet("seen", emptySet()).orEmpty()
+        home.value = prefs.getString("home", "").orEmpty()
         watch.value = Watch(prefs.getBoolean("everything", false), prefs.getStringSet("bells", emptySet()).orEmpty())
     }
 
@@ -201,6 +221,11 @@ object Hosts {
         if (next == watch.value) return
         watch.value = next
         prefs.edit().putBoolean("everything", next.everything).putStringSet("bells", next.bells).apply()
+    }
+
+    fun setHome(name: String) {
+        home.value = name
+        prefs.edit().putString("home", name).apply()
     }
 
     /** Remembers that the user looked at a thread's latest event and clears its notification. */
@@ -218,6 +243,7 @@ object Hosts {
             AtomicFile(Vault.file(context,name)).delete()
             all.value[name]?.let { Alerts.clear(context,it) }
             all.update { it - name }
+            if (home.value==name) setHome("")
             setWatch { w -> w.copy(bells=w.bells.filterNot { it.substringBeforeLast(':')==name }.toSet()) }
         }
     }

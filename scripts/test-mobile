@@ -246,6 +246,12 @@ for line in sys.stdin:
             assert "data" in result, result
             return result["data"]
         action("rename",thread=thread,text="Mobile")
+        def sidebar():
+            p=call()["data"]["projects"][-1]
+            return p["pin"],[t["open"] for t in p["threads"] if t["id"]==thread]
+        assert sidebar()==(0,[0]),sidebar()
+        action("close",thread=thread)
+        assert sidebar()==(0,[None]),sidebar()
         assert any(t["title"]=="Mobile" for t in call()["data"]["projects"][-1]["threads"])
         assert any("sample.txt" in f["title"] for f in action("diff")["items"])
         assert "off" in call("note",epoch=epoch,id=str(uuid.uuid4()),project=project,text="Too early")["error"]

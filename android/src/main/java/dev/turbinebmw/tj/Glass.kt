@@ -7,11 +7,14 @@ import android.graphics.Shader
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
@@ -50,12 +53,14 @@ fun Modifier.backdrop(b: Backdrop): Modifier {
     }
 }
 
-/** Frosted glass in the wallpaper's colors over [b], with a hairline on the side facing the page. */
+/** The page behind a screen's bars, for what floats over it. */
+val LocalBackdrop = staticCompositionLocalOf<Backdrop?> { null }
+
+/** Frosted glass in the wallpaper's colors over [b]. */
 @Composable
-fun Modifier.glass(b: Backdrop, lineOnTop: Boolean): Modifier {
+fun Modifier.glass(b: Backdrop, shape: Shape = RectangleShape, color: Color = MaterialTheme.colorScheme.surfaceContainer): Modifier {
     val blur = rememberGraphicsLayer()
-    val tint = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.6f)
-    val line = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+    val tint = color.copy(alpha = 0.6f)
     val radius = with(LocalDensity.current) { 24.dp.toPx() }
     val effect = remember(radius) {
         // Blurring greys colors out; the saturation puts them back.
@@ -64,7 +69,7 @@ fun Modifier.glass(b: Backdrop, lineOnTop: Boolean): Modifier {
             .asComposeRenderEffect()
     }
     var here by remember { mutableStateOf(Offset.Zero) }
-    return onGloballyPositioned { here = it.positionInWindow() }.drawBehind {
+    return onGloballyPositioned { here = it.positionInWindow() }.clip(shape).drawBehind {
         if (size.minDimension <= 0f) return@drawBehind
         val page = b.place.translate(-here)
         // Past the bar's edges, so what lies just outside glows into it, but no further than the
@@ -80,7 +85,5 @@ fun Modifier.glass(b: Backdrop, lineOnTop: Boolean): Modifier {
             clipRect { drawLayer(blur) }
         }
         drawRect(tint)
-        val thin = 0.5.dp.toPx().coerceAtLeast(1f)
-        drawRect(line, Offset(0f, if (lineOnTop) 0f else size.height - thin), Size(size.width, thin))
     }
 }

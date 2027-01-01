@@ -55,14 +55,18 @@ impl Workspace {
                 } else {
                     self.ensure_thread(id, window, cx).context("Cannot open thread")?.read(cx).mobile_rows()
                 };
+                // Where each stands in the sidebar: the sessions open there, and the pinned projects.
+                let open = self.open_sessions().iter().map(|(_, t)| t.id.clone()).collect::<Vec<_>>();
+                let pins = self.pinned_projects(cx);
                 let projects=self.state.projects.iter().map(|p|{
                     let threads=p.threads.iter().map(|t|{
                         let live=self.threads.get(&t.id).map(|a|a.read(cx));
                         json!({"id":t.id,"title":t.title.as_deref().unwrap_or("New thread"),"agent":t.agent.label(),"archived":t.archived,
+                            "open":open.iter().position(|id| *id == t.id),
                             "busy":live.is_some_and(|a|a.status!=crate::thread::Status::Idle),
                             "event":self.mobile_event(&t.id,cx)})
                     }).collect::<Vec<_>>();
-                    json!({"id":p.id,"name":p.name,"threads":threads})
+                    json!({"id":p.id,"name":p.name,"pin":pins.iter().position(|id| *id == p.id),"threads":threads})
                 }).collect::<Vec<_>>();
                 let mut reply = snapshot(json!(projects), detail, b, cx.graphical_environment().is_some());
                 reply["askpass"] = json!(self.askpass);
@@ -129,6 +133,10 @@ impl Workspace {
                 ensure!(self.state.thread(id).is_some(), "Unknown thread");
                 self.set_archived(id, b["archived"].as_bool().context("Missing archive state")?, window, cx);
             }
+            "close" => {
+                ensure!(self.state.thread(id).is_some(), "Unknown thread");
+                self.close_session(id, window, cx);
+            }
             "add" => {
                 let path = store::expand_tilde(text, &self.home);
                 ensure!(path.is_absolute() && path.is_dir(), "Enter an existing absolute directory on this host");
@@ -141,6 +149,8 @@ impl Workspace {
             }
             "new" => {
                 let thread = self.mobile_new_thread(project, b["agent"].as_str())?;
+                self.keep_open(&thread);
+                self.save();
                 cx.notify();
                 return Ok(json!({"thread":thread}));
             }

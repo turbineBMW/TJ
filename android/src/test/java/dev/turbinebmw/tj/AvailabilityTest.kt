@@ -90,3 +90,21 @@ class PairingLinkTest {
             assertNull(bad, pairingLink(bad))
     }
 }
+
+class SidebarTest {
+    private fun host(vararg threads: String) = Host("tj.example.com/laptop", "",
+        data = JSONObject("""{"projects":[{"id":"p","pin":1,"threads":[${threads.joinToString()}]},{"id":"q","pin":0},{"id":"r","pin":null}]}"""))
+    private val List<JSONObject>.ids get() = map { it.getString("id") }
+
+    @Test fun openThreadsKeepTheComputersOrder() {
+        val h = host("""{"id":"a","open":1}""", """{"id":"b","open":null}""", """{"id":"c","open":0}""",
+            """{"id":"d","open":null,"event":{"kind":"question"}}""", """{"id":"e","open":null,"event":{"kind":"finished"}}""")
+        assertEquals(listOf("c", "a", "d"), h.open.ids)
+        assertEquals(listOf("q", "p"), h.pinned.ids)
+    }
+    @Test fun anOlderComputerShowsThreadsWithNews() {
+        val h = host("""{"id":"a","busy":true,"event":null}""", """{"id":"b","event":null}""", """{"id":"c","event":{"kind":"finished"}}""")
+        assertFalse(h.sorted)
+        assertEquals(listOf("a", "c"), h.open.ids)
+    }
+}
