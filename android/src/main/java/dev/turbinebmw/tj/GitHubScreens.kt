@@ -126,7 +126,8 @@ internal fun MainActivity.GitHubScreen(h: Host, p: Panel) {
     }) { padding ->
         Column(Modifier.padding(padding).consumeWindowInsets(padding).fillMaxSize()) {
             RepoHeader(h, p, repo, onAccount = { dialog = "account" }, onBranch = { dialog = "branch" })
-            SecondaryTabRow(selectedTabIndex = ghTabs.indexOfFirst { it.first == tab }.coerceAtLeast(0)) {
+            SecondaryTabRow(selectedTabIndex = ghTabs.indexOfFirst { it.first == tab }.coerceAtLeast(0),
+                containerColor = Color.Transparent, divider = {}) {
                 for ((value, label) in ghTabs) Tab(selected = tab == value, onClick = { tab = value }, text = { Text(label, maxLines = 1) })
             }
             key(revision) {
@@ -153,7 +154,7 @@ internal fun MainActivity.GitHubScreen(h: Host, p: Panel) {
 @Composable
 private fun MainActivity.RepoHeader(h: Host, p: Panel, repo: Loaded, onAccount: () -> Unit, onBranch: () -> Unit) {
     val r = repo.data
-    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), colors = surfaceCard()) {
+    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), colors = surfaceCard()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             when {
                 r == null && repo.error.isNotEmpty() -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -668,12 +669,11 @@ internal fun MainActivity.PullScreen(h: Host, p: Panel) {
                 enabled = can, onClick = { close(); send("Reopen #$n", "pr_open", { put("open", true) }) })
         }
     }, bottom = {
-        if (d != null) Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
-            Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal = 12.dp, vertical = 8.dp),
+        if (d != null) Box(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(Modifier.align(Alignment.CenterEnd).floating().padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (pending.isNotEmpty()) AssistChip(onClick = { dialog = "drafts" },
                     label = { Text("${pending.size} pending") }, leadingIcon = { Icon(Icons.Filled.Edit, null, Modifier.size(18.dp)) })
-                Spacer(Modifier.weight(1f))
                 OutlinedButton(onClick = { dialog = "comment" }, enabled = can) { Text("Comment") }
                 Button(onClick = { dialog = "review" }, enabled = can && open) { Text("Review") }
             }
@@ -692,7 +692,7 @@ internal fun MainActivity.PullScreen(h: Host, p: Panel) {
                 }
                 item("sections") {
                     SecondaryTabRow(selectedTabIndex = sections.indexOfFirst { it.first == section }.coerceAtLeast(0),
-                        containerColor = Color.Transparent) {
+                        containerColor = Color.Transparent, divider = {}) {
                         for ((value, label) in sections) Tab(selected = section == value, onClick = { section = value }, text = {
                             Text(when (value) {
                                 "files" -> "$label (${files.size})"

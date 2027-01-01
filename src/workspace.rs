@@ -433,6 +433,8 @@ pub struct Workspace {
     /// Looks at the watched pull requests, while there are any.
     _watching: Option<Task<()>>,
     mobile_events: HashMap<String, (AttentionKind, String)>,
+    /// Password prompts open on this computer, for phones (see `askpass`).
+    pub(crate) askpass: Vec<serde_json::Value>,
     /// Whether the platform window is currently set to transparent (tracks `Settings::draws_transparent`, so power-saver turns it opaque).
     window_transparent: bool,
     _subscriptions: Vec<Subscription>,
@@ -581,6 +583,7 @@ impl Workspace {
             sidebar_scroll: ScrollHandle::new(),
             _watching: None,
             mobile_events: HashMap::new(),
+            askpass: Vec::new(),
             window_active: window.is_window_active(),
             window_transparent: cx
                 .try_global::<Settings>()

@@ -10,6 +10,22 @@ fun shortName(name: String) = name.substringAfterLast('/')
 fun outage(previous: Boolean, failures: Int, periodic: Boolean, elapsed: Long) =
     previous || failures >= 1 || (periodic && elapsed > 120000)
 
+/**
+ * What this phone is told about: every thread, or those whose bell is on ([bells] holds
+ * [bellKey]s). With neither, nothing is followed live and the periodic check covers every thread.
+ */
+data class Watch(val everything: Boolean = false, val bells: Set<String> = emptySet()) {
+    val live get() = everything || bells.isNotEmpty()
+    fun computer(name: String) = !live || everything || bells.any { it.substringBeforeLast(':') == name }
+    /** No thread stands for a prompt nobody could be found for, which may hold up any of them. */
+    fun thread(name: String, id: String) = if (id.isEmpty()) computer(name) else !live || everything || bellKey(name, id) in bells
+}
+
+fun bellKey(name: String, thread: String) = "$name:$thread"
+
+/** The list's share of an unfolded screen, in dp; null on a screen too small for two panes. */
+fun listPane(width: Float, height: Float) = if (width < 600 || height < 480) null else (width * 0.38f).coerceIn(290f, 400f)
+
 /** Event kinds that wait on the user, as opposed to a turn that finished or stopped. */
 val waiting = setOf("question", "approval", "plan", "input")
 

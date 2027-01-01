@@ -280,6 +280,26 @@ impl Workspace {
         .collect()
     }
 
+    /// The pinned projects for the phone, which has no ecosystems: their projects stand in for them.
+    pub(super) fn pinned_projects(&self, cx: &App) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for place in self.pinned(cx) {
+            let projects = match place {
+                Place::Project(id) => vec![id],
+                Place::Ecosystem(id) => {
+                    let eco = self.ecosystems.read(cx).get(&id);
+                    eco.iter().flat_map(|e| &e.members).map(|m| m.project.clone()).collect()
+                }
+            };
+            for id in projects {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
     pub(crate) fn is_pinned(&self, place: &Place) -> bool {
         self.state.pinned.as_ref().is_some_and(|pins| pins.contains(&place.pin()))
     }

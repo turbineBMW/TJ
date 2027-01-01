@@ -39,11 +39,30 @@ data class Host(
     val name: String, val key: String, val epoch: String = "",
     val data: JSONObject = JSONObject(), val history: Map<String, JSONObject> = emptyMap(),
     val last: Long = 0L, val status: String = "Checking", val failures: Int = 0,
-    val outage: Boolean = false
+    val outage: Boolean = false,
+    /** Passwords and permissions the computer asks for now. Never saved on the phone. */
+    val prompts: List<JSONObject> = emptyList()
 ) {
     val projects get() = data.items("projects")
     val threads get() = projects.flatMap { it.items("threads") }
     val online get() = status == "Connected"
+
+    /** Whether the computer says what is open in its sidebar; TJ before 2027 doesn't. */
+    val sorted get() = threads.isEmpty() || threads.any { it.has("open") }
+
+    /**
+     * The threads open in the computer's sidebar, in its order, then any other that waits on the
+     * user. An older TJ doesn't say which are open: the ones with something going on stand in.
+     */
+    val open: List<JSONObject> get() {
+        fun waits(t: JSONObject) = t.optJSONObject("event")?.optString("kind") in waiting
+        if (!sorted) return threads.filter { it.optBoolean("busy") || it.optJSONObject("event") != null }
+        val (shown, rest) = threads.partition { !it.isNull("open") }
+        return shown.sortedBy { it.getInt("open") } + rest.filter(::waits)
+    }
+
+    /** The projects pinned in the sidebar, in its order. */
+    val pinned get() = projects.filter { !it.isNull("pin") }.sortedBy { it.getInt("pin") }
 
     /** Whether a request on this computer waits for the user. */
     val waits get() = threads.any { it.optJSONObject("event")?.optString("kind") in waiting }
@@ -65,6 +84,17 @@ data class Host(
             t.put("event",if (e==null) JSONObject.NULL else JSONObject().put("kind",e.getString("kind")).put("key",e.getString("key")))
         }
         return copy(data=copy) to known.containsAll(events.keys)
+    }
+
+    /**
+     * This computer with the prompts the relay reports, and whether it knows what each says.
+     * The relay only has their IDs and threads.
+     */
+    fun withPrompts(alerts: List<JSONObject>): Pair<Host,Boolean> {
+        val known = prompts.associateBy { it.getString("id") }
+        val next = alerts.map { a -> known[a.getString("key")] ?: JSONObject().put("id",a.getString("key")).put("thread",a.getString("thread")) }
+        val same = next.map { it.getString("id") } == prompts.map { it.getString("id") }
+        return (if (same) this else copy(prompts=next)) to next.all { it.has("kind") }
     }
 
     fun request(body: JSONObject) = JSONObject(String(exchange(Seal.id(key.substringBefore('.')),key.substringAfter('.'),body,name))).also {
@@ -151,6 +181,10 @@ private object Vault {
 object Hosts {
     val all = MutableStateFlow<Map<String, Host>>(emptyMap())
     val monitoring = MutableStateFlow(false)
+    /** Which threads to be told about. [Monitor] runs while it asks for any. */
+    val watch = MutableStateFlow(Watch())
+    /** The computer the app opens on, or empty to start with all of them. */
+    val home = MutableStateFlow("")
     /** Event keys the user has opened on this phone. Finished turns they have seen leave the inbox. */
     val seen = MutableStateFlow<Set<String>>(emptySet())
     /** Unsent messages per computer and thread, kept while the app process lives. */
@@ -178,6 +212,20 @@ object Hosts {
         Certificate.init(context)
         all.value = Vault.load(context)
         seen.value = prefs.getStringSet("seen", emptySet()).orEmpty()
+        home.value = prefs.getString("home", "").orEmpty()
+        watch.value = Watch(prefs.getBoolean("everything", false), prefs.getStringSet("bells", emptySet()).orEmpty())
+    }
+
+    @Synchronized fun setWatch(change: (Watch) -> Watch) {
+        val next = change(watch.value)
+        if (next == watch.value) return
+        watch.value = next
+        prefs.edit().putBoolean("everything", next.everything).putStringSet("bells", next.bells).apply()
+    }
+
+    fun setHome(name: String) {
+        home.value = name
+        prefs.edit().putString("home", name).apply()
     }
 
     /** Remembers that the user looked at a thread's latest event and clears its notification. */
@@ -195,6 +243,8 @@ object Hosts {
             AtomicFile(Vault.file(context,name)).delete()
             all.value[name]?.let { Alerts.clear(context,it) }
             all.update { it - name }
+            if (home.value==name) setHome("")
+            setWatch { w -> w.copy(bells=w.bells.filterNot { it.substringBeforeLast(':')==name }.toSet()) }
         }
     }
 
@@ -240,17 +290,24 @@ object Hosts {
                 while (size>8) remove(keys.first())
             }
         }
+        val asked = reply.items("askpass")
+        val prompts = if (asked.map { it.toString() }==h.prompts.map { it.toString() }) h.prompts else asked
         val now = System.currentTimeMillis()
-        val changed = data !== h.data || history !== h.history || epoch != h.epoch || !h.online || h.outage
+        val changed = prompts !== h.prompts || data !== h.data || history !== h.history || epoch != h.epoch || !h.online || h.outage
         // Unchanged polls don't touch the UI state, so the screen doesn't recompose every few seconds.
         if (!changed && now - h.last < 30000) return
-        val next = h.copy(data=data,epoch=epoch,status="Connected",failures=0,last=now,history=history,outage=false)
+        val next = h.copy(data=data,epoch=epoch,status="Connected",failures=0,last=now,history=history,outage=false,prompts=prompts)
         if (changed || now - (saved[h.name] ?: 0L) > 300000) {
             Vault.save(context,next)
             saved[h.name] = now
         }
         all.update { it + (h.name to next) }
         if (changed) Alerts.changed(context,h,next)
+        // A removed thread takes its bell along, or monitoring would run on for nothing.
+        if (data !== h.data) {
+            val ids = next.threads.map { bellKey(h.name,it.getString("id")) }.toSet()
+            setWatch { w -> w.copy(bells=w.bells.filter { it.substringBeforeLast(':')!=h.name || it in ids }.toSet()) }
+        }
     }
 
     /** Polls [names] (every computer by default) at once, skipping any that is already busy. */
@@ -295,8 +352,11 @@ object Hosts {
                 withContext(Dispatchers.IO) { Vault.save(context,next) }
                 return
             }
-            val (next,known) = h.withAlerts(alerts)
-            if (next.data !== h.data) {
+            val (asks,events) = alerts.partition { it.getString("kind")=="askpass" }
+            val (threads,threadsKnown) = h.withAlerts(events)
+            val (next,promptsKnown) = threads.withPrompts(asks)
+            val known = threadsKnown && promptsKnown
+            if (next !== h) {
                 all.update { it + (name to next) }
                 Alerts.changed(context,h,next.copy(outage=h.outage))
                 withContext(Dispatchers.IO) { Vault.save(context,next) }
@@ -308,7 +368,7 @@ object Hosts {
 
     /** Whether anything on [hosts] is running or waiting, so polls should come quickly. */
     fun lively(hosts: Collection<Host> = all.value.values) =
-        hosts.any { h -> h.threads.any { it.optBoolean("busy") || it.optJSONObject("event")?.optString("kind") in waiting } }
+        hosts.any { h -> h.prompts.isNotEmpty() || h.threads.any { it.optBoolean("busy") || it.optJSONObject("event")?.optString("kind") in waiting } }
 
     suspend fun command(h: Host, thread: String, body: JSONObject) = withContext(Dispatchers.IO) {
         lock(h.name).withLock {

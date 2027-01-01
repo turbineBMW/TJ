@@ -6,6 +6,7 @@ mod add_project;
 mod agent;
 mod agent_icon;
 mod agent_slot;
+mod askpass;
 mod attention;
 mod box_drawing;
 mod caret;

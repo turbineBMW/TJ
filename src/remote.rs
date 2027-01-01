@@ -356,6 +356,7 @@ impl Host {
         let (tx, rx) = smol::channel::bounded(32);
         let (reload, reloaded) = tokio::sync::watch::channel(0);
         let alerts = watch_alerts(&workspace, cx);
+        watch_askpass(&workspace, cx);
         let local = tx.clone();
         std::thread::spawn(move || {
             let mut buf = [0; 256];
@@ -419,6 +420,23 @@ impl Host {
                                         Err(e) => json!({"error":e.to_string()}),
                                     };
                                     let _ = reply.send(response);
+                                })
+                                .detach();
+                            continue;
+                        }
+                        if body["op"] == "askpass" {
+                            let allowed = directory().and_then(|dir| {
+                                ensure!(authorized(&dir, &key), "Device revoked");
+                                commands.validate(&body)
+                            });
+                            let epoch = commands.epoch.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let result = allowed.and_then(|()| crate::askpass::answer(&body));
+                                    let _ = reply.send(match result {
+                                        Ok(()) => json!({"epoch":epoch,"data":{}}),
+                                        Err(e) => json!({"error":e.to_string()}),
+                                    });
                                 })
                                 .detach();
                             continue;
@@ -492,6 +510,24 @@ impl Host {
         })
         .detach();
     }
+}
+
+/// Keeps the workspace's list of open password prompts up to date.
+fn watch_askpass(workspace: &Entity<Workspace>, cx: &mut App) {
+    let (tx, rx) = smol::channel::unbounded();
+    crate::askpass::watch(move |prompts| tx.send_blocking(prompts).is_ok());
+    let workspace = workspace.clone();
+    cx.spawn(async move |cx| {
+        while let Ok(prompts) = rx.recv().await {
+            cx.update(|cx| {
+                workspace.update(cx, |w, cx| {
+                    w.askpass = prompts;
+                    cx.notify();
+                })
+            });
+        }
+    })
+    .detach();
 }
 
 /// The threads that want the user, as the relay's status message, kept up to date.

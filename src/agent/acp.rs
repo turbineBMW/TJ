@@ -60,6 +60,9 @@ impl AcpOptions {
     fn command(&self, path: &std::ffi::OsStr, codex_path: Option<&std::ffi::OsStr>) -> Command {
         let mut command = Command::new(&self.binary);
         command.args(&self.args).current_dir(&self.cwd);
+        if let Some(thread) = self.notes.as_ref().and_then(|n| n.context.thread.as_ref()) {
+            command.env(crate::askpass::THREAD_ENV, thread);
+        }
         // Keep the user's launcher (including account wrappers) and its model catalog.
         // Without a local CLI, codex-acp can still use its bundled Codex.
         if self.agent == AgentKind::Codex

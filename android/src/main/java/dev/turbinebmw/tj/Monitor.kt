@@ -15,33 +15,49 @@ import kotlinx.coroutines.flow.*
 object Alerts {
     fun init(c: Context) {
         val manager = c.getSystemService(NotificationManager::class.java)
-        for ((id,title) in mapOf("requests" to "Questions and approvals","turns" to "Finished and failed turns",
+        for ((id,title) in mapOf("requests" to "Questions and approvals","prompts" to "Passwords and PINs","turns" to "Finished and failed turns",
             "hosts" to "Computer availability","monitor" to "Live monitoring")) {
-            manager.createNotificationChannel(NotificationChannel(id,title,
-                if (id=="monitor") NotificationManager.IMPORTANCE_LOW else NotificationManager.IMPORTANCE_DEFAULT))
+            manager.createNotificationChannel(NotificationChannel(id,title,when (id) {
+                "monitor" -> NotificationManager.IMPORTANCE_LOW
+                "prompts" -> NotificationManager.IMPORTANCE_HIGH
+                else -> NotificationManager.IMPORTANCE_DEFAULT
+            }))
         }
     }
 
-    fun build(c: Context, channel: String, title: String, host: String="", thread: String=""): Notification {
+    fun build(c: Context, channel: String, title: String, host: String="", thread: String="", prompt: String=""): Notification {
         val intent = Intent(c,MainActivity::class.java).setData(Uri.Builder().scheme("tj")
-            .authority("open").appendPath(host).appendPath(thread).build())
+            .authority("open").appendPath(host).appendPath(thread)
+            .apply { if (prompt.isNotEmpty()) appendQueryParameter("prompt",prompt) }.build())
         val open = PendingIntent.getActivity(c,0,intent,PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(c,channel).setContentTitle(title).setContentText(shortName(host))
             .setSmallIcon(R.drawable.ic_stat_tj).setContentIntent(open)
             .setVisibility(Notification.VISIBILITY_SECRET).setAutoCancel(channel!="monitor")
-            .setOngoing(channel=="monitor").build()
+            .setOngoing(channel=="monitor").setOnlyAlertOnce(channel=="prompts").build()
     }
 
     fun clear(c: Context,h: Host) {
         val manager = c.getSystemService(NotificationManager::class.java)
         manager.cancel(h.name,2)
         h.threads.forEach { manager.cancel(h.name+":"+it.getString("id"),3) }
+        h.prompts.forEach { manager.cancel(h.name+":"+it.getString("id"),4) }
     }
 
     fun changed(c: Context,old: Host,h: Host) {
         val manager = c.getSystemService(NotificationManager::class.java)
         if (!manager.areNotificationsEnabled()) return
-        if (old.outage!=h.outage) manager.notify(h.name,2,
+        val watch = Hosts.watch.value
+        val now = h.prompts.map { it.getString("id") }.toSet()
+        old.prompts.map { it.getString("id") }.filter { it !in now }.forEach { manager.cancel(h.name+":"+it,4) }
+        val before = old.prompts.map { it.getString("id") }.toSet()
+        for (p in h.prompts) {
+            val (id,thread) = p.getString("id") to p.optString("thread")
+            // Also again, for its title, when the computer fills in what the relay left out.
+            val news = id !in before || old.prompts.any { it.getString("id")==id && !it.has("kind") && p.has("kind") }
+            if (news && watch.thread(h.name,thread)) manager.notify(h.name+":"+id,4,
+                build(c,"prompts",p.str("title") ?: "Password or permission needed",h.name,thread,id))
+        }
+        if (old.outage!=h.outage && watch.computer(h.name)) manager.notify(h.name,2,
             build(c,"hosts",
             if (!h.outage) "Reconnected" else if (h.waits) "Went offline while waiting for you" else h.status,h.name))
         val previous = old.threads.associateBy { it.getString("id") }
@@ -52,6 +68,7 @@ object Alerts {
             val tag = h.name+":"+id
             if (before?.optString("key")==event?.optString("key")) continue
             if (event==null) { manager.cancel(tag,3); continue }
+            if (!watch.thread(h.name,id)) continue
             val kind = event.getString("kind")
             val channel = if (kind=="finished" || kind=="stopped") "turns" else "requests"
             val title = when (kind) {
@@ -85,17 +102,30 @@ class Monitor : Service() {
     override fun onCreate() {
         super.onCreate()
         Hosts.init(this)
-        startForeground(1,Alerts.build(this,"monitor","Watching your TJ computers"))
         Hosts.monitoring.value=true
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(callback)
         scope.launch {
-            // Start again when computers are paired or forgotten, or the network changes.
-            combine(Hosts.all.map { it.keys.toSet() }.distinctUntilChanged(),network) { names,_ -> names }.collectLatest { names ->
+            Hosts.watch.drop(1).collect { w ->
+                if (w.live) getSystemService(NotificationManager::class.java).notify(1,notice()) else stopSelf()
+            }
+        }
+        scope.launch {
+            // Start again when the computers to follow change, or the network does.
+            val names = combine(Hosts.all.map { it.keys.toSet() }.distinctUntilChanged(),Hosts.watch) { names,w ->
+                if (w.live) names.filter { w.computer(it) }.toSet() else emptySet()
+            }
+            combine(names.distinctUntilChanged(),network) { names,_ -> names }.collectLatest { names ->
                 coroutineScope {
                     for ((relay,mine) in names.groupBy { it.substringBefore('/') }) launch { follow(relay,mine) }
                 }
             }
         }
+    }
+
+    private fun notice(): Notification {
+        val watch = Hosts.watch.value
+        return Alerts.build(this,"monitor",if (watch.everything) "Watching every thread"
+            else if (watch.bells.size==1) "Watching 1 thread" else "Watching ${watch.bells.size} threads")
     }
 
     private suspend fun follow(relay: String,names: List<String>) {
@@ -134,7 +164,11 @@ class Monitor : Service() {
         } finally { closer.cancel() }
     }
 
-    override fun onStartCommand(intent: Intent?,flags: Int,startId: Int) = START_NOT_STICKY
+    override fun onStartCommand(intent: Intent?,flags: Int,startId: Int): Int {
+        // Android may refuse when it restarts the service itself. The app starts it again when opened.
+        return try { startForeground(1,notice()); START_STICKY }
+        catch (e: IllegalStateException) { stopSelf(); START_NOT_STICKY }
+    }
     override fun onDestroy() {
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback)
         scope.cancel()

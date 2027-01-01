@@ -1,5 +1,6 @@
 package dev.turbinebmw.tj
 
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -30,6 +31,41 @@ class AvailabilityTest {
     }
 }
 
+class WatchTest {
+    private val pc = "tj.example.com:8443/laptop"
+    @Test fun aBellCoversOnlyItsThread() {
+        val w = Watch(bells = setOf(bellKey(pc, "a")))
+        assertTrue(w.live && w.thread(pc, "a") && w.computer(pc))
+        assertFalse(w.thread(pc, "b"))
+        assertFalse(w.computer("tj.example.com:8443/desktop"))
+        assertTrue("a prompt without a thread may hold it up", w.thread(pc, ""))
+        assertFalse(w.thread("tj.example.com:8443/desktop", ""))
+    }
+    @Test fun withoutBellsEveryThreadCounts() {
+        assertTrue(Watch().thread(pc, "a") && !Watch().live)
+        assertTrue(Watch(true, setOf(bellKey(pc, "a"))).thread(pc, "b"))
+    }
+    @Test fun onlyAnUnfoldedScreenGetsTwoPanes() {
+        assertNull(listPane(475f, 751f))
+        assertNull(listPane(751f, 475f))
+        assertEquals(354f, listPane(932f, 704f)!!, 1f)
+        assertEquals(290f, listPane(704f, 932f)!!, 0f)
+    }
+}
+
+class PromptsTest {
+    private fun alert(key: String) = JSONObject().put("thread", "t").put("kind", "askpass").put("key", key)
+    @Test fun theRelaysWordKeepsWhatTheComputerSaid() {
+        val h = Host("tj.example.com/laptop", "", prompts = listOf(JSONObject().put("id", "a").put("kind", "password")))
+        val (same, known) = h.withPrompts(listOf(alert("a")))
+        assertTrue(same === h && known)
+        val (next, all) = h.withPrompts(listOf(alert("a"), alert("b")))
+        assertFalse(all)
+        assertEquals(listOf("password", ""), next.prompts.map { it.optString("kind") })
+        assertTrue(next.withPrompts(emptyList()).first.prompts.isEmpty())
+    }
+}
+
 class PollingTest {
     @Test fun busyConversationsPollFastAndIdleScreensSlow() {
         assertTrue(pollDelay(conversation = true, lively = true) < pollDelay(conversation = true, lively = false))
@@ -52,5 +88,23 @@ class PairingLinkTest {
         for (bad in listOf("https://example.com", "tj://open/x/y", "tj://pair?host=evil.org&key=$key",
             "tj://pair?host=tj.example.com/laptop&key=12345", "tj://pair?host=tj.example.com/laptop", "not a link"))
             assertNull(bad, pairingLink(bad))
+    }
+}
+
+class SidebarTest {
+    private fun host(vararg threads: String) = Host("tj.example.com/laptop", "",
+        data = JSONObject("""{"projects":[{"id":"p","pin":1,"threads":[${threads.joinToString()}]},{"id":"q","pin":0},{"id":"r","pin":null}]}"""))
+    private val List<JSONObject>.ids get() = map { it.getString("id") }
+
+    @Test fun openThreadsKeepTheComputersOrder() {
+        val h = host("""{"id":"a","open":1}""", """{"id":"b","open":null}""", """{"id":"c","open":0}""",
+            """{"id":"d","open":null,"event":{"kind":"question"}}""", """{"id":"e","open":null,"event":{"kind":"finished"}}""")
+        assertEquals(listOf("c", "a", "d"), h.open.ids)
+        assertEquals(listOf("q", "p"), h.pinned.ids)
+    }
+    @Test fun anOlderComputerShowsThreadsWithNews() {
+        val h = host("""{"id":"a","busy":true,"event":null}""", """{"id":"b","event":null}""", """{"id":"c","event":{"kind":"finished"}}""")
+        assertFalse(h.sorted)
+        assertEquals(listOf("a", "c"), h.open.ids)
     }
 }

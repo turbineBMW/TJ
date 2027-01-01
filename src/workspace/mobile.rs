@@ -29,14 +29,17 @@ impl Workspace {
         pending.or_else(|| ended.map(|(kind, key)| json!({"kind":kind,"key":key})))
     }
 
-    /// Every thread with an event, for the relay. It sees these unsealed, so they hold no text.
+    /// Every thread with an event and every password prompt, for the relay. It sees these
+    /// unsealed, so they hold no text. A prompt's thread is empty when no agent of TJ's caused it.
     pub(crate) fn mobile_alerts(&self, cx: &App) -> Vec<Value> {
         let threads = self.state.projects.iter().flat_map(|p| &p.threads);
+        let prompts = self.askpass.iter().map(|p| json!({"thread":p["thread"],"kind":"askpass","key":p["id"]}));
         threads
             .filter_map(|t| {
                 let event = self.mobile_event(&t.id, cx)?;
                 Some(json!({"thread":t.id,"kind":event["kind"],"key":event["key"]}))
             })
+            .chain(prompts)
             .collect()
     }
 
@@ -52,16 +55,22 @@ impl Workspace {
                 } else {
                     self.ensure_thread(id, window, cx).context("Cannot open thread")?.read(cx).mobile_rows()
                 };
+                // Where each stands in the sidebar: the sessions open there, and the pinned projects.
+                let open = self.open_sessions().iter().map(|(_, t)| t.id.clone()).collect::<Vec<_>>();
+                let pins = self.pinned_projects(cx);
                 let projects=self.state.projects.iter().map(|p|{
                     let threads=p.threads.iter().map(|t|{
                         let live=self.threads.get(&t.id).map(|a|a.read(cx));
                         json!({"id":t.id,"title":t.title.as_deref().unwrap_or("New thread"),"agent":t.agent.label(),"archived":t.archived,
+                            "open":open.iter().position(|id| *id == t.id),
                             "busy":live.is_some_and(|a|a.status!=crate::thread::Status::Idle),
                             "event":self.mobile_event(&t.id,cx)})
                     }).collect::<Vec<_>>();
-                    json!({"id":p.id,"name":p.name,"threads":threads})
+                    json!({"id":p.id,"name":p.name,"pin":pins.iter().position(|id| *id == p.id),"threads":threads})
                 }).collect::<Vec<_>>();
-                return Ok(snapshot(json!(projects), detail, b, cx.graphical_environment().is_some()));
+                let mut reply = snapshot(json!(projects), detail, b, cx.graphical_environment().is_some());
+                reply["askpass"] = json!(self.askpass);
+                return Ok(reply);
             }
             "terminal" | "type" | "spawn" => {
                 let panes = self.project_panes(project, None, window, cx).context("Unknown project")?;
@@ -124,6 +133,10 @@ impl Workspace {
                 ensure!(self.state.thread(id).is_some(), "Unknown thread");
                 self.set_archived(id, b["archived"].as_bool().context("Missing archive state")?, window, cx);
             }
+            "close" => {
+                ensure!(self.state.thread(id).is_some(), "Unknown thread");
+                self.close_session(id, window, cx);
+            }
             "add" => {
                 let path = store::expand_tilde(text, &self.home);
                 ensure!(path.is_absolute() && path.is_dir(), "Enter an existing absolute directory on this host");
@@ -136,6 +149,8 @@ impl Workspace {
             }
             "new" => {
                 let thread = self.mobile_new_thread(project, b["agent"].as_str())?;
+                self.keep_open(&thread);
+                self.save();
                 cx.notify();
                 return Ok(json!({"thread":thread}));
             }
