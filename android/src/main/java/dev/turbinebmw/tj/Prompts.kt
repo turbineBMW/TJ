@@ -12,6 +12,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -20,6 +21,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.SecureFlagPolicy
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
@@ -63,20 +65,25 @@ internal fun MainActivity.PromptDialog(h: Host, p: JSONObject) {
     fun answer(ok: Boolean) {
         val text = if (!ok) "" else if (kind == "yesno") "yes" else value
         error = ""
-        confirm((if (ok) "Approve on " else "Decline on ") + shortName(h.name), fresh = ok, detail = p.str("command")) {
+        confirm((if (ok) "Approve on " else "Decline on ") + shortName(h.name), fresh = ok, detail = p.str("command") ?: p.str("reason") ?: p.str("subtitle")) {
             try {
-                Hosts.command(h, "", JSONObject().put("op", "askpass").put("prompt", id).put("ok", ok).put("value", text).put("keep", keep))
+                Hosts.command(h, "", JSONObject().put("op", "askpass").put("prompt", id).put("ok", ok).put("value", text).put("keep", keep)
+                    // Says which prompt this is the answer to: the one on screen now, word for word.
+                    .put("challenge", p.str("challenge")))
                 value = ""
                 if (asked?.second == id) close()
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = failure(e, true) }
-            kick.trySend(Unit)
+            wake()
         }
     }
     val ready = h.online && !working && (kind != "password" || value.isNotEmpty())
     LaunchedEffect(id) { getSystemService(android.app.NotificationManager::class.java).cancel(h.name + ":" + id, 4) }
     // Not an AlertDialog: on a folded phone the keyboard would cover its buttons.
     Dialog(close, DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        // No other app may draw over what is being approved.
+        val view = LocalView.current
+        SideEffect { (view.parent as? DialogWindowProvider)?.window?.setHideOverlayWindows(true) }
         Box(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), contentAlignment = Alignment.Center) {
             Surface(Modifier.widthIn(max = 480.dp).fillMaxWidth(), shape = MaterialTheme.shapes.extraLarge, color = s.surfaceContainerHigh) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -87,8 +94,9 @@ internal fun MainActivity.PromptDialog(h: Host, p: JSONObject) {
                     }
                     Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(p.optString("subtitle") + " · " + shortName(h.name), color = s.onSurfaceVariant)
-                        p.str("reason")?.let { Text(it) }
-                        p.str("command")?.let { CodeBlock(it) }
+                        // Anyone who asks can write the reason, so it says whose words these are.
+                        p.str("command")?.let { Text("Command", style = MaterialTheme.typography.labelLarge); CodeBlock(it) }
+                        p.str("reason")?.let { Text("The reason it gave", style = MaterialTheme.typography.labelLarge); Text(it) }
                         if (kind != "password" || p.str("command") == null) p.str("prompt")?.let {
                             Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                         }
@@ -128,4 +136,18 @@ internal fun MainActivity.PromptDialog(h: Host, p: JSONObject) {
             }
         }
     }
+}
+
+/** Opened from a notification before the computer has sent what the prompt says. */
+@Composable
+internal fun MainActivity.PromptLoading(name: String) {
+    AlertDialog(onDismissRequest = { asked = null }, title = { Text("Password or permission") },
+        text = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(16.dp))
+                Text("Getting the prompt from ${shortName(name)}…")
+            }
+        },
+        confirmButton = { TextButton(onClick = { asked = null }) { Text("Cancel") } })
 }

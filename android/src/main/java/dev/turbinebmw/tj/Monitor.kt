@@ -182,6 +182,7 @@ class CheckHosts(c: Context,p: WorkerParameters): Worker(c,p) {
     override fun doWork(): Result {
         Hosts.init(applicationContext)
         runBlocking { Hosts.poll(periodic=true) }
+        Hosts.flush()
         return Result.success()
     }
 }

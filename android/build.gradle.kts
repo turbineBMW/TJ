@@ -8,8 +8,8 @@ android {
     defaultConfig {
         minSdk = 31
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.7"
+        versionCode = 8
+        versionName = "0.8"
     }
     buildTypes {
         create("personal") {
@@ -21,6 +21,8 @@ android {
     buildFeatures { compose = true }
 }
 dependencies {
+    // One HTTP/2 connection for every request, which Android's own client can't do.
+    implementation("com.squareup.okhttp3:okhttp:5.4.0")
     testImplementation("junit:junit:4.13.2")
     // The real one: Android's is a stub in unit tests.
     testImplementation("org.json:json:20250517")

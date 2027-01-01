@@ -60,7 +60,7 @@ internal fun MainActivity.NotesScreen(h: Host, p: Panel) {
     val orphans = book?.items("orphans").orEmpty()
     fun send(title: String, body: JSONObject, done: () -> Unit = {}) =
         write(h, title, body) { if (it.has("notes")) load.set(it); done() }
-    Screen("Notes", p.name, onBack = { back() }, actions = {
+    Screen("Notes", p.name, load = load.load, onBack = { back() }, actions = {
         IconButton(onClick = load.reload) { Icon(Icons.Filled.Refresh, "Reload") }
         if (book != null) Overflow { close ->
             if (orphans.isNotEmpty()) DropdownMenuItem(text = { Text("Notes from removed projects") },
@@ -229,7 +229,7 @@ internal fun MainActivity.NoteScreen(h: Host, p: Panel) {
     fun send(title: String, body: JSONObject, done: () -> Unit = {}) =
         write(h, title, body.put("number", number)) { if (it.has("notes")) load.set(it); done() }
     val canWrite = note != null && h.online && !working
-    Screen("Note #$number", p.name, onBack = { back() }, actions = {
+    Screen("Note #$number", p.name, load = load.load, onBack = { back() }, actions = {
         IconButton(onClick = { dialog = "edit" }, enabled = canWrite) { Icon(Icons.Filled.Edit, "Edit") }
         Overflow { close ->
             DropdownMenuItem(text = { Text("Reload") }, leadingIcon = { Icon(Icons.Filled.Refresh, null) },

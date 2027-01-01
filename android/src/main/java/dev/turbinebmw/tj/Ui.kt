@@ -61,7 +61,8 @@ fun ThreadBadge(t: JSONObject, size: Dp = 40.dp) {
 }
 
 @Composable
-fun StatusDot(online: Boolean) {
+fun StatusDot(online: Boolean, connecting: Boolean = false) {
+    if (connecting) { CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp); return }
     val color = if (online) Color(0xFF2E9E5B) else MaterialTheme.colorScheme.error
     Box(Modifier.size(10.dp).clip(CircleShape).background(color))
 }

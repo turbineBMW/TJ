@@ -3,6 +3,7 @@
 
 Needs python-cryptography, a debug build of TJ and one of the relay (`cargo build` in relay/).
 TJ connects over TLS with a client certificate, to a small proxy here that stands in for Caddy.
+Set TJ_TEST_ANDROID=1 as well as TJ_TEST_CADDY=1 to run the Android app's networking against them.
 Set TJ_TEST_CADDY=1 to use the real Caddy, in Docker, with the configuration in relay/Caddyfile.
 """
 import asyncio, http.client, json, os, socket, ssl, subprocess, tempfile, threading, time, uuid, zlib
@@ -371,6 +372,11 @@ for line in sys.stdin:
         action("answer",thread=thread,key=detail["pending"]["key"],choice="answer",answers=answers)
         assert not call(thread=thread)["data"]["detail"]["request"]
         watcher.expect("answered",lambda s: all(a["kind"]!="question" for a in s["alerts"]))
+        if os.environ.get("TJ_TEST_ANDROID"):
+            # The app's own networking, on this computer's Java.
+            subprocess.run(["./gradlew","testDebugUnitTest","--tests","*LiveTest","--rerun"],cwd="android",check=True,
+                env=dict(os.environ,TJ_LIVE=f"{NAME}:{TLS}/laptop",TJ_LIVE_KEY=key,TJ_LIVE_CERTS=root,TJ_LIVE_THREAD=thread))
+            print("The Android app's networking passed")
         # A phone revoked while it waits gets nothing more.
         waiting=held(wait=2000,**have())
         time.sleep(.5)
